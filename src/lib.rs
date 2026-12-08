@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod auth;
+pub mod awdl;
 pub mod config;
 pub mod diagnose;
 pub mod input;

@@ -25,6 +25,11 @@ pub struct AppConfig {
     pub deadzone: f32,
     pub rumble_gain: f32,
     pub drm_node: Option<String>,
+    /// macOS only: automatically suppress `awdl0` (AirDrop/AirPlay scanning) while XboxStream's
+    /// window is focused to eliminate periodic Wi-Fi hitches, restoring it on unfocus/exit.
+    pub suppress_awdl: bool,
+    /// macOS only: set to true if the user clicked "Don't Ask Again" on the one-time AWDL setup dialog.
+    pub awdl_prompt_dismissed: bool,
 }
 
 impl Default for AppConfig {
@@ -47,6 +52,8 @@ impl Default for AppConfig {
             // Boost Steam Deck OLED LRA haptics by default (2.2x with steeper LRA curve + cross-mix); 1.0x on standard ERM pads
             rumble_gain: if cfg!(target_os = "linux") { 2.2 } else { 1.0 },
             drm_node: None,
+            suppress_awdl: cfg!(target_os = "macos"),
+            awdl_prompt_dismissed: false,
         }
     }
 }

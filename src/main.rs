@@ -7,6 +7,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 use xboxstream::auth::AuthClient;
+use xboxstream::awdl::{
+    PromptOutcome, install_sudoers_rule, is_authorized, maybe_prompt_first_run_setup,
+    print_status_summary, remove_sudoers_rule,
+};
 use xboxstream::config::{
     default_config_path, default_token_path, load_app_config, load_tokens, save_app_config,
 };
@@ -164,7 +168,21 @@ enum Commands {
         /// Stream audio volume boost multiplier (0.0 to 3.0; default 1.75 on Steam Deck, soft-limited)
         #[arg(long)]
         audio_gain: Option<f32>,
+
+        /// macOS only: automatically suppress AWDL (`awdl0`) while XboxStream's window is focused (`true` or `false`)
+        #[arg(long)]
+        suppress_awdl: Option<bool>,
     },
+
+    /// macOS only: one-time setup for focus-aware AWDL (`awdl0`) Wi-Fi hitch suppression (zero prompts afterwards)
+    SetupAwdl {
+        /// Only display current macOS AWDL authorization & interface status without modifying anything
+        #[arg(long)]
+        status: bool,
+    },
+
+    /// macOS only: uninstall the scoped AWDL sudoers rule and restore `awdl0`
+    RemoveAwdl,
 
     /// Send proprietary Wake-on-Xbox UDP port 5050 packets to wake a sleeping console on LAN
     Wake {
@@ -280,6 +298,10 @@ enum Commands {
         /// Force SDL2 presenter on Linux instead of Vulkan Zero-Copy DMA-BUF
         #[arg(long)]
         force_sdl: bool,
+
+        /// macOS only: disable automatic focus-aware AWDL (`awdl0`) Wi-Fi hitch suppression for this session
+        #[arg(long)]
+        no_awdl_suppress: bool,
     },
 
     /// Connect headlessly via str0m Sans-I/O WebRTC, verify direct LAN ICE + RTP stats, and optionally inject gamepad input
@@ -377,6 +399,7 @@ fn main() -> Result<()> {
         drm_node: None,
         strict_hw_decode: false,
         force_sdl: false,
+        no_awdl_suppress: false,
     });
 
     match command {
@@ -419,6 +442,7 @@ fn main() -> Result<()> {
             deadzone,
             rumble_gain,
             audio_gain,
+            suppress_awdl,
         } => {
             let mut updated = app_cfg;
             let mut changed = false;
@@ -468,6 +492,13 @@ fn main() -> Result<()> {
                 updated.audio_gain = ag.clamp(0.0, 3.0);
                 changed = true;
             }
+            if let Some(awdl) = suppress_awdl {
+                updated.suppress_awdl = awdl;
+                if awdl {
+                    updated.awdl_prompt_dismissed = false;
+                }
+                changed = true;
+            }
             if changed {
                 save_app_config(&config_path, &updated)?;
                 println!("Saved configuration to {}:", config_path.display());
@@ -475,6 +506,44 @@ fn main() -> Result<()> {
                 println!("Current configuration ({}):", config_path.display());
             }
             println!("{}", serde_json::to_string_pretty(&updated)?);
+            Ok(())
+        }
+
+        Commands::SetupAwdl { status } => {
+            if status {
+                print_status_summary();
+                return Ok(());
+            }
+            if is_authorized() {
+                println!("macOS AWDL stutter suppression is already configured!");
+                print_status_summary();
+                return Ok(());
+            }
+            println!("Installing one-time scoped sudoers rule for focus-aware AWDL suppression...");
+            println!("  Permits ONLY: /sbin/ifconfig awdl0 down  and  /sbin/ifconfig awdl0 up");
+            let installed = install_sudoers_rule(false)?;
+            if installed {
+                let mut updated = app_cfg;
+                updated.suppress_awdl = true;
+                updated.awdl_prompt_dismissed = false;
+                let _ = save_app_config(&config_path, &updated);
+                println!("Done! XboxStream will now silence awdl0 only while focused and restore it on Cmd+Tab or exit.");
+                print_status_summary();
+            } else {
+                println!("Setup cancelled.");
+            }
+            Ok(())
+        }
+
+        Commands::RemoveAwdl => {
+            println!("Removing scoped AWDL sudoers rule and restoring awdl0...");
+            let removed = remove_sudoers_rule(false)?;
+            if removed {
+                println!("Removed /etc/sudoers.d/xboxstream-awdl and restored awdl0.");
+                print_status_summary();
+            } else {
+                println!("Removal cancelled.");
+            }
             Ok(())
         }
 
@@ -649,6 +718,7 @@ fn main() -> Result<()> {
             drm_node,
             strict_hw_decode,
             force_sdl,
+            no_awdl_suppress,
         } => {
             let res_profile = resolution
                 .map(ResolutionProfile::from)
@@ -656,18 +726,29 @@ fn main() -> Result<()> {
             let pm = present_mode
                 .map(PresentModePref::from)
                 .unwrap_or_else(|| CliPresentMode::parse_str(&app_cfg.present_mode));
-            let eff_console = console.or(app_cfg.console);
+            let eff_console = console.or(app_cfg.console.clone());
             let eff_wake_ip = wake_ip.or(app_cfg.wake_ip);
             let eff_bind_ip = bind_ip.or(app_cfg.bind_ip);
             let eff_bitrate = bitrate_kbps.unwrap_or(app_cfg.bitrate_kbps);
             let eff_strict_lan = strict_lan.unwrap_or(app_cfg.strict_lan);
-            let eff_locale = locale.unwrap_or(app_cfg.locale);
+            let eff_locale = locale.unwrap_or_else(|| app_cfg.locale.clone());
             let eff_audio_gain = audio_gain.unwrap_or(app_cfg.audio_gain);
             let eff_deadzone = deadzone.unwrap_or(app_cfg.deadzone);
             let eff_rumble_gain = rumble_gain.unwrap_or(app_cfg.rumble_gain);
-            let eff_drm = drm_node.or(app_cfg.drm_node);
+            let eff_drm = drm_node.or(app_cfg.drm_node.clone());
             let eff_fullscreen = fullscreen || app_cfg.fullscreen;
             let eff_hud = hud || app_cfg.show_hud;
+            let eff_suppress_awdl = !no_awdl_suppress && app_cfg.suppress_awdl;
+
+            if is_gui_launch
+                && eff_suppress_awdl
+                && maybe_prompt_first_run_setup(eff_suppress_awdl, app_cfg.awdl_prompt_dismissed)
+                    == PromptOutcome::DontAskAgain
+            {
+                let mut updated = app_cfg.clone();
+                updated.awdl_prompt_dismissed = true;
+                let _ = save_app_config(&config_path, &updated);
+            }
 
             let play_result: Result<()> = (|| {
                 // First-run graphical Microsoft Device Code sign-in (works in Steam Deck Gaming Mode!)
@@ -703,6 +784,7 @@ fn main() -> Result<()> {
                     allow_sw_decode: !strict_hw_decode,
                     force_sdl_presenter: force_sdl,
                     cpu_vasync: cli.cpu_vasync,
+                    suppress_awdl: eff_suppress_awdl,
                     enable_session_log: cli.log,
                     reconnect: ReconnectContext {
                         token_path: token_path.clone(),

@@ -75,6 +75,14 @@ See [PROJECT_PLAN.md](PROJECT_PLAN.md) for the full architecture, latency budget
    xattr -cr /Applications/XboxStream.app
    ```
 4. Double-click **`XboxStream`** — graphical Microsoft sign-in and streaming work with zero Terminal commands!
+5. **Automatic Stutter-Free Wi-Fi Mode (macOS AWDL Guard):**
+   * On first launch, XboxStream offers a one-time setup that installs a locked-down `/etc/sudoers.d/xboxstream-awdl` rule (permitting **only** `/sbin/ifconfig awdl0 down` and `/sbin/ifconfig awdl0 up`).
+   * Once enabled, a zero-CPU kernel `PF_ROUTE` watcher automatically keeps `awdl0` suppressed **only while XboxStream's window is focused**, and immediately restores AirDrop, AirPlay, Handoff, and Sidecar whenever you **Cmd+Tab** away, minimize, or quit.
+   * Manage or uninstall anytime via CLI:
+     ```bash
+     /Applications/XboxStream.app/Contents/MacOS/xboxstream setup-awdl --status
+     /Applications/XboxStream.app/Contents/MacOS/xboxstream remove-awdl
+     ```
 
 ---
 

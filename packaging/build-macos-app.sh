@@ -103,46 +103,49 @@ if [[ ! -x "$BIN_PATH" ]]; then
     exit 1
 fi
 
-echo "==> Assembling ${APP_BUNDLE}..."
-rm -rf "$APP_BUNDLE"
+# 2. Assemble, iconify, bundle, verify, and codesign inside /tmp (avoids iCloud/FileProvider
+#    xattr detritus like `com.apple.FinderInfo` / `com.apple.fileprovider.fpfs#P` inside ~/Documents)
+WORK_TMP="$(mktemp -d /tmp/xb-macos-stage.XXXXXX)"
+trap 'rm -rf "$WORK_TMP"' EXIT
+STAGE_APP="${WORK_TMP}/XboxStream.app"
+
+echo "==> Assembling ${STAGE_APP}..."
 mkdir -p \
-    "${APP_BUNDLE}/Contents/MacOS" \
-    "${APP_BUNDLE}/Contents/Frameworks" \
-    "${APP_BUNDLE}/Contents/Resources"
+    "${STAGE_APP}/Contents/MacOS" \
+    "${STAGE_APP}/Contents/Frameworks" \
+    "${STAGE_APP}/Contents/Resources"
 
-cp "$BIN_PATH" "${APP_BUNDLE}/Contents/MacOS/xboxstream"
-chmod +x "${APP_BUNDLE}/Contents/MacOS/xboxstream"
+cp "$BIN_PATH" "${STAGE_APP}/Contents/MacOS/xboxstream"
+chmod +x "${STAGE_APP}/Contents/MacOS/xboxstream"
 
-# 2. Generate multi-resolution Retina AppIcon.icns from packaging/xboxstream.svg
-ICON_TMP="$(mktemp -d /tmp/xb-icon.XXXXXX)"
-trap 'rm -rf "$ICON_TMP"' EXIT
-MASTER_PNG="${ICON_TMP}/icon_1024.png"
+# Generate multi-resolution Retina AppIcon.icns from packaging/xboxstream.svg
+MASTER_PNG="${WORK_TMP}/icon_1024.png"
 
 if command -v rsvg-convert >/dev/null 2>&1; then
     rsvg-convert -w 1024 -h 1024 "${ROOT_DIR}/packaging/xboxstream.svg" -o "$MASTER_PNG"
 elif command -v qlmanage >/dev/null 2>&1; then
-    qlmanage -t -s 1024 -o "$ICON_TMP" "${ROOT_DIR}/packaging/xboxstream.svg" >/dev/null 2>&1 || true
-    if [[ -f "${ICON_TMP}/xboxstream.svg.png" ]]; then
-        cp "${ICON_TMP}/xboxstream.svg.png" "$MASTER_PNG"
+    qlmanage -t -s 1024 -o "$WORK_TMP" "${ROOT_DIR}/packaging/xboxstream.svg" >/dev/null 2>&1 || true
+    if [[ -f "${WORK_TMP}/xboxstream.svg.png" ]]; then
+        cp "${WORK_TMP}/xboxstream.svg.png" "$MASTER_PNG"
     fi
 fi
 
 if [[ -f "$MASTER_PNG" ]]; then
-    ICONSET="${ICON_TMP}/AppIcon.iconset"
+    ICONSET="${WORK_TMP}/AppIcon.iconset"
     mkdir -p "$ICONSET"
     for sz in 16 32 128 256 512; do
         sips -z "$sz" "$sz" "$MASTER_PNG" --out "${ICONSET}/icon_${sz}x${sz}.png" >/dev/null
         sz2=$((sz * 2))
         sips -z "$sz2" "$sz2" "$MASTER_PNG" --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
     done
-    iconutil -c icns "$ICONSET" -o "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+    iconutil -c icns "$ICONSET" -o "${STAGE_APP}/Contents/Resources/AppIcon.icns"
     echo "  [ICON] Generated AppIcon.icns"
 else
     echo "  [WARN] Could not rasterize packaging/xboxstream.svg; continuing without custom .icns"
 fi
 
 # 3. Write Info.plist (HiDPI Retina, macOS Game Mode, Local Network permission prompt)
-cat << EOF > "${APP_BUNDLE}/Contents/Info.plist"
+cat << EOF > "${STAGE_APP}/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -208,8 +211,8 @@ resolve_dylib_path() {
     return 1
 }
 
-FRAMEWORKS_DIR="${APP_BUNDLE}/Contents/Frameworks"
-QUEUE=("${APP_BUNDLE}/Contents/MacOS/xboxstream")
+FRAMEWORKS_DIR="${STAGE_APP}/Contents/Frameworks"
+QUEUE=("${STAGE_APP}/Contents/MacOS/xboxstream")
 SEEN_NAMES="|"
 
 while [[ ${#QUEUE[@]} -gt 0 ]]; do
@@ -250,7 +253,7 @@ done
 # 5. Hard standalone verification gate: zero /opt/homebrew or /usr/local paths may remain!
 echo "==> Verifying standalone Mach-O library cleanliness..."
 FAILED_GATE=0
-for bin in "${APP_BUNDLE}/Contents/MacOS/xboxstream" "${FRAMEWORKS_DIR}/"*.dylib; do
+for bin in "${STAGE_APP}/Contents/MacOS/xboxstream" "${FRAMEWORKS_DIR}/"*.dylib; do
     [[ -e "$bin" ]] || continue
     while IFS= read -r dep; do
         [[ -n "$dep" ]] || continue
@@ -271,19 +274,20 @@ if [[ -f "${FRAMEWORKS_DIR}/libSDL2-2.0.0.dylib" ]] && grep -aq "sdl2-compat" "$
 fi
 echo "PASS: XboxStream.app depends ONLY on Apple system frameworks and bundled Frameworks/!"
 
-# 6. Strip Finder/quarantine xattrs & ad-hoc sign so Apple Silicon macOS executes cleanly
+# 6. Strip Finder/quarantine xattrs & ad-hoc sign in /tmp so iCloud FileProvider cannot interfere
 echo "==> Ad-hoc code signing XboxStream.app..."
-xattr -cr "$APP_BUNDLE"
-codesign --force --deep --sign - "$APP_BUNDLE"
+xattr -cr "$STAGE_APP"
+codesign --force --deep --sign - "$STAGE_APP"
 
 # Smoke-test the bundled binary
-"${APP_BUNDLE}/Contents/MacOS/xboxstream" --help >/dev/null
+"${STAGE_APP}/Contents/MacOS/xboxstream" --help >/dev/null
 
-# 7. Pack a clean drag-to-Applications compressed DMG
+# 7. Pack a clean drag-to-Applications compressed DMG from the signed /tmp bundle
 echo "==> Packing ${OUT_DMG}..."
-DMG_STAGE="${ICON_TMP}/dmg_stage"
+mkdir -p "$DIST_DIR"
+DMG_STAGE="${WORK_TMP}/dmg_stage"
 mkdir -p "$DMG_STAGE"
-cp -R "$APP_BUNDLE" "${DMG_STAGE}/XboxStream.app"
+cp -R "$STAGE_APP" "${DMG_STAGE}/XboxStream.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 rm -f "$OUT_DMG"
 hdiutil create \
@@ -292,6 +296,10 @@ hdiutil create \
     -ov \
     -format UDZO \
     "$OUT_DMG" >/dev/null
+
+# Copy signed app into dist/ for direct local double-click testing
+rm -rf "$APP_BUNDLE"
+cp -R "$STAGE_APP" "$APP_BUNDLE"
 
 ls -lh "$OUT_DMG"
 echo "==> SUCCESS: Built ${APP_BUNDLE} and ${OUT_DMG}"
