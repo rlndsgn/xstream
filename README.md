@@ -1,6 +1,12 @@
-# xStream
+<p align="center">
+  <img src="packaging/xstream-256.png" width="140" alt="xStream logo" />
+</p>
 
-A fast, simple Xbox Remote Play app built for **Steam Deck (OLED & LCD)** and **Mac**.
+<h1 align="center">xStream</h1>
+
+<p align="center">
+  A fast, simple Xbox Remote Play app built for <strong>Steam Deck (OLED &amp; LCD)</strong> and <strong>Mac</strong>.
+</p>
 
 I made this app for myself because other Xbox streaming options felt a bit slow and buggy on my network. It's built to be lightweight, low-latency, and easy to just open and play — no browser windows, no complicated setup.
 
