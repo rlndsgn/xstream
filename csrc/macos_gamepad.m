@@ -150,7 +150,15 @@ static BOOL refresh_slot_from_gamepad(XbGamepadSlotObj *slot, GCExtendedGamepad 
     if (pad.dpad.right.isPressed) btns |= XB_BTN_DPAD_RIGHT;
     if (pad.buttonMenu.isPressed) btns |= XB_BTN_MENU;
     if (pad.buttonOptions && pad.buttonOptions.isPressed) btns |= XB_BTN_VIEW;
-    if (pad.buttonHome && pad.buttonHome.isPressed) btns |= XB_BTN_NEXUS;
+    BOOL home_pressed = (pad.buttonHome && pad.buttonHome.isPressed);
+    if (!home_pressed && slot.controller && slot.controller.physicalInputProfile) {
+        GCControllerButtonInput *prof_home =
+            slot.controller.physicalInputProfile.buttons[GCInputButtonHome];
+        if (prof_home && prof_home.isPressed) {
+            home_pressed = YES;
+        }
+    }
+    if (home_pressed) btns |= XB_BTN_NEXUS;
     if (pad.leftThumbstickButton && pad.leftThumbstickButton.isPressed) btns |= XB_BTN_LEFT_THUMB;
     if (pad.rightThumbstickButton && pad.rightThumbstickButton.isPressed) btns |= XB_BTN_RIGHT_THUMB;
 
@@ -369,10 +377,15 @@ static void attach_controller(XbMacosGamepadManager *mgr, GCController *controll
             invoke_wake(mgr);
         };
 
-    // On macOS, the Xbox Guide/Nexus button can bypass system Game Center launch when pressed
-    // while our app is focused and has a home button handler installed.
-    if (controller.extendedGamepad.buttonHome) {
-        controller.extendedGamepad.buttonHome.pressedChangedHandler =
+    // Disable macOS system gesture interception on the Xbox Guide (Home) button so macOS
+    // delivers it straight to xStream instead of swallowing it for Launchpad / Game Center!
+    GCControllerButtonInput *home_btn = controller.extendedGamepad.buttonHome;
+    if (!home_btn && controller.physicalInputProfile) {
+        home_btn = controller.physicalInputProfile.buttons[GCInputButtonHome];
+    }
+    if (home_btn) {
+        home_btn.preferredSystemGestureState = GCSystemGestureStateDisabled;
+        home_btn.pressedChangedHandler =
             ^(GCControllerButtonInput *button, float value, BOOL pressed) {
                 (void)button;
                 (void)value;
@@ -387,6 +400,14 @@ static void attach_controller(XbMacosGamepadManager *mgr, GCController *controll
                 pthread_mutex_unlock(&mgr->mu);
                 invoke_wake(mgr);
             };
+    }
+    if (controller.extendedGamepad.buttonOptions) {
+        controller.extendedGamepad.buttonOptions.preferredSystemGestureState =
+            GCSystemGestureStateDisabled;
+    }
+    if (controller.extendedGamepad.buttonMenu) {
+        controller.extendedGamepad.buttonMenu.preferredSystemGestureState =
+            GCSystemGestureStateDisabled;
     }
 
     invoke_wake(mgr);
