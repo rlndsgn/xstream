@@ -261,7 +261,11 @@ XbMetalPresenter *xb_metal_presenter_create(
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         layer.framebufferOnly = YES;
         layer.maximumDrawableCount = (present_mode == 0) ? 2 : 3;
-        layer.displaySyncEnabled = (present_mode != 2);
+        // On macOS, CAMetalLayer with displaySyncEnabled = NO + maximumDrawableCount = 3 is
+        // true tear-free Mailbox (WindowServer still composites tear-free on display refresh)
+        // without blocking the main thread / SDL2 input loop for 16.6 ms inside nextDrawable().
+        // Only enable displaySyncEnabled for explicit Fifo mode (0).
+        layer.displaySyncEnabled = (present_mode == 0);
         layer.presentsWithTransaction = NO;
 
         XbMetalPresenter *pres = (XbMetalPresenter *)calloc(1, sizeof(XbMetalPresenter));
@@ -361,6 +365,9 @@ static int32_t render_cv_frame_internal(
             set_err(err_buf, err_buf_len, "CVPixelBuffer had zero plane dimensions");
             return -1;
         }
+
+        // Reclaim completed CVMetalTextureRef cache entries (Apple recommended per-frame O(1) flush)
+        CVMetalTextureCacheFlush(pres->tex_cache, 0);
 
         // Zero-copy Metal texture views backed directly by VideoToolbox's IOSurface!
         CVMetalTextureRef cv_y = NULL;

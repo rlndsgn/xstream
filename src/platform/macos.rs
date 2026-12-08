@@ -35,7 +35,10 @@ pub fn promote_realtime_thread(role: ThreadRole) {
 }
 
 /// Configures Apple Wi-Fi WMM Interactive Video priority (`SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI`)
-/// + DSCP EF (`IP_TOS = 0xB8`) + `SO_NOSIGPIPE` on our WebRTC UDP socket.
+/// + `SO_NOSIGPIPE` on our WebRTC UDP socket.
+///
+/// On Darwin/XNU, `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` natively sets both the Wi-Fi WMM
+/// Video access category and matching DSCP markings without conflicting with router AC_VO limits.
 pub fn tune_udp_socket(raw_fd: RawFd) {
     unsafe {
         let svc_type: c_int = NET_SERVICE_TYPE_VI;
@@ -44,15 +47,6 @@ pub fn tune_udp_socket(raw_fd: RawFd) {
             libc::SOL_SOCKET,
             SO_NET_SERVICE_TYPE,
             (&svc_type as *const c_int).cast::<c_void>(),
-            std::mem::size_of::<c_int>() as libc::socklen_t,
-        );
-
-        let dscp_ef: c_int = 0xB8;
-        let rc_tos = libc::setsockopt(
-            raw_fd,
-            libc::IPPROTO_IP,
-            libc::IP_TOS,
-            (&dscp_ef as *const c_int).cast::<c_void>(),
             std::mem::size_of::<c_int>() as libc::socklen_t,
         );
 
@@ -66,7 +60,7 @@ pub fn tune_udp_socket(raw_fd: RawFd) {
         );
 
         debug!(
-            "[PLATFORM] macOS UDP socket WMM tuned (SO_NET_SERVICE_TYPE=VI rc={rc_svc}, IP_TOS=EF rc={rc_tos})"
+            "[PLATFORM] macOS UDP socket WMM tuned (SO_NET_SERVICE_TYPE=VI rc={rc_svc})"
         );
     }
 }
