@@ -3,10 +3,11 @@
 # with zero Homebrew dependencies required on end-user Macs.
 #
 # Architecture:
-#   1. Builds (and caches in /tmp/xb-macos-deps) a minimal static FFmpeg 6.1.2 containing ONLY
-#      the H.264 decoder + VideoToolbox hardware accelerator (~2 MB static, avoiding Homebrew
-#      FFmpeg's ~50 transitive dylibs).
-#   2. Compiles `xboxstream` in release mode linking minimal static FFmpeg + Apple frameworks.
+#   1. Builds (and caches in /tmp/xb-macos-deps-<arch>) a minimal static FFmpeg 6.1.2 containing
+#      ONLY the H.264 decoder + VideoToolbox hardware accelerator (~2 MB static, avoiding Homebrew
+#      FFmpeg's ~50 transitive dylibs) AND classic SDL 2.30.11 from source (avoiding Homebrew's
+#      `sdl2-compat`, which dynamically dlopen()s libSDL3 and pops a modal alert if unbundled).
+#   2. Compiles `xboxstream` in release mode linking minimal static FFmpeg + real SDL 2.30.11.
 #   3. Generates a full Retina `AppIcon.icns` from `packaging/xboxstream.svg` and writes a
 #      macOS-native `Info.plist` (Retina HiDPI, Local Network usage description, Game Mode).
 #   4. Bundles all remaining non-system dylibs (SDL2, libopus) into `Contents/Frameworks/`,
@@ -31,14 +32,15 @@ APP_BUNDLE="${DIST_DIR}/XboxStream.app"
 OUT_DMG="${DIST_DIR}/XboxStream-macos-${ARCH}.dmg"
 MINIMAL_FFMPEG="${XB_MACOS_MINIMAL_FFMPEG:-1}"
 
-# 1. Build/cache minimal static FFmpeg (H.264 + VideoToolbox ONLY) so the .app stays ~6 MB
+# 1. Build/cache minimal static FFmpeg (H.264 + VideoToolbox ONLY) & real SDL 2.30.11 so the
+#    .app stays ~6 MB and never accidentally bundles Homebrew's `sdl2-compat` (which dlopen()s SDL3).
 if [[ "$MINIMAL_FFMPEG" == "1" ]]; then
     if [[ ! -f "${DEPS_PREFIX}/lib/pkgconfig/libavcodec.pc" || ! -f "${DEPS_PREFIX}/lib/libavcodec.a" ]]; then
         echo "==> Building minimal static FFmpeg 6.1.2 (H.264 + VideoToolbox only) into ${DEPS_PREFIX}..."
         SRC_DIR="/tmp/xb-macos-src-${ARCH}"
         rm -rf "$SRC_DIR"
         mkdir -p "$SRC_DIR" "$DEPS_PREFIX"
-        curl -fsSL "https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz" -o "${SRC_DIR}/ffmpeg.tar.xz"
+        curl --connect-timeout 30 --max-time 180 -fsSL "https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz" -o "${SRC_DIR}/ffmpeg.tar.xz"
         tar -xf "${SRC_DIR}/ffmpeg.tar.xz" -C "$SRC_DIR"
         pushd "${SRC_DIR}/ffmpeg-6.1.2" >/dev/null
         ./configure \
@@ -68,6 +70,27 @@ if [[ "$MINIMAL_FFMPEG" == "1" ]]; then
     else
         echo "==> Reusing cached minimal static FFmpeg in ${DEPS_PREFIX}"
     fi
+
+    if [[ ! -f "${DEPS_PREFIX}/lib/pkgconfig/sdl2.pc" || ! -f "${DEPS_PREFIX}/lib/libSDL2-2.0.0.dylib" ]]; then
+        echo "==> Building classic SDL 2.30.11 (no sdl2-compat/SDL3 runtime dependency) into ${DEPS_PREFIX}..."
+        SDL_SRC_DIR="/tmp/xb-macos-sdl2-src-${ARCH}"
+        rm -rf "$SDL_SRC_DIR"
+        mkdir -p "$SDL_SRC_DIR" "$DEPS_PREFIX"
+        curl --connect-timeout 30 --max-time 180 -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-2.30.11/SDL2-2.30.11.tar.gz" -o "${SDL_SRC_DIR}/sdl2.tar.gz"
+        tar -xf "${SDL_SRC_DIR}/sdl2.tar.gz" -C "$SDL_SRC_DIR"
+        pushd "${SDL_SRC_DIR}/SDL2-2.30.11" >/dev/null
+        MACOSX_DEPLOYMENT_TARGET=12.0 ./configure \
+            --prefix="${DEPS_PREFIX}" \
+            --enable-shared \
+            --disable-static
+        make -j"$(sysctl -n hw.ncpu)"
+        make install
+        popd >/dev/null
+        rm -rf "$SDL_SRC_DIR"
+    else
+        echo "==> Reusing cached classic SDL 2.30.11 in ${DEPS_PREFIX}"
+    fi
+
     export PKG_CONFIG_PATH="${DEPS_PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 fi
 
@@ -178,7 +201,7 @@ resolve_dylib_path() {
     fi
     if [[ "$dep" == @rpath/* ]]; then
         local rel="${dep#@rpath/}"
-        for dir in "$(dirname "$parent")" /opt/homebrew/lib /usr/local/lib; do
+        for dir in "$(dirname "$parent")" "${DEPS_PREFIX}/lib" /opt/homebrew/lib /usr/local/lib; do
             [[ -f "${dir}/${rel}" ]] && { echo "${dir}/${rel}"; return 0; }
         done
     fi
@@ -240,6 +263,10 @@ done
 
 if [[ "$FAILED_GATE" -ne 0 ]]; then
     echo "FAIL: macOS bundle standalone verification failed!" >&2
+    exit 1
+fi
+if [[ -f "${FRAMEWORKS_DIR}/libSDL2-2.0.0.dylib" ]] && grep -aq "sdl2-compat" "${FRAMEWORKS_DIR}/libSDL2-2.0.0.dylib"; then
+    echo "FAIL: Bundled libSDL2 is sdl2-compat (hidden libSDL3 dlopen dependency)!" >&2
     exit 1
 fi
 echo "PASS: XboxStream.app depends ONLY on Apple system frameworks and bundled Frameworks/!"

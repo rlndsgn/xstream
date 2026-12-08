@@ -170,20 +170,21 @@ jobs:
   build-macos:
     name: macOS Apple Silicon (.app + .dmg)
     runs-on: macos-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Homebrew dependencies (opus, sdl2, pkgconf, librsvg)
+      - name: Install Homebrew dependencies (opus, pkgconf, librsvg)
         run: |
-          brew install opus sdl2 pkgconf librsvg
+          brew install opus pkgconf librsvg
 
-      - name: Cache minimal static FFmpeg (H.264 + VideoToolbox)
+      - name: Cache minimal static FFmpeg (H.264 + VideoToolbox) & classic SDL 2.30.11
         uses: actions/cache@v4
         with:
           path: /tmp/xb-macos-deps-arm64
-          key: xb-macos-ffmpeg612-arm64-v1
+          key: xb-macos-ffmpeg612-sdl23011-arm64-v1
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -199,6 +200,7 @@ jobs:
       - name: Run Rust unit & WebRTC loopback tests on macOS
         env:
           PKG_CONFIG_PATH: /tmp/xb-macos-deps-arm64/lib/pkgconfig
+          DYLD_LIBRARY_PATH: /tmp/xb-macos-deps-arm64/lib
         run: |
           cargo test --lib
           cargo test --test webrtc_loopback
