@@ -56,10 +56,12 @@ The first time you launch XboxStream, it shows a **Microsoft sign-in code** righ
 
 | Action | Controller | Keyboard |
 | :--- | :--- | :--- |
-| **Xbox Guide Button** | `View + LB + RB` | `Home` / `G` |
-| **Show / Hide Stats Overlay** | `View + Menu` | `F3` or `` ` `` |
+| **Xbox Guide Button** | `View + LB + RB` | **`P`** (or `Home` / `G`) |
+| **Show / Hide Stats Overlay** | `View + Menu` | **`F3`** (or `` ` ``) |
 | **Toggle Fullscreen** | — | `F11` / `Cmd+F` |
 | **Quit** | — | `Cmd+Q` / `Ctrl+Q` |
+
+> **Steam Deck Back Pedal Tip:** In Steam's controller layout for XboxStream, enable the back grip buttons and map **`L4` → `F3`** (toggle the performance stats overlay on/off) and **`R4` → `P`** (instant one-press Xbox Guide button)!
 
 ---
 
