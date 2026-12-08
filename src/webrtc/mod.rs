@@ -850,7 +850,7 @@ async fn run_session_inner(
     let ka_client = xhome.clone();
     let ka_path = session_path.to_string();
     let _ = std::thread::Builder::new()
-        .name("xboxstream-keepalive".into())
+        .name("xstream-keepalive".into())
         .spawn(move || {
             let Ok(ka_rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

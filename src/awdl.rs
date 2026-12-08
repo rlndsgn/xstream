@@ -5,14 +5,14 @@
 //! causing 50-150 ms latency spikes and visible frame hitches during Xbox Remote Play.
 //!
 //! Architecture:
-//! - Uses a one-time scoped `/etc/sudoers.d/xboxstream-awdl` rule (validated with `visudo -cf`)
+//! - Uses a one-time scoped `/etc/sudoers.d/xstream-awdl` rule (validated with `visudo -cf`)
 //!   that permits passwordless `sudo` for ONLY two literal commands:
 //!     `/sbin/ifconfig awdl0 down` and `/sbin/ifconfig awdl0 up`
 //! - Opens an unprivileged kernel `PF_ROUTE` socket (`socket(PF_ROUTE, SOCK_RAW, 0)`) and sleeps
 //!   in `poll()` at 0% CPU until the kernel emits `RTM_IFINFO` showing macOS (`wifid`/`sharingd`)
-//!   tried to revive `awdl0` while the XboxStream window is focused — slapping it back `down` in
+//!   tried to revive `awdl0` while the xStream window is focused — slapping it back `down` in
 //!   milliseconds before the Wi-Fi chip stalls.
-//! - The instant the user switches windows (`FocusLost`), minimizes, hides, or quits XboxStream,
+//! - The instant the user switches windows (`FocusLost`), minimizes, hides, or quits xStream,
 //!   suppression pauses and `/sbin/ifconfig awdl0 up` restores AirDrop/AirPlay/Continuity right away.
 //! - On non-macOS platforms (Steam Deck / Linux), this module compiles to a zero-overhead no-op.
 
@@ -30,8 +30,8 @@ mod imp {
     use std::time::{Duration, Instant};
     use tracing::{debug, info, warn};
 
-    pub const SUDOERS_PATH: &str = "/etc/sudoers.d/xboxstream-awdl";
-    const SUDOERS_TMP_PATH: &str = "/etc/sudoers.d/.xboxstream-awdl.tmp";
+    pub const SUDOERS_PATH: &str = "/etc/sudoers.d/xstream-awdl";
+    const SUDOERS_TMP_PATH: &str = "/etc/sudoers.d/.xstream-awdl.tmp";
     const IFCONFIG_BIN: &str = "/sbin/ifconfig";
     const SUDO_BIN: &str = "/usr/bin/sudo";
     const VISUDO_BIN: &str = "/usr/sbin/visudo";
@@ -136,8 +136,8 @@ mod imp {
 
     fn sudoers_file_contents(principal: &str) -> String {
         format!(
-            "# Managed by XboxStream (https://github.com/rlndsgn/xboxstream)\n\
-             # Permits focus-aware AWDL Wi-Fi hitch suppression only while XboxStream is active.\n\
+            "# Managed by xStream (https://github.com/rlndsgn/xstream)\n\
+             # Permits focus-aware AWDL Wi-Fi hitch suppression only while xStream is active.\n\
              {principal} ALL=(root) NOPASSWD: {IFCONFIG_BIN} awdl0 down, {IFCONFIG_BIN} awdl0 up\n"
         )
     }
@@ -150,8 +150,8 @@ mod imp {
             "set -e; \
              /usr/bin/install -d -m 0755 /etc/sudoers.d; \
              /usr/bin/printf '%s\\n' \
-               '# Managed by XboxStream (https://github.com/rlndsgn/xboxstream)' \
-               '# Permits focus-aware AWDL Wi-Fi hitch suppression only while XboxStream is active.' \
+               '# Managed by xStream (https://github.com/rlndsgn/xstream)' \
+               '# Permits focus-aware AWDL Wi-Fi hitch suppression only while xStream is active.' \
                '{line}' > '{SUDOERS_TMP_PATH}'; \
              /usr/sbin/chown root:wheel '{SUDOERS_TMP_PATH}'; \
              /bin/chmod 0440 '{SUDOERS_TMP_PATH}'; \
@@ -185,7 +185,7 @@ mod imp {
         );
     }
 
-    /// Installs the locked-down `/etc/sudoers.d/xboxstream-awdl` rule (validated via `visudo -cf`).
+    /// Installs the locked-down `/etc/sudoers.d/xstream-awdl` rule (validated via `visudo -cf`).
     /// Uses interactive `sudo` when running from a terminal TTY, or macOS's native admin dialog in GUI mode.
     pub fn install_sudoers_rule(prefer_gui: bool) -> Result<bool> {
         let principal = sudoers_principal();
@@ -206,7 +206,7 @@ mod imp {
         run_privileged_gui_script(&script)
     }
 
-    /// Removes `/etc/sudoers.d/xboxstream-awdl` and brings `awdl0` back up.
+    /// Removes `/etc/sudoers.d/xstream-awdl` and brings `awdl0` back up.
     pub fn remove_sudoers_rule(prefer_gui: bool) -> Result<bool> {
         let script = format!(
             "/bin/rm -f '{SUDOERS_PATH}' '{SUDOERS_TMP_PATH}'; \
@@ -242,7 +242,7 @@ mod imp {
             return PromptOutcome::Skipped;
         }
 
-        let applescript = r#"button returned of (display dialog "macOS AirDrop/AirPlay scanning (awdl0) causes periodic Wi-Fi lag spikes during Xbox streaming." & return & return & "Enable automatic stutter-free mode? XboxStream will pause awdl0 only while its window is focused and immediately restore AirDrop/AirPlay whenever you switch windows or quit." with title "XboxStream — Stutter-Free Wi-Fi Mode" buttons {"Don't Ask Again", "Not Now", "Enable (One-Time Setup)"} default button "Enable (One-Time Setup)" cancel button "Not Now")"#;
+        let applescript = r#"button returned of (display dialog "macOS AirDrop/AirPlay scanning (awdl0) causes periodic Wi-Fi lag spikes during Xbox streaming." & return & return & "Enable automatic stutter-free mode? xStream will pause awdl0 only while its window is focused and immediately restore AirDrop/AirPlay whenever you switch windows or quit." with title "xStream — Stutter-Free Wi-Fi Mode" buttons {"Don't Ask Again", "Not Now", "Enable (One-Time Setup)"} default button "Enable (One-Time Setup)" cancel button "Not Now")"#;
 
         let Ok(out) = Command::new("/usr/bin/osascript")
             .args(["-e", applescript])
@@ -310,7 +310,7 @@ mod imp {
             };
             if !is_authorized() {
                 info!(
-                    "[AWDL] macOS AWDL suppression not authorized yet. Run `xboxstream setup-awdl` for stutter-free Wi-Fi."
+                    "[AWDL] macOS AWDL suppression not authorized yet. Run `xstream setup-awdl` for stutter-free Wi-Fi."
                 );
                 return Self::inactive();
             }
@@ -336,7 +336,7 @@ mod imp {
             let c_clone = Arc::clone(&suppressed_count);
 
             let worker = thread::Builder::new()
-                .name("xboxstream-awdl".into())
+                .name("xstream-awdl".into())
                 .spawn(move || {
                     watcher_loop(wake_read_fd, initial_idx, f_clone, s_clone, c_clone);
                 })
@@ -666,7 +666,7 @@ mod imp {
         fn install_script_uses_visudo_validation() {
             let script = build_install_shell_script("alice");
             assert!(script.contains("/usr/sbin/visudo -cf"));
-            assert!(script.contains("/etc/sudoers.d/xboxstream-awdl"));
+            assert!(script.contains("/etc/sudoers.d/xstream-awdl"));
             assert!(script.contains("0440"));
         }
     }

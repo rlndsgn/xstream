@@ -6,32 +6,32 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
-use xboxstream::auth::AuthClient;
-use xboxstream::awdl::{
+use xstream::auth::AuthClient;
+use xstream::awdl::{
     PromptOutcome, install_sudoers_rule, is_authorized, maybe_prompt_first_run_setup,
     print_status_summary, remove_sudoers_rule,
 };
-use xboxstream::config::{
+use xstream::config::{
     default_config_path, default_token_path, load_app_config, load_tokens, save_app_config,
 };
-use xboxstream::diagnose::run_diagnose;
-use xboxstream::play::{PlayOptions, ReconnectContext, run_playable_client};
-use xboxstream::protocol::input::GamepadButtons;
-use xboxstream::render::PresentModePref;
-use xboxstream::render::gui_prompt::{run_graphical_device_login, show_graphical_error};
-use xboxstream::webrtc::lan::discover_local_ipv4_interfaces;
-use xboxstream::webrtc::{InputCommand, SessionRunConfig, run_headless_session};
-use xboxstream::xhome::wake::{ping_xbox_udp, wake_console};
-use xboxstream::xhome::{RemoteConsole, ResolutionProfile, XHomeClient};
+use xstream::diagnose::run_diagnose;
+use xstream::play::{PlayOptions, ReconnectContext, run_playable_client};
+use xstream::protocol::input::GamepadButtons;
+use xstream::render::PresentModePref;
+use xstream::render::gui_prompt::{run_graphical_device_login, show_graphical_error};
+use xstream::webrtc::lan::discover_local_ipv4_interfaces;
+use xstream::webrtc::{InputCommand, SessionRunConfig, run_headless_session};
+use xstream::xhome::wake::{ping_xbox_udp, wake_console};
+use xstream::xhome::{RemoteConsole, ResolutionProfile, XHomeClient};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "xboxstream",
+    name = "xstream",
     version,
-    about = "Down-to-the-metal native Linux/SteamOS & macOS Xbox Remote Play (xHome) client.\nRun with no arguments to launch directly into fullscreen play using ~/.config/xboxstream/config.json."
+    about = "Down-to-the-metal native Linux/SteamOS & macOS Xbox Remote Play (xHome) client.\nRun with no arguments to launch directly into fullscreen play using ~/.config/xstream/config.json."
 )]
 struct Cli {
-    /// Custom path to token cache JSON (default: OS config dir / xboxstream/tokens.json)
+    /// Custom path to token cache JSON (default: OS config dir / xstream/tokens.json)
     #[arg(long, global = true)]
     tokens: Option<PathBuf>,
 
@@ -43,7 +43,7 @@ struct Cli {
     #[arg(short, long, global = true)]
     verbose: bool,
 
-    /// Write a detailed session flight-recorder log (xboxstream_session_latest.log) next to the AppImage
+    /// Write a detailed session flight-recorder log (xstream_session_latest.log) next to the AppImage
     #[arg(long, global = true)]
     log: bool,
 
@@ -123,7 +123,7 @@ enum Commands {
     /// List all paired Xbox consoles available for Remote Play (/v6/servers/home)
     Consoles,
 
-    /// View or save persistent defaults in ~/.config/xboxstream/config.json (used for 1-click AppImage launch)
+    /// View or save persistent defaults in ~/.config/xstream/config.json (used for 1-click AppImage launch)
     Config {
         /// Default Xbox console name or serverId
         #[arg(long)]
@@ -169,7 +169,7 @@ enum Commands {
         #[arg(long)]
         audio_gain: Option<f32>,
 
-        /// macOS only: automatically suppress AWDL (`awdl0`) while XboxStream's window is focused (`true` or `false`)
+        /// macOS only: automatically suppress AWDL (`awdl0`) while xStream's window is focused (`true` or `false`)
         #[arg(long)]
         suppress_awdl: Option<bool>,
     },
@@ -190,7 +190,7 @@ enum Commands {
         #[arg(long)]
         ip: Ipv4Addr,
 
-        /// Xbox Live Device ID / Server ID (from `xboxstream consoles`)
+        /// Xbox Live Device ID / Server ID (from `xstream consoles`)
         #[arg(long)]
         live_id: String,
 
@@ -354,9 +354,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let default_level = if cli.verbose {
-        "xboxstream=debug,str0m=info"
+        "xstream=debug,str0m=info"
     } else {
-        "xboxstream=info,str0m=warn"
+        "xstream=info,str0m=warn"
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
     tracing_subscriber::fmt()
@@ -378,8 +378,8 @@ fn main() -> Result<()> {
         .build()
         .context("Failed to create Tokio runtime")?;
 
-    // Zero-arg launch (e.g. double-clicking xboxstream-x86_64.AppImage in Steam Gaming Mode)
-    // automatically launches `play` using saved preferences from `~/.config/xboxstream/config.json`.
+    // Zero-arg launch (e.g. double-clicking xstream-x86_64.AppImage in Steam Gaming Mode)
+    // automatically launches `play` using saved preferences from `~/.config/xstream/config.json`.
     let is_gui_launch = cli.command.is_none() || matches!(cli.command, Some(Commands::Play { .. }));
     let command = cli.command.unwrap_or(Commands::Play {
         console: None,
@@ -412,7 +412,7 @@ fn main() -> Result<()> {
                     "Already signed in with valid cached xHome token at {}.",
                     token_path.display()
                 );
-                println!("Use `xboxstream login --force` to re-authenticate.");
+                println!("Use `xstream login --force` to re-authenticate.");
                 return Ok(());
             }
 
@@ -527,7 +527,7 @@ fn main() -> Result<()> {
                 updated.suppress_awdl = true;
                 updated.awdl_prompt_dismissed = false;
                 let _ = save_app_config(&config_path, &updated);
-                println!("Done! XboxStream will now silence awdl0 only while focused and restore it on Cmd+Tab or exit.");
+                println!("Done! xStream will now silence awdl0 only while focused and restore it on Cmd+Tab or exit.");
                 print_status_summary();
             } else {
                 println!("Setup cancelled.");
@@ -539,7 +539,7 @@ fn main() -> Result<()> {
             println!("Removing scoped AWDL sudoers rule and restoring awdl0...");
             let removed = remove_sudoers_rule(false)?;
             if removed {
-                println!("Removed /etc/sudoers.d/xboxstream-awdl and restored awdl0.");
+                println!("Removed /etc/sudoers.d/xstream-awdl and restored awdl0.");
                 print_status_summary();
             } else {
                 println!("Removal cancelled.");
@@ -802,9 +802,9 @@ fn main() -> Result<()> {
                 eprintln!("[ERROR] {err_text}");
                 if is_gui_launch {
                     show_graphical_error(
-                        "XBOXSTREAM ERROR",
+                        "XSTREAM ERROR",
                         &err_text,
-                        "CHECK LOG: ~/.config/xboxstream/xboxstream.log",
+                        "CHECK LOG: ~/.config/xstream/xstream.log",
                         eff_fullscreen,
                     );
                 }
@@ -921,7 +921,7 @@ async fn resolve_client_and_console(
             })
             .ok_or_else(|| {
                 anyhow!(
-                    "Console `{query}` not found. Run `xboxstream consoles` to list available consoles."
+                    "Console `{query}` not found. Run `xstream consoles` to list available consoles."
                 )
             })?
             .clone()
@@ -950,7 +950,7 @@ async fn resolve_client_and_console(
         );
     } else if chosen.power_state.eq_ignore_ascii_case("Off") {
         bail!(
-            "Console `{}` reports powerState=Off. Power it on or pass --wake-ip <XBOX_LAN_IP> (or save it via `xboxstream config --wake-ip <IP>`) if it is in Sleep mode.",
+            "Console `{}` reports powerState=Off. Power it on or pass --wake-ip <XBOX_LAN_IP> (or save it via `xstream config --wake-ip <IP>`) if it is in Sleep mode.",
             chosen.device_name
         );
     }

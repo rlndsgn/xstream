@@ -155,16 +155,16 @@ jobs:
 
       - name: Smoke-test AppImage CLI entrypoints
         run: |
-          ./dist/xboxstream-x86_64.AppImage --appimage-extract-and-run --help
-          ./dist/xboxstream-x86_64.AppImage --appimage-extract-and-run play --help
-          ./dist/xboxstream-x86_64.AppImage --appimage-extract-and-run diagnose --help
-          ./dist/xboxstream-x86_64.AppImage --appimage-extract-and-run config --help
+          ./dist/xstream-x86_64.AppImage --appimage-extract-and-run --help
+          ./dist/xstream-x86_64.AppImage --appimage-extract-and-run play --help
+          ./dist/xstream-x86_64.AppImage --appimage-extract-and-run diagnose --help
+          ./dist/xstream-x86_64.AppImage --appimage-extract-and-run config --help
 
-      - name: Upload xboxstream-x86_64.AppImage artifact
+      - name: Upload xstream-x86_64.AppImage artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xboxstream-x86_64-AppImage
-          path: dist/xboxstream-x86_64.AppImage
+          name: xstream-x86_64-AppImage
+          path: dist/xstream-x86_64.AppImage
           retention-days: 30
 
   build-macos:
@@ -192,7 +192,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build standalone XboxStream.app & DMG
+      - name: Build standalone xStream.app & DMG
         run: |
           chmod +x packaging/build-macos-app.sh
           ./packaging/build-macos-app.sh
@@ -205,11 +205,11 @@ jobs:
           cargo test --lib
           cargo test --test webrtc_loopback
 
-      - name: Upload XboxStream-macos-arm64.dmg artifact
+      - name: Upload xStream-macos-arm64.dmg artifact
         uses: actions/upload-artifact@v4
         with:
-          name: XboxStream-macos-arm64-DMG
-          path: dist/XboxStream-macos-arm64.dmg
+          name: xStream-macos-arm64-DMG
+          path: dist/xStream-macos-arm64.dmg
           retention-days: 30
 
   publish-release:
@@ -229,6 +229,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release-assets/xboxstream-x86_64.AppImage
-            release-assets/XboxStream-macos-arm64.dmg
+            release-assets/xstream-x86_64.AppImage
+            release-assets/xStream-macos-arm64.dmg
           generate_release_notes: true

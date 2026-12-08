@@ -186,7 +186,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     // 4. Create optimal GPU presenter (Linux: Vulkan Zero-Copy DMA-BUF -> fallback SDL2; macOS: SDL2 Metal NV12)
     let (init_w, init_h) = default_window_size(opts.session.resolution.dimensions());
     let render_cfg = RenderConfig {
-        title: format!("XBOXSTREAM | {} | Connecting...", opts.session.console_name),
+        title: format!("XSTREAM | {} | Connecting...", opts.session.console_name),
         initial_width: init_w,
         initial_height: init_h,
         fullscreen: opts.fullscreen,
@@ -300,7 +300,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     );
     let mut boot_console = BootConsole::new(
         format!(
-            "XBOXSTREAM BIOS v{} // BARE-METAL xHOME",
+            "XSTREAM BIOS v{} // BARE-METAL xHOME",
             env!("CARGO_PKG_VERSION")
         ),
         hw_line,
@@ -333,7 +333,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         } else if opts.suppress_awdl {
             boot_console.push_line(
                 BootLogLevel::Info,
-                "macOS AWDL guard inactive (run `xboxstream setup-awdl` to eliminate Wi-Fi hitches)",
+                "macOS AWDL guard inactive (run `xstream setup-awdl` to eliminate Wi-Fi hitches)",
             );
         }
     }
@@ -395,7 +395,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     active_session_cfg.quiet_live_stdout = true;
 
     let init_title = format!(
-        "XBOXSTREAM | {} | Connecting...",
+        "XSTREAM | {} | Connecting...",
         active_session_cfg.console_name
     );
     #[cfg(target_os = "linux")]
@@ -432,7 +432,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     let flight_handle = flight_recorder.handle();
 
     println!();
-    println!("=== XBOXSTREAM Playable Pipeline Ready ===");
+    println!("=== XSTREAM Playable Pipeline Ready ===");
     println!("  Console:      {}", active_session_cfg.console_name);
     println!("  Video Decode: {}", decode_backend.label());
     println!("  Video Render: {presenter_label}");
@@ -513,7 +513,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let dec_flight = flight_handle.clone();
         let dec_stop = Arc::clone(&stop_decode);
         let decode_handle = thread::Builder::new()
-            .name("xboxstream-video-dec".into())
+            .name("xstream-video-dec".into())
             .spawn(move || {
                 let mut decoder = decoder;
                 let mut prev_au_assembled: Option<Instant> = None;
@@ -644,7 +644,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let cfg_for_session = active_session_cfg.clone();
 
         let net_handle = thread::Builder::new()
-            .name("xboxstream-webrtc".into())
+            .name("xstream-webrtc".into())
             .spawn(move || {
                 let res = rt_for_session.block_on(run_streaming_session(
                     xhome_for_session,
@@ -1280,14 +1280,14 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     tel.ice_route.as_str()
                 };
                 format!(
-                    "XBOXSTREAM | {} | {dims} {presented_fps:.1}fps {:.1}Mbps | RTT {rtt} | dec {dec_ms:.1}ms pres {pres_ms:.1}ms | {ice_short} | {}",
+                    "XSTREAM | {} | {dims} {presented_fps:.1}fps {:.1}Mbps | RTT {rtt} | dec {dec_ms:.1}ms pres {pres_ms:.1}ms | {ice_short} | {}",
                     active_session_cfg.console_name,
                     tel.bitrate_mbps,
                     decode_backend.label()
                 )
             } else {
                 format!(
-                    "XBOXSTREAM | {} | Connecting... | {}",
+                    "XSTREAM | {} | Connecting... | {}",
                     active_session_cfg.console_name,
                     decode_backend.label()
                 )
@@ -1330,7 +1330,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 };
                 boot_console.reset(
                     format!(
-                        "XBOXSTREAM BIOS v{} // {title_suffix}",
+                        "XSTREAM BIOS v{} // {title_suffix}",
                         env!("CARGO_PKG_VERSION")
                     ),
                     route_badge,
@@ -1431,7 +1431,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 } else {
                     boot_console.reset(
                         format!(
-                            "XBOXSTREAM BIOS v{} // STREAM LOST",
+                            "XSTREAM BIOS v{} // STREAM LOST",
                             env!("CARGO_PKG_VERSION")
                         ),
                         route_badge,
@@ -1486,7 +1486,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 } else {
                     boot_console.reset(
                         format!(
-                            "XBOXSTREAM BIOS v{} // DISCONNECTED",
+                            "XSTREAM BIOS v{} // DISCONNECTED",
                             env!("CARGO_PKG_VERSION")
                         ),
                         route_badge,
@@ -1529,7 +1529,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             {
                 boot_console.reset(
                     format!(
-                        "XBOXSTREAM BIOS v{} // XBOX DISCONNECTED",
+                        "XSTREAM BIOS v{} // XBOX DISCONNECTED",
                         env!("CARGO_PKG_VERSION")
                     ),
                     route_badge,
@@ -1593,7 +1593,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     }
                     boot_console.reset(
                         format!(
-                            "XBOXSTREAM BIOS v{} // RETRYING",
+                            "XSTREAM BIOS v{} // RETRYING",
                             env!("CARGO_PKG_VERSION")
                         ),
                         route_badge,
@@ -1847,7 +1847,7 @@ fn resolve_initial_session_with_boot_console(
         let res_profile = opts.session.resolution;
 
         let join_handle = thread::Builder::new()
-            .name("xboxstream-init-auth".into())
+            .name("xstream-init-auth".into())
             .spawn(move || {
                 let outcome = rt.block_on(try_resolve_initial(&ctx, res_profile, &status_tx));
                 let _ = done_tx.send((rt, outcome));
@@ -1937,7 +1937,7 @@ fn resolve_initial_session_with_boot_console(
                 }
                 boot_console.reset(
                     format!(
-                        "XBOXSTREAM BIOS v{} // RETRYING",
+                        "XSTREAM BIOS v{} // RETRYING",
                         env!("CARGO_PKG_VERSION")
                     ),
                     route_badge,
@@ -1977,7 +1977,7 @@ async fn try_resolve_initial(
             })
             .ok_or_else(|| {
                 anyhow!(
-                    "Console `{query}` not found. Run `xboxstream consoles` to list paired consoles."
+                    "Console `{query}` not found. Run `xstream consoles` to list paired consoles."
                 )
             })?
             .clone()
@@ -2144,7 +2144,7 @@ fn wait_for_wifi_and_reconnect(
     loop {
         boot_console.reset(
             format!(
-                "XBOXSTREAM BIOS v{} // {banner_title}",
+                "XSTREAM BIOS v{} // {banner_title}",
                 env!("CARGO_PKG_VERSION")
             ),
             route_badge,
@@ -2250,7 +2250,7 @@ fn wait_for_wifi_and_reconnect(
         let wake_target = reconnect_ctx.wake_ip.or(last_xbox_ip);
 
         let join_handle = thread::Builder::new()
-            .name("xboxstream-reconnect".into())
+            .name("xstream-reconnect".into())
             .spawn(move || {
                 let outcome = rt.block_on(async {
                     if let Some(ip) = wake_target {

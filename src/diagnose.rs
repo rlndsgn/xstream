@@ -141,7 +141,7 @@ impl SessionDiagnostics {
         let pwr_stats = StatSummary::from_slice(&self.power_watts);
 
         let mut out = String::new();
-        out.push_str("=== XBOXSTREAM SESSION DIAGNOSTIC REPORT ===\n");
+        out.push_str("=== XSTREAM SESSION DIAGNOSTIC REPORT ===\n");
         out.push_str(&format!("Timestamp (UTC):  {}\n", Utc::now().to_rfc3339()));
         out.push_str(&format!(
             "Platform:         {} / {}\n",
@@ -312,7 +312,7 @@ impl SessionDiagnostics {
 
 const MAX_DETAILED_ANOMALY_EVENTS: u64 = 600;
 
-/// Startup environment & pipeline metadata written at the top of `xboxstream_session_latest.log`.
+/// Startup environment & pipeline metadata written at the top of `xstream_session_latest.log`.
 #[derive(Debug, Clone)]
 pub struct SessionFlightHeader {
     pub console_name: String,
@@ -482,7 +482,7 @@ impl SessionFlightHandle {
         }
     }
 
-    /// Spawns a detached background forensic probe (`xboxstream-probe`) during `--log` sessions
+    /// Spawns a detached background forensic probe (`xstream-probe`) during `--log` sessions
     /// when a live lag meltdown is detected. Rate-limited to at most one probe every 30s and
     /// skipped during the first 10s warmup window. Never blocks the hot render/audio/network paths.
     pub fn maybe_trigger_spike_probe(&self, xbox_ip: Ipv4Addr, reason: String) {
@@ -511,7 +511,7 @@ impl SessionFlightHandle {
         let epoch = self.epoch;
 
         let spawned = thread::Builder::new()
-            .name("xboxstream-probe".into())
+            .name("xstream-probe".into())
             .spawn(move || {
                 let report = run_live_spike_probe(xbox_ip);
                 let done_ms = epoch.elapsed().as_millis() as u64;
@@ -529,7 +529,7 @@ impl SessionFlightHandle {
     }
 }
 
-/// Zero-hot-path-cost background session flight recorder writing `xboxstream_session_latest.log`
+/// Zero-hot-path-cost background session flight recorder writing `xstream_session_latest.log`
 /// right next to the AppImage (or executable / config directory fallback).
 pub struct SessionFlightRecorder {
     handle: SessionFlightHandle,
@@ -569,7 +569,7 @@ impl SessionFlightRecorder {
         let path_for_thread = path.clone();
 
         let writer_thread = thread::Builder::new()
-            .name("xboxstream-log".into())
+            .name("xstream-log".into())
             .spawn(move || {
                 let mut w = BufWriter::with_capacity(16 * 1024, file);
                 write_flight_header(&mut w, &path_for_thread, &header);
@@ -661,7 +661,7 @@ fn open_log_file_with_fallback(preferred: &Path) -> Option<(PathBuf, File)> {
         return Some((preferred.to_path_buf(), f));
     }
     if let Ok(report) = default_report_path() {
-        let fallback = report.with_file_name("xboxstream_session_latest.log");
+        let fallback = report.with_file_name("xstream_session_latest.log");
         if let Some(parent) = fallback.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -673,7 +673,7 @@ fn open_log_file_with_fallback(preferred: &Path) -> Option<(PathBuf, File)> {
 }
 
 fn write_flight_header(w: &mut BufWriter<File>, path: &Path, h: &SessionFlightHeader) {
-    let _ = writeln!(w, "=== XBOXSTREAM SESSION FLIGHT RECORDER ===");
+    let _ = writeln!(w, "=== XSTREAM SESSION FLIGHT RECORDER ===");
     let _ = writeln!(w, "Started (UTC):    {}", Utc::now().to_rfc3339());
     let _ = writeln!(w, "Log File:         {}", path.display());
     if let Ok(appimage) = std::env::var("APPIMAGE") {
@@ -1207,7 +1207,7 @@ impl StatSummary {
     }
 }
 
-/// Runs a standalone Steam Deck / LAN optimization audit (`xboxstream diagnose`).
+/// Runs a standalone Steam Deck / LAN optimization audit (`xstream diagnose`).
 pub async fn run_diagnose(
     xbox_ip: Option<Ipv4Addr>,
     count: usize,
@@ -1220,7 +1220,7 @@ pub async fn run_diagnose(
         report.push('\n');
     };
 
-    push("=== XBOXSTREAM NETWORK & HARDWARE OPTIMIZATION AUDIT ===".into());
+    push("=== XSTREAM NETWORK & HARDWARE OPTIMIZATION AUDIT ===".into());
     push(format!(
         "Platform: {} / {} | UTC: {}",
         std::env::consts::OS,
@@ -1401,7 +1401,7 @@ mod tests {
         SessionDiagnostics::push_sample(&mut diag.present_ms, 0.5);
 
         let text = diag.format_report();
-        assert!(text.contains("XBOXSTREAM SESSION DIAGNOSTIC REPORT"));
+        assert!(text.contains("XSTREAM SESSION DIAGNOSTIC REPORT"));
         assert!(text.contains("[PASS]"));
         assert!(text.contains("2560x1440"));
     }

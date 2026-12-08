@@ -1,5 +1,5 @@
-#ifndef XBOXSTREAM_AUDIO_PIPEWIRE_H
-#define XBOXSTREAM_AUDIO_PIPEWIRE_H
+#ifndef XSTREAM_AUDIO_PIPEWIRE_H
+#define XSTREAM_AUDIO_PIPEWIRE_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -33,4 +33,4 @@ void xb_pipewire_audio_stop(XbPipeWireAudio *pw);
 }
 #endif
 
-#endif /* XBOXSTREAM_AUDIO_PIPEWIRE_H */
+#endif /* XSTREAM_AUDIO_PIPEWIRE_H */

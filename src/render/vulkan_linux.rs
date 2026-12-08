@@ -359,7 +359,7 @@ impl VulkanLinuxPresenter {
             .collect::<std::result::Result<_, _>>()?;
         let ext_ptrs: Vec<*const i8> = ext_cstrings.iter().map(|s| s.as_ptr()).collect();
 
-        let app_name = CString::new("xboxstream")?;
+        let app_name = CString::new("xstream")?;
         let app_info = vk::ApplicationInfo::default()
             .application_name(&app_name)
             .application_version(vk::make_api_version(0, 0, 2, 0))

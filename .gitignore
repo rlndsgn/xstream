@@ -2,7 +2,7 @@
 /dist
 *.AppImage
 *.dmg
-XboxStream.app
+xStream.app
 *.log
 .DS_Store
 tokens.json

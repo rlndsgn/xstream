@@ -1,5 +1,5 @@
-#ifndef XBOXSTREAM_VIDEO_DECODE_H
-#define XBOXSTREAM_VIDEO_DECODE_H
+#ifndef XSTREAM_VIDEO_DECODE_H
+#define XSTREAM_VIDEO_DECODE_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -167,4 +167,4 @@ void xb_decoded_frame_unlock_nv12(XbDecodedFrame *frame);
 }
 #endif
 
-#endif /* XBOXSTREAM_VIDEO_DECODE_H */
+#endif /* XSTREAM_VIDEO_DECODE_H */

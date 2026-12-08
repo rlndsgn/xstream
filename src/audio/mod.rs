@@ -345,7 +345,7 @@ impl AudioEngine {
         let dec_counters = Arc::clone(&counters);
 
         let decode_thread = thread::Builder::new()
-            .name("xboxstream-audio-dec".into())
+            .name("xstream-audio-dec".into())
             .spawn(move || {
                 let mut decoder = match OpusDecoder::new(OPUS_SAMPLE_RATE, OPUS_CHANNELS) {
                     Ok(d) => d,

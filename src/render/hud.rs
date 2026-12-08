@@ -508,7 +508,7 @@ impl HudCanvas {
                 .unwrap_or_default()
         };
         let line0 = format!(
-            "XBOXSTREAM [{}]{pwr_str} (VIEW+MENU/F3)",
+            "XSTREAM [{}]{pwr_str} (VIEW+MENU/F3)",
             snap.console_name
         );
 
@@ -830,7 +830,7 @@ mod tests {
     #[test]
     fn renders_boot_console_without_panics() {
         let mut boot = BootConsole::new(
-            "XBOXSTREAM BIOS v0.1.0 // BARE-METAL xHOME",
+            "XSTREAM BIOS v0.1.0 // BARE-METAL xHOME",
             "DEC: VA-API ZERO-COPY | REN: VK DMA-BUF | AUD: PipeWire RT",
             "DIRECT-LAN",
             "1440P60 | 30000KBPS",

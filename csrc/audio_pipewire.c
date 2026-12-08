@@ -131,7 +131,7 @@ XbPipeWireAudio *xb_pipewire_audio_start(
     audio->pull_fn = pull_fn;
     audio->userdata = userdata;
 
-    audio->loop = pw_thread_loop_new("xboxstream-pw", NULL);
+    audio->loop = pw_thread_loop_new("xstream-pw", NULL);
     if (!audio->loop) {
         if (err_buf && err_buf_len) snprintf(err_buf, err_buf_len, "pw_thread_loop_new failed");
         free(audio);
@@ -145,7 +145,7 @@ XbPipeWireAudio *xb_pipewire_audio_start(
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Playback",
         PW_KEY_MEDIA_ROLE, "Game",
-        PW_KEY_APP_NAME, "xboxstream",
+        PW_KEY_APP_NAME, "xstream",
         PW_KEY_NODE_LATENCY, latency_prop,
         NULL
     );
@@ -154,7 +154,7 @@ XbPipeWireAudio *xb_pipewire_audio_start(
 
     audio->stream = pw_stream_new_simple(
         pw_thread_loop_get_loop(audio->loop),
-        "xboxstream-audio",
+        "xstream-audio",
         props,
         &stream_events,
         audio

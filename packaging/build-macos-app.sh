@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a lean, self-contained macOS `XboxStream.app` bundle + drag-to-Applications `.dmg`
+# Builds a lean, self-contained macOS `xStream.app` bundle + drag-to-Applications `.dmg`
 # with zero Homebrew dependencies required on end-user Macs.
 #
 # Architecture:
@@ -7,8 +7,8 @@
 #      ONLY the H.264 decoder + VideoToolbox hardware accelerator (~2 MB static, avoiding Homebrew
 #      FFmpeg's ~50 transitive dylibs) AND classic SDL 2.30.11 from source (avoiding Homebrew's
 #      `sdl2-compat`, which dynamically dlopen()s libSDL3 and pops a modal alert if unbundled).
-#   2. Compiles `xboxstream` in release mode linking minimal static FFmpeg + real SDL 2.30.11.
-#   3. Generates a full Retina `AppIcon.icns` from `packaging/xboxstream.svg` and writes a
+#   2. Compiles `xstream` in release mode linking minimal static FFmpeg + real SDL 2.30.11.
+#   3. Generates a full Retina `AppIcon.icns` from `packaging/xstream.svg` and writes a
 #      macOS-native `Info.plist` (Retina HiDPI, Local Network usage description, Game Mode).
 #   4. Bundles all remaining non-system dylibs (SDL2, libopus) into `Contents/Frameworks/`,
 #      rewrites every Mach-O install name to `@executable_path/../Frameworks/...`, verifies zero
@@ -28,8 +28,8 @@ ARCH="$(uname -m)"
 VERSION="${XB_APP_VERSION:-$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)}"
 DEPS_PREFIX="${XB_MACOS_DEPS_PREFIX:-/tmp/xb-macos-deps-${ARCH}}"
 DIST_DIR="${ROOT_DIR}/dist"
-APP_BUNDLE="${DIST_DIR}/XboxStream.app"
-OUT_DMG="${DIST_DIR}/XboxStream-macos-${ARCH}.dmg"
+APP_BUNDLE="${DIST_DIR}/xStream.app"
+OUT_DMG="${DIST_DIR}/xStream-macos-${ARCH}.dmg"
 MINIMAL_FFMPEG="${XB_MACOS_MINIMAL_FFMPEG:-1}"
 
 # 1. Build/cache minimal static FFmpeg (H.264 + VideoToolbox ONLY) & real SDL 2.30.11 so the
@@ -97,7 +97,7 @@ fi
 echo "==> Building release binary for macOS (${ARCH})..."
 cargo build --release
 
-BIN_PATH="${ROOT_DIR}/target/release/xboxstream"
+BIN_PATH="${ROOT_DIR}/target/release/xstream"
 if [[ ! -x "$BIN_PATH" ]]; then
     echo "ERROR: Missing compiled binary at $BIN_PATH" >&2
     exit 1
@@ -107,7 +107,7 @@ fi
 #    xattr detritus like `com.apple.FinderInfo` / `com.apple.fileprovider.fpfs#P` inside ~/Documents)
 WORK_TMP="$(mktemp -d /tmp/xb-macos-stage.XXXXXX)"
 trap 'rm -rf "$WORK_TMP"' EXIT
-STAGE_APP="${WORK_TMP}/XboxStream.app"
+STAGE_APP="${WORK_TMP}/xStream.app"
 
 echo "==> Assembling ${STAGE_APP}..."
 mkdir -p \
@@ -115,18 +115,18 @@ mkdir -p \
     "${STAGE_APP}/Contents/Frameworks" \
     "${STAGE_APP}/Contents/Resources"
 
-cp "$BIN_PATH" "${STAGE_APP}/Contents/MacOS/xboxstream"
-chmod +x "${STAGE_APP}/Contents/MacOS/xboxstream"
+cp "$BIN_PATH" "${STAGE_APP}/Contents/MacOS/xstream"
+chmod +x "${STAGE_APP}/Contents/MacOS/xstream"
 
-# Generate multi-resolution Retina AppIcon.icns from packaging/xboxstream.svg
+# Generate multi-resolution Retina AppIcon.icns from packaging/xstream.svg
 MASTER_PNG="${WORK_TMP}/icon_1024.png"
 
 if command -v rsvg-convert >/dev/null 2>&1; then
-    rsvg-convert -w 1024 -h 1024 "${ROOT_DIR}/packaging/xboxstream.svg" -o "$MASTER_PNG"
+    rsvg-convert -w 1024 -h 1024 "${ROOT_DIR}/packaging/xstream.svg" -o "$MASTER_PNG"
 elif command -v qlmanage >/dev/null 2>&1; then
-    qlmanage -t -s 1024 -o "$WORK_TMP" "${ROOT_DIR}/packaging/xboxstream.svg" >/dev/null 2>&1 || true
-    if [[ -f "${WORK_TMP}/xboxstream.svg.png" ]]; then
-        cp "${WORK_TMP}/xboxstream.svg.png" "$MASTER_PNG"
+    qlmanage -t -s 1024 -o "$WORK_TMP" "${ROOT_DIR}/packaging/xstream.svg" >/dev/null 2>&1 || true
+    if [[ -f "${WORK_TMP}/xstream.svg.png" ]]; then
+        cp "${WORK_TMP}/xstream.svg.png" "$MASTER_PNG"
     fi
 fi
 
@@ -141,7 +141,7 @@ if [[ -f "$MASTER_PNG" ]]; then
     iconutil -c icns "$ICONSET" -o "${STAGE_APP}/Contents/Resources/AppIcon.icns"
     echo "  [ICON] Generated AppIcon.icns"
 else
-    echo "  [WARN] Could not rasterize packaging/xboxstream.svg; continuing without custom .icns"
+    echo "  [WARN] Could not rasterize packaging/xstream.svg; continuing without custom .icns"
 fi
 
 # 3. Write Info.plist (HiDPI Retina, macOS Game Mode, Local Network permission prompt)
@@ -151,17 +151,17 @@ cat << EOF > "${STAGE_APP}/Contents/Info.plist"
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>XboxStream</string>
+    <string>xStream</string>
     <key>CFBundleDisplayName</key>
-    <string>XboxStream</string>
+    <string>xStream</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.rlndsgn.xboxstream</string>
+    <string>io.github.rlndsgn.xstream</string>
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleExecutable</key>
-    <string>xboxstream</string>
+    <string>xstream</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
@@ -175,7 +175,7 @@ cat << EOF > "${STAGE_APP}/Contents/Info.plist"
     <key>GCSupportsControllerUserInteraction</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>XboxStream connects directly to your Xbox console over your local network for low-latency Remote Play.</string>
+    <string>xStream connects directly to your Xbox console over your local network for low-latency Remote Play.</string>
 </dict>
 </plist>
 EOF
@@ -212,7 +212,7 @@ resolve_dylib_path() {
 }
 
 FRAMEWORKS_DIR="${STAGE_APP}/Contents/Frameworks"
-QUEUE=("${STAGE_APP}/Contents/MacOS/xboxstream")
+QUEUE=("${STAGE_APP}/Contents/MacOS/xstream")
 SEEN_NAMES="|"
 
 while [[ ${#QUEUE[@]} -gt 0 ]]; do
@@ -253,7 +253,7 @@ done
 # 5. Hard standalone verification gate: zero /opt/homebrew or /usr/local paths may remain!
 echo "==> Verifying standalone Mach-O library cleanliness..."
 FAILED_GATE=0
-for bin in "${STAGE_APP}/Contents/MacOS/xboxstream" "${FRAMEWORKS_DIR}/"*.dylib; do
+for bin in "${STAGE_APP}/Contents/MacOS/xstream" "${FRAMEWORKS_DIR}/"*.dylib; do
     [[ -e "$bin" ]] || continue
     while IFS= read -r dep; do
         [[ -n "$dep" ]] || continue
@@ -272,26 +272,26 @@ if [[ -f "${FRAMEWORKS_DIR}/libSDL2-2.0.0.dylib" ]] && grep -aq "sdl2-compat" "$
     echo "FAIL: Bundled libSDL2 is sdl2-compat (hidden libSDL3 dlopen dependency)!" >&2
     exit 1
 fi
-echo "PASS: XboxStream.app depends ONLY on Apple system frameworks and bundled Frameworks/!"
+echo "PASS: xStream.app depends ONLY on Apple system frameworks and bundled Frameworks/!"
 
 # 6. Strip Finder/quarantine xattrs & ad-hoc sign in /tmp so iCloud FileProvider cannot interfere
-echo "==> Ad-hoc code signing XboxStream.app..."
+echo "==> Ad-hoc code signing xStream.app..."
 xattr -cr "$STAGE_APP"
 codesign --force --deep --sign - "$STAGE_APP"
 
 # Smoke-test the bundled binary
-"${STAGE_APP}/Contents/MacOS/xboxstream" --help >/dev/null
+"${STAGE_APP}/Contents/MacOS/xstream" --help >/dev/null
 
 # 7. Pack a clean drag-to-Applications compressed DMG from the signed /tmp bundle
 echo "==> Packing ${OUT_DMG}..."
 mkdir -p "$DIST_DIR"
 DMG_STAGE="${WORK_TMP}/dmg_stage"
 mkdir -p "$DMG_STAGE"
-cp -R "$STAGE_APP" "${DMG_STAGE}/XboxStream.app"
+cp -R "$STAGE_APP" "${DMG_STAGE}/xStream.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 rm -f "$OUT_DMG"
 hdiutil create \
-    -volname "XboxStream" \
+    -volname "xStream" \
     -srcfolder "$DMG_STAGE" \
     -ov \
     -format UDZO \

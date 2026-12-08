@@ -5,8 +5,8 @@ use str0m::change::SdpAnswer;
 use str0m::media::{Direction, MediaKind};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, RtcConfig};
-use xboxstream::protocol::{control, input, message};
-use xboxstream::webrtc::sdp::optimize_local_offer_sdp;
+use xstream::protocol::{control, input, message};
+use xstream::webrtc::sdp::optimize_local_offer_sdp;
 
 /// Verifies our exact str0m 0.26 client setup (H.264 High Profile priority, b=AS/b=TIAS
 /// injection, RecvOnly audio/video, ordered controlV1/1.0/messageV1/chatV1 DataChannels,

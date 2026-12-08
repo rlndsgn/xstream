@@ -244,7 +244,7 @@ impl AuthClient {
     ) -> Result<XHomeCredentials> {
         let mut store = load_tokens(token_path)?.ok_or_else(|| {
             anyhow!(
-                "No saved tokens at {}. Run `xboxstream login` first.",
+                "No saved tokens at {}. Run `xstream login` first.",
                 token_path.display()
             )
         })?;
@@ -309,7 +309,7 @@ impl AuthClient {
 
         loop {
             if std::time::Instant::now() >= deadline {
-                bail!("Device code expired before sign-in completed. Run `xboxstream login` again.");
+                bail!("Device code expired before sign-in completed. Run `xstream login` again.");
             }
 
             sleep(std::time::Duration::from_secs(interval_secs)).await;
@@ -349,7 +349,7 @@ impl AuthClient {
                         continue;
                     }
                     "expired_token" => {
-                        bail!("Device code expired. Please run `xboxstream login` again.");
+                        bail!("Device code expired. Please run `xstream login` again.");
                     }
                     "authorization_declined" => {
                         bail!("Sign-in was declined by user.");
@@ -385,7 +385,7 @@ impl AuthClient {
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!(
-                "Failed to refresh MSA token (HTTP {status}): {body}. Try running `xboxstream login --force`."
+                "Failed to refresh MSA token (HTTP {status}): {body}. Try running `xstream login --force`."
             );
         }
 

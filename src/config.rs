@@ -5,8 +5,8 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-/// Persistent user preferences stored in `~/.config/xboxstream/config.json` so launching
-/// `xboxstream` (or the Steam Deck AppImage) with zero CLI arguments uses your preferred setup.
+/// Persistent user preferences stored in `~/.config/xstream/config.json` so launching
+/// `xstream` (or the Steam Deck AppImage) with zero CLI arguments uses your preferred setup.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -25,7 +25,7 @@ pub struct AppConfig {
     pub deadzone: f32,
     pub rumble_gain: f32,
     pub drm_node: Option<String>,
-    /// macOS only: automatically suppress `awdl0` (AirDrop/AirPlay scanning) while XboxStream's
+    /// macOS only: automatically suppress `awdl0` (AirDrop/AirPlay scanning) while xStream's
     /// window is focused to eliminate periodic Wi-Fi hitches, restoring it on unfocus/exit.
     pub suppress_awdl: bool,
     /// macOS only: set to true if the user clicked "Don't Ask Again" on the one-time AWDL setup dialog.
@@ -123,35 +123,35 @@ impl TokenStore {
     }
 }
 
-/// Returns the default token file path (`~/.config/xboxstream/tokens.json` on Linux/SteamOS,
+/// Returns the default token file path (`~/.config/xstream/tokens.json` on Linux/SteamOS,
 /// or platform config dir on macOS).
 pub fn default_token_path() -> Result<PathBuf> {
     let base = dirs::config_dir().context("Could not determine OS config directory")?;
-    Ok(base.join("xboxstream").join("tokens.json"))
+    Ok(base.join("xstream").join("tokens.json"))
 }
 
-/// Returns the default user preferences file (`~/.config/xboxstream/config.json`).
+/// Returns the default user preferences file (`~/.config/xstream/config.json`).
 pub fn default_config_path() -> Result<PathBuf> {
     let base = dirs::config_dir().context("Could not determine OS config directory")?;
-    Ok(base.join("xboxstream").join("config.json"))
+    Ok(base.join("xstream").join("config.json"))
 }
 
 /// Returns the path where the automatic post-session diagnostic report is saved.
 pub fn default_report_path() -> Result<PathBuf> {
     let base = dirs::config_dir().context("Could not determine OS config directory")?;
-    Ok(base.join("xboxstream").join("last_session_report.txt"))
+    Ok(base.join("xstream").join("last_session_report.txt"))
 }
 
 /// Resolves the preferred session flight-recorder log path:
 /// 1. Same directory as the `.AppImage` file (via the AppImage runtime's `APPIMAGE` env var),
-///    so on Steam Deck it lands right next to `xboxstream-x86_64.AppImage` in your Applications folder.
+///    so on Steam Deck it lands right next to `xstream-x86_64.AppImage` in your Applications folder.
 /// 2. Otherwise the executable's directory (when not inside a read-only `/tmp/.mount_*` AppImage mount).
-/// 3. Fallback: `~/.config/xboxstream/xboxstream_session_latest.log`.
+/// 3. Fallback: `~/.config/xstream/xstream_session_latest.log`.
 pub fn resolve_session_log_path(
     appimage_env: Option<&std::ffi::OsStr>,
     current_exe: Option<&Path>,
 ) -> PathBuf {
-    const LOG_FILENAME: &str = "xboxstream_session_latest.log";
+    const LOG_FILENAME: &str = "xstream_session_latest.log";
 
     if let Some(appimage) = appimage_env
         && !appimage.is_empty()
@@ -285,13 +285,13 @@ mod tests {
     fn resolves_session_log_next_to_appimage() {
         let p = resolve_session_log_path(
             Some(std::ffi::OsStr::new(
-                "/home/deck/Applications/xboxstream-x86_64.AppImage",
+                "/home/deck/Applications/xstream-x86_64.AppImage",
             )),
-            Some(Path::new("/tmp/.mount_xbox123/usr/bin/xboxstream")),
+            Some(Path::new("/tmp/.mount_xbox123/usr/bin/xstream")),
         );
         assert_eq!(
             p,
-            PathBuf::from("/home/deck/Applications/xboxstream_session_latest.log")
+            PathBuf::from("/home/deck/Applications/xstream_session_latest.log")
         );
     }
 }

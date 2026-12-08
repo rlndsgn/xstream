@@ -12,7 +12,7 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     // Probe include paths first (without emitting link flags yet) so our C static library
-    // `xboxstream_video_decode` is placed BEFORE `libavcodec`/`libavutil` on the GNU ld
+    // `xstream_video_decode` is placed BEFORE `libavcodec`/`libavutil` on the GNU ld
     // command line — required when linking static `libavcodec.a` + `libavutil.a` on Linux!
     let avcodec_inc = pkg_config::Config::new()
         .cargo_metadata(false)
@@ -77,7 +77,7 @@ fn main() {
             for inc in &pw.include_paths {
                 pw_cc.include(inc);
             }
-            pw_cc.compile("xboxstream_pipewire");
+            pw_cc.compile("xstream_pipewire");
         } else {
             println!(
                 "cargo:warning=libpipewire-0.3 not found via pkg-config; Linux audio will use SDL2 backend."
@@ -86,10 +86,10 @@ fn main() {
     }
 
     // Compile our C video shim BEFORE emitting downstream library link flags
-    video_cc.compile("xboxstream_video_decode");
+    video_cc.compile("xstream_video_decode");
 
     // Emit library link flags in strict dependency order:
-    // xboxstream_video_decode -> libavcodec -> libavutil -> (libva, libva-drm, libdrm, m)
+    // xstream_video_decode -> libavcodec -> libavutil -> (libva, libva-drm, libdrm, m)
     pkg_config::Config::new()
         .probe("libavcodec")
         .expect("Failed to emit link flags for libavcodec");

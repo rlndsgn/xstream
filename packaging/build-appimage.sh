@@ -14,9 +14,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-BIN_PATH="${ROOT_DIR}/target/release/xboxstream"
+BIN_PATH="${ROOT_DIR}/target/release/xstream"
 APPDIR="${ROOT_DIR}/dist/AppDir"
-OUT_APPIMAGE="${ROOT_DIR}/dist/xboxstream-x86_64.AppImage"
+OUT_APPIMAGE="${ROOT_DIR}/dist/xstream-x86_64.AppImage"
 
 if [[ "$(uname -s)" != "Linux" ]]; then
     echo "ERROR: build-appimage.sh must run on Linux x86_64 (e.g. GitHub Actions ubuntu-22.04)." >&2
@@ -34,22 +34,22 @@ fi
 rm -rf "$APPDIR"
 mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/lib" "${ROOT_DIR}/dist"
 
-cp "$BIN_PATH" "${APPDIR}/usr/bin/xboxstream"
-chmod +x "${APPDIR}/usr/bin/xboxstream"
+cp "$BIN_PATH" "${APPDIR}/usr/bin/xstream"
+chmod +x "${APPDIR}/usr/bin/xstream"
 
-cp "${ROOT_DIR}/packaging/xboxstream.desktop" "${APPDIR}/xboxstream.desktop"
+cp "${ROOT_DIR}/packaging/xstream.desktop" "${APPDIR}/xstream.desktop"
 
 # Generate crisp 256x256 PNG icon so appimagetool validates .DirIcon cleanly
 if command -v rsvg-convert >/dev/null 2>&1; then
-    rsvg-convert -w 256 -h 256 "${ROOT_DIR}/packaging/xboxstream.svg" -o "${APPDIR}/xboxstream.png"
-    cp "${APPDIR}/xboxstream.png" "${APPDIR}/.DirIcon"
+    rsvg-convert -w 256 -h 256 "${ROOT_DIR}/packaging/xstream.svg" -o "${APPDIR}/xstream.png"
+    cp "${APPDIR}/xstream.png" "${APPDIR}/.DirIcon"
 else
-    cp "${ROOT_DIR}/packaging/xboxstream.svg" "${APPDIR}/xboxstream.svg"
-    cp "${ROOT_DIR}/packaging/xboxstream.svg" "${APPDIR}/.DirIcon"
+    cp "${ROOT_DIR}/packaging/xstream.svg" "${APPDIR}/xstream.svg"
+    cp "${ROOT_DIR}/packaging/xstream.svg" "${APPDIR}/.DirIcon"
 fi
 
 # AppRun: sets LD_LIBRARY_PATH to bundled libs (minimal dlopen SDL2 + libopus),
-# and captures stdout/stderr to ~/.config/xboxstream/xboxstream.log when launched graphically
+# and captures stdout/stderr to ~/.config/xstream/xstream.log when launched graphically
 # (e.g. from Steam Deck Gaming Mode) so errors are never lost.
 cat << 'EOF' > "${APPDIR}/AppRun"
 #!/usr/bin/env bash
@@ -58,11 +58,11 @@ HERE="$(dirname "$(readlink -f "$0")")"
 export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 if [[ ! -t 1 && $# -eq 0 ]]; then
-    LOG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/xboxstream"
+    LOG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/xstream"
     mkdir -p "$LOG_DIR"
-    exec "${HERE}/usr/bin/xboxstream" > "${LOG_DIR}/xboxstream.log" 2>&1
+    exec "${HERE}/usr/bin/xstream" > "${LOG_DIR}/xstream.log" 2>&1
 else
-    exec "${HERE}/usr/bin/xboxstream" "$@"
+    exec "${HERE}/usr/bin/xstream" "$@"
 fi
 EOF
 chmod +x "${APPDIR}/AppRun"
@@ -115,7 +115,7 @@ done
 # Hard SteamOS compatibility gate: verify zero Ubuntu-only libs remain unresolved or leaked!
 echo "==> Verifying SteamOS dynamic library cleanliness..."
 FAILED_GATE=0
-for bin in "${APPDIR}/usr/bin/xboxstream" "${APPDIR}/usr/lib/"*.so*; do
+for bin in "${APPDIR}/usr/bin/xstream" "${APPDIR}/usr/lib/"*.so*; do
     [[ -e "$bin" ]] || continue
     while IFS= read -r line; do
         if [[ "$line" == *"not found"* ]]; then

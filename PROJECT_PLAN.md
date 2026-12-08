@@ -1,4 +1,4 @@
-# XBOXSTREAM — Native Linux / SteamOS Xbox Remote Play Client Plan
+# XSTREAM — Native Linux / SteamOS Xbox Remote Play Client Plan
 
 > **Document Purpose:** Architecture overview, verified protocol notes, and technical handoff brief for developers and AI coding sessions.
 > **Current Status:** Production-ready native client for Steam Deck (OLED & LCD), Linux x86_64, and macOS — featuring `str0m` Sans-I/O WebRTC, VA-API → DMA-BUF → Vulkan zero-copy rendering with GPU-to-GPU `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` → `VK_KHR_external_semaphore_fd` overlap, OS `Condvar` frame wake (~0.07 ms), PipeWire RT 5.3 ms audio with soft-limited gain boost, multi-controller Steam Input hot-plug, retro BIOS boot/reconnect console, SteamOS sleep/wake handling, mid-stream stall auto-reconnect, live telemetry HUD, opt-in `--log` flight recorder, and automated SteamOS AppImage CI.
@@ -52,7 +52,7 @@ Keep these verified constraints in mind to avoid wasted effort or outdated assum
 
 ## 4. Network & Host Diagnostics Checklist
 
-Use `xboxstream diagnose --ip <xbox-lan-ip>` to verify whether latency lives in the Wi-Fi / router layer:
+Use `xstream diagnose --ip <xbox-lan-ip>` to verify whether latency lives in the Wi-Fi / router layer:
 
 1. **Test Raw LAN Stability (Client → Xbox):**
    * From terminal: `ping -i 0.05 <xbox-lan-ip>` for 60 seconds.
@@ -97,7 +97,7 @@ Use `xboxstream diagnose --ip <xbox-lan-ip>` to verify whether latency lives in 
    │  │ Direct LAN UDP (WebRTC SRTP Video/Audio + SCTP DataChannels)
    ▼  │ (Strict host↔host ICE preferred; zero mDNS obfuscation)
 ┌──────────────────────────────────────────────────────────────────────┐
-│                      XBOXSTREAM Native Client                        │
+│                      XSTREAM Native Client                        │
 │                                                                      │
 │  ┌───────────────────────┐   ┌────────────────────────────────────┐  │
 │  │ Auth & xHome Signaling│   │       WebRTC Transport Engine      │  │
@@ -158,7 +158,7 @@ Keep the entire streaming engine to **5 purpose-built threads** with **zero busy
 ### 7.2 Authentication & `xHome` Session Flow
 1. **OAuth / MSA Login:** Device-code or PKCE browser flow (one-time login) producing a refreshable MSA token.
 2. **Xbox Live Token Exchange:** MSA → XBL User Token → XSTS Token → GSSV `xHome` Streaming Token (`xhome.gssv-play-prod.xboxlive.com`).
-3. **Token Persistence:** Store tokens securely in Linux Secret Service (`libsecret` / KWallet) or user-only (`0600`) encrypted config under `$XDG_CONFIG_HOME/xboxstream/`.
+3. **Token Persistence:** Store tokens securely in Linux Secret Service (`libsecret` / KWallet) or user-only (`0600`) encrypted config under `$XDG_CONFIG_HOME/xstream/`.
 4. **Console Discovery & Wake:**
    * Fetch paired consoles (`serverId` / LiveID) from `xHome` consoles endpoint.
    * Support local UDP Wake-on-Xbox magic packet (port **5050**) to wake sleeping consoles without cloud delay.
@@ -220,7 +220,7 @@ Toggleable via Steam Deck shortcut (e.g., `Steam/View + Menu` or dedicated hotke
 Once a language is chosen, keep protocol volatility strictly isolated from the native media/GPU engine:
 
 ```text
-xboxstream/
+xstream/
 ├── docs/                  # Protocol notes, packet captures, benchmark results
 ├── src/
 │   ├── auth/              # MSA OAuth, XBL/XSTS/GSSV token exchange & secure storage
@@ -255,7 +255,7 @@ xboxstream/
   * `src/render/` — Raw `ash` Vulkan zero-copy DMA-BUF renderer (`vulkan_linux.rs`: `VASurfaceID`-keyed `VkImage` cache, `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_KHR_sampler_ycbcr_conversion` BT.709 NV12, `QUEUE_FAMILY_EXTERNAL` barriers, `IMMEDIATE`/`MAILBOX`, pure-Rust SPIR-V shaders) + SDL2 Metal BT.709 NV12 presenter (`sdl_presenter.rs`) for macOS / fallback.
   * `csrc/audio_pipewire.c` + `src/audio/` — Zero-copy `Arc<[u8]>` Opus RTP handoff → `libopus` 48 kHz stereo `f32` decoder + PLC → lock-free `rtrb` SPSC ring buffer with drift trimming → native PipeWire RT (5.3 ms quantum on Linux) / SDL2 CoreAudio (5.3 ms on macOS).
   * `src/input/` — SDL2 hot-plug `GameController`, radial deadzone, all 15 Xbox buttons, main + impulse-trigger rumble feedback, and full keyboard fallback.
-  * `src/play.rs` + `xboxstream play` CLI subcommand + `DELETE`-first graceful shutdown (fixing double Xbox disconnect toast).
+  * `src/play.rs` + `xstream play` CLI subcommand + `DELETE`-first graceful shutdown (fixing double Xbox disconnect toast).
 * **Exit Criteria:** Playable end-to-end with hardware-decoded video, synchronized low-latency audio, responsive gamepad/keyboard input & rumble, live window title telemetry, and clean single-toast shutdown.
 
 ### Milestone 3: Latency Hardening & 1440p Optimization

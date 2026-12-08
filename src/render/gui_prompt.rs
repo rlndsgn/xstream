@@ -1,5 +1,5 @@
 //! Self-contained graphical SDL2 screens for first-run Microsoft Device Code sign-in
-//! and error reporting — ensuring launching `xboxstream-x86_64.AppImage` in Steam Deck
+//! and error reporting — ensuring launching `xstream-x86_64.AppImage` in Steam Deck
 //! Gaming Mode (without any terminal) is 100% visible, controller-navigable, and never silent.
 
 use crate::auth::{AuthClient, DeviceLoginPrompt};
@@ -166,7 +166,7 @@ pub fn run_graphical_device_login(
         }
     }
 
-    let mut wb = video.window("XBOXSTREAM — Sign In", SCREEN_W, SCREEN_H);
+    let mut wb = video.window("XSTREAM — Sign In", SCREEN_W, SCREEN_H);
     wb.position_centered().resizable();
     if fullscreen {
         wb.fullscreen_desktop();
@@ -226,7 +226,7 @@ pub fn run_graphical_device_login(
         let mut img = SimpleCanvas::new(SCREEN_W, SCREEN_H, [13, 17, 23, 255]);
         // Emerald top header bar
         img.fill_rect(0, 0, SCREEN_W, 74, [16, 124, 16, 255]);
-        img.draw_centered_text(24, "XBOXSTREAM - MICROSOFT SIGN-IN", 4, [255, 255, 255, 255]);
+        img.draw_centered_text(24, "XSTREAM - MICROSOFT SIGN-IN", 4, [255, 255, 255, 255]);
 
         img.draw_centered_text(115, "1. OPEN THIS PAGE ON YOUR PHONE OR PC:", 3, [209, 213, 219, 255]);
         img.draw_centered_text(155, &prompt.verification_uri, 4, [56, 189, 248, 255]);

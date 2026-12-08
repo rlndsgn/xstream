@@ -2990,7 +2990,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "xboxstream"
+name = "xstream"
 version = "0.1.0"
 dependencies = [
  "anyhow",

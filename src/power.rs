@@ -61,7 +61,7 @@ impl PowerMonitor {
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
             let cmd_slot = Arc::clone(&active_cmd_tx);
             let thread = std::thread::Builder::new()
-                .name("xboxstream-power".into())
+                .name("xstream-power".into())
                 .spawn(move || {
                     linux_logind::run_monitor_thread(tx, cmd_slot, wake_ui, stop_rx);
                 })
@@ -222,7 +222,7 @@ mod linux_logind {
                 "Inhibit",
                 &(
                     "sleep",
-                    "xboxstream",
+                    "xstream",
                     "Pause Xbox game and disconnect cleanly before sleep",
                     "delay",
                 ),
