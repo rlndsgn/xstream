@@ -1,0 +1,175 @@
+name: Build SteamOS / Linux AppImage
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  XB_DEPS_PREFIX: /tmp/xb-deps
+
+jobs:
+  build-appimage:
+    name: Linux x86_64 AppImage (Steam Deck / SteamOS)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools & SteamOS-compatible host dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            nasm \
+            yasm \
+            pkg-config \
+            curl \
+            file \
+            librsvg2-bin \
+            libopus-dev \
+            libva-dev \
+            libdrm-dev \
+            libpipewire-0.3-dev \
+            libvulkan-dev \
+            libgl-dev \
+            libegl-dev \
+            libwayland-dev \
+            wayland-protocols \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxfixes-dev \
+            libxinerama-dev \
+            libxss-dev \
+            libasound2-dev \
+            libpulse-dev
+
+      - name: Cache minimal static FFmpeg (H.264 + VA-API) & dlopen-only SDL2
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: /tmp/xb-deps
+          key: xb-deps-ffmpeg612-sdl23011-v2
+
+      - name: Build minimal static FFmpeg 6.1.2 (H.264 + VA-API only) & dlopen-only SDL2 2.30.11
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/xb-src "${XB_DEPS_PREFIX}"
+          cd /tmp/xb-src
+
+          echo "==> Building minimal static FFmpeg 6.1.2 (H.264 decoder + VA-API hwaccel ONLY)..."
+          curl -fsSL https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz -o ffmpeg.tar.xz
+          tar -xf ffmpeg.tar.xz
+          cd ffmpeg-6.1.2
+          ./configure \
+            --prefix="${XB_DEPS_PREFIX}" \
+            --enable-static \
+            --disable-shared \
+            --enable-pic \
+            --disable-programs \
+            --disable-doc \
+            --disable-avdevice \
+            --disable-avformat \
+            --disable-swresample \
+            --disable-swscale \
+            --disable-postproc \
+            --disable-avfilter \
+            --disable-everything \
+            --disable-autodetect \
+            --enable-avcodec \
+            --enable-avutil \
+            --enable-decoder=h264 \
+            --enable-vaapi \
+            --enable-libdrm \
+            --enable-hwaccel=h264_vaapi
+          make -j"$(nproc)"
+          make install
+
+          echo "==> Building dlopen-only SDL2 2.30.11 (zero Ubuntu-specific SONAMEs!)..."
+          cd /tmp/xb-src
+          curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-2.30.11/SDL2-2.30.11.tar.gz -o sdl2.tar.gz
+          tar -xf sdl2.tar.gz
+          cmake -S SDL2-2.30.11 -B build-sdl2 -G Ninja \
+            -DCMAKE_INSTALL_PREFIX="${XB_DEPS_PREFIX}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_SHARED=ON \
+            -DSDL_STATIC=OFF \
+            -DSDL_TEST=OFF \
+            -DSDL_WAYLAND=ON \
+            -DSDL_WAYLAND_SHARED=ON \
+            -DSDL_X11=ON \
+            -DSDL_X11_SHARED=ON \
+            -DSDL_VULKAN=ON \
+            -DSDL_PIPEWIRE=ON \
+            -DSDL_PIPEWIRE_SHARED=ON \
+            -DSDL_PULSEAUDIO=ON \
+            -DSDL_PULSEAUDIO_SHARED=ON \
+            -DSDL_ALSA=ON \
+            -DSDL_ALSA_SHARED=ON \
+            -DSDL_HIDAPI=ON \
+            -DSDL_HIDAPI_LIBUSB=OFF \
+            -DSDL_DBUS=OFF \
+            -DSDL_IBUS=OFF \
+            -DSDL_FCITX=OFF \
+            -DSDL_LIBUDEV=OFF
+          cmake --build build-sdl2
+          cmake --install build-sdl2
+
+          echo "==> Verifying minimal SDL2 ldd (must only depend on libc/libm/libdl/libpthread):"
+          ldd "${XB_DEPS_PREFIX}/lib/libSDL2-2.0.so.0"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit & WebRTC loopback tests on Linux
+        env:
+          PKG_CONFIG_PATH: /tmp/xb-deps/lib/pkgconfig
+          LD_LIBRARY_PATH: /tmp/xb-deps/lib
+        run: |
+          cargo test --lib
+          cargo test --test webrtc_loopback
+
+      - name: Build Steam Deck / Linux AppImage
+        env:
+          PKG_CONFIG_PATH: /tmp/xb-deps/lib/pkgconfig
+          LD_LIBRARY_PATH: /tmp/xb-deps/lib
+        run: |
+          chmod +x packaging/build-appimage.sh
+          ./packaging/build-appimage.sh
+
+      - name: Smoke-test AppImage CLI entrypoints
+        run: |
+          ./dist/xboxstream-x86_64.AppImage --appimage-extract-and-run --help
+          ./dist/xboxstream-x86_64.AppImage --appimage-extract-and-run play --help
+          ./dist/xboxstream-x86_64.AppImage --appimage-extract-and-run diagnose --help
+          ./dist/xboxstream-x86_64.AppImage --appimage-extract-and-run config --help
+
+      - name: Upload xboxstream-x86_64.AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xboxstream-x86_64-AppImage
+          path: dist/xboxstream-x86_64.AppImage
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/xboxstream-x86_64.AppImage
+          generate_release_notes: true

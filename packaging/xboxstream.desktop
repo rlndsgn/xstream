@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=XboxStream
+Comment=Down-to-the-metal native Xbox Remote Play client for Steam Deck & Linux
+Exec=xboxstream
+Icon=xboxstream
+Categories=Game;Network;
+Terminal=false
+StartupNotify=false

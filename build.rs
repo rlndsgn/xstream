@@ -1,0 +1,120 @@
+use std::env;
+
+fn main() {
+    println!("cargo:rerun-if-changed=csrc/video_decode.h");
+    println!("cargo:rerun-if-changed=csrc/video_decode.c");
+    println!("cargo:rerun-if-changed=csrc/audio_pipewire.h");
+    println!("cargo:rerun-if-changed=csrc/audio_pipewire.c");
+
+    println!("cargo:rustc-check-cfg=cfg(xb_has_vaapi)");
+    println!("cargo:rustc-check-cfg=cfg(xb_has_pipewire)");
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    // Probe include paths first (without emitting link flags yet) so our C static library
+    // `xboxstream_video_decode` is placed BEFORE `libavcodec`/`libavutil` on the GNU ld
+    // command line — required when linking static `libavcodec.a` + `libavutil.a` on Linux!
+    let avcodec_inc = pkg_config::Config::new()
+        .cargo_metadata(false)
+        .probe("libavcodec")
+        .expect("Failed to find FFmpeg `libavcodec` via pkg-config. Install ffmpeg development libraries.");
+    let avutil_inc = pkg_config::Config::new()
+        .cargo_metadata(false)
+        .probe("libavutil")
+        .expect("Failed to find FFmpeg `libavutil` via pkg-config. Install ffmpeg development libraries.");
+
+    let mut video_cc = cc::Build::new();
+    video_cc
+        .file("csrc/video_decode.c")
+        .include("csrc")
+        .flag_if_supported("-Wall")
+        .flag_if_supported("-Wextra")
+        .flag_if_supported("-Wno-unused-parameter");
+
+    for inc in avcodec_inc
+        .include_paths
+        .iter()
+        .chain(avutil_inc.include_paths.iter())
+    {
+        video_cc.include(inc);
+    }
+
+    let mut has_linux_vaapi = false;
+    let mut has_linux_pipewire = false;
+
+    if target_os == "linux" {
+        if let (Ok(va), Ok(va_drm)) = (
+            pkg_config::Config::new().cargo_metadata(false).probe("libva"),
+            pkg_config::Config::new()
+                .cargo_metadata(false)
+                .probe("libva-drm"),
+        ) {
+            has_linux_vaapi = true;
+            println!("cargo:rustc-cfg=xb_has_vaapi");
+            video_cc.define("XB_HAS_VAAPI", Some("1"));
+            for inc in va.include_paths.iter().chain(va_drm.include_paths.iter()) {
+                video_cc.include(inc);
+            }
+        } else {
+            println!(
+                "cargo:warning=libva/libva-drm not found via pkg-config; Linux VA-API zero-copy decode disabled at compile time."
+            );
+        }
+
+        if let Ok(pw) = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe("libpipewire-0.3")
+        {
+            has_linux_pipewire = true;
+            println!("cargo:rustc-cfg=xb_has_pipewire");
+            let mut pw_cc = cc::Build::new();
+            pw_cc
+                .file("csrc/audio_pipewire.c")
+                .include("csrc")
+                .flag_if_supported("-Wall")
+                .flag_if_supported("-Wextra")
+                .flag_if_supported("-Wno-unused-parameter");
+            for inc in &pw.include_paths {
+                pw_cc.include(inc);
+            }
+            pw_cc.compile("xboxstream_pipewire");
+        } else {
+            println!(
+                "cargo:warning=libpipewire-0.3 not found via pkg-config; Linux audio will use SDL2 backend."
+            );
+        }
+    }
+
+    // Compile our C video shim BEFORE emitting downstream library link flags
+    video_cc.compile("xboxstream_video_decode");
+
+    // Emit library link flags in strict dependency order:
+    // xboxstream_video_decode -> libavcodec -> libavutil -> (libva, libva-drm, libdrm, m)
+    pkg_config::Config::new()
+        .probe("libavcodec")
+        .expect("Failed to emit link flags for libavcodec");
+    pkg_config::Config::new()
+        .probe("libavutil")
+        .expect("Failed to emit link flags for libavutil");
+    pkg_config::Config::new()
+        .probe("opus")
+        .expect("Failed to find `opus` via pkg-config. Install libopus development libraries.");
+
+    if target_os == "macos" {
+        println!("cargo:rustc-link-lib=framework=CoreVideo");
+        println!("cargo:rustc-link-lib=framework=VideoToolbox");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        println!("cargo:rustc-link-lib=framework=CoreMedia");
+    } else if target_os == "linux" {
+        if has_linux_vaapi {
+            let _ = pkg_config::Config::new().probe("libva");
+            let _ = pkg_config::Config::new().probe("libva-drm");
+            let _ = pkg_config::Config::new().probe("libdrm");
+        }
+        if has_linux_pipewire {
+            let _ = pkg_config::Config::new().probe("libpipewire-0.3");
+        }
+        println!("cargo:rustc-link-lib=m");
+        println!("cargo:rustc-link-lib=pthread");
+    }
+}
