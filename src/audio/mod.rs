@@ -303,10 +303,102 @@ mod pipewire_ffi {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod coreaudio_ffi {
+    use super::RtAudioPuller;
+    use std::ffi::{CStr, c_char, c_void};
+
+    #[repr(C)]
+    struct XbCoreAudio {
+        _private: [u8; 0],
+    }
+
+    type XbCoreAudioPullFn =
+        unsafe extern "C" fn(userdata: *mut c_void, out_samples: *mut f32, num_floats: usize);
+
+    unsafe extern "C" {
+        fn xb_coreaudio_start(
+            sample_rate: u32,
+            channels: u32,
+            preferred_frames: u32,
+            pull_fn: XbCoreAudioPullFn,
+            userdata: *mut c_void,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> *mut XbCoreAudio;
+
+        fn xb_coreaudio_stop(ca: *mut XbCoreAudio);
+    }
+
+    unsafe extern "C" fn pull_trampoline(
+        userdata: *mut c_void,
+        out_samples: *mut f32,
+        num_floats: usize,
+    ) {
+        if userdata.is_null() || out_samples.is_null() || num_floats == 0 {
+            return;
+        }
+        let puller = unsafe { &mut *(userdata as *mut RtAudioPuller) };
+        let slice = unsafe { std::slice::from_raw_parts_mut(out_samples, num_floats) };
+        puller.pull_interleaved_f32(slice);
+    }
+
+    pub struct CoreAudioOutput {
+        raw: *mut XbCoreAudio,
+        puller_ptr: *mut RtAudioPuller,
+    }
+
+    impl CoreAudioOutput {
+        pub fn start(
+            sample_rate: u32,
+            channels: u32,
+            preferred_frames: u32,
+            puller: RtAudioPuller,
+        ) -> std::result::Result<Self, (RtAudioPuller, anyhow::Error)> {
+            let puller_ptr = Box::into_raw(Box::new(puller));
+            let mut err_buf = [0 as c_char; 256];
+            let raw = unsafe {
+                xb_coreaudio_start(
+                    sample_rate,
+                    channels,
+                    preferred_frames,
+                    pull_trampoline,
+                    puller_ptr as *mut c_void,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                let recovered = unsafe { *Box::from_raw(puller_ptr) };
+                let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                return Err((recovered, anyhow::anyhow!("CoreAudio AudioUnit start failed: {msg}")));
+            }
+            Ok(Self { raw, puller_ptr })
+        }
+    }
+
+    impl Drop for CoreAudioOutput {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { xb_coreaudio_stop(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+            if !self.puller_ptr.is_null() {
+                unsafe { drop(Box::from_raw(self.puller_ptr)) };
+                self.puller_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 enum AudioOutputBackend {
     #[cfg(all(target_os = "linux", xb_has_pipewire))]
     PipeWire(pipewire_ffi::PipeWireOutput),
+    #[cfg(target_os = "macos")]
+    CoreAudio(coreaudio_ffi::CoreAudioOutput),
     Sdl2(AudioDevice<SdlAudioPullCallback>),
 }
 
@@ -448,13 +540,32 @@ impl AudioEngine {
             }
         }
 
-        #[cfg(not(all(target_os = "linux", xb_has_pipewire)))]
+        #[cfg(target_os = "macos")]
+        {
+            // Direct CoreAudio AudioUnit HALOutput at 128 frames (2.67 ms @ 48 kHz)
+            match coreaudio_ffi::CoreAudioOutput::start(
+                OPUS_SAMPLE_RATE,
+                OPUS_CHANNELS as u32,
+                128,
+                puller,
+            ) {
+                Ok(ca) => {
+                    return Ok((AudioOutputBackend::CoreAudio(ca), "CoreAudio RT (2.7ms)"));
+                }
+                Err((recovered_puller, e)) => {
+                    warn!("Direct CoreAudio AudioUnit unavailable ({e}); falling back to SDL2 audio");
+                    return Self::open_sdl_output(sdl_audio, recovered_puller);
+                }
+            }
+        }
+
+        #[cfg(not(any(all(target_os = "linux", xb_has_pipewire), target_os = "macos")))]
         {
             Self::open_sdl_output(sdl_audio, puller)
         }
     }
 
-    #[cfg_attr(all(target_os = "linux", xb_has_pipewire), allow(dead_code))]
+    #[cfg_attr(any(all(target_os = "linux", xb_has_pipewire), target_os = "macos"), allow(dead_code))]
     fn open_sdl_output(
         sdl_audio: &sdl2::AudioSubsystem,
         puller: RtAudioPuller,

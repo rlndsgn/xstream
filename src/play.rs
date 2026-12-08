@@ -12,11 +12,13 @@ use crate::render::hud::{
     BootConsole, BootLogLevel, BootStatusEvent, HudCanvas, HudSnapshot, SystemPowerReading,
     read_system_power_status,
 };
+#[cfg(target_os = "macos")]
+use crate::render::metal_macos::MetalMacosPresenter;
 use crate::render::sdl_presenter::{SdlPresenter, SdlTextureCache};
 #[cfg(target_os = "linux")]
 use crate::render::vulkan_linux::{VulkanLinuxPresenter, VulkanPresentTimings};
 use crate::render::{PresentModePref, RenderConfig};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::video::decoder::DecodeBackend;
 use crate::video::decoder::{DecodedFrame, VideoDecoder};
 use crate::video::depacketizer::VideoAccessUnit;
@@ -75,6 +77,115 @@ pub struct PlayOptions {
     pub suppress_awdl: bool,
     pub enable_session_log: bool,
     pub reconnect: ReconnectContext,
+}
+
+enum DesktopPresenter {
+    Sdl(SdlPresenter),
+    #[cfg(target_os = "macos")]
+    Metal(MetalMacosPresenter),
+}
+
+impl DesktopPresenter {
+    fn backend_label(&self) -> &str {
+        match self {
+            Self::Sdl(p) => p.backend_label(),
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => p.backend_label(),
+        }
+    }
+
+    fn sdl_texture_creator(&self) -> Option<sdl2::render::TextureCreator<sdl2::video::WindowContext>> {
+        match self {
+            Self::Sdl(p) => Some(p.texture_creator()),
+            #[cfg(target_os = "macos")]
+            Self::Metal(_) => None,
+        }
+    }
+
+    fn set_window_title(&mut self, title: &str) {
+        match self {
+            Self::Sdl(p) => p.set_window_title(title),
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => p.set_window_title(title),
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) -> Result<bool> {
+        match self {
+            Self::Sdl(p) => p.toggle_fullscreen(),
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => p.toggle_fullscreen(),
+        }
+    }
+
+    fn release_boot_texture(&mut self, sdl_cache: &mut Option<SdlTextureCache<'_>>) {
+        match self {
+            Self::Sdl(_) => {
+                if let Some(cache) = sdl_cache.as_mut() {
+                    cache.release_boot_texture();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => p.release_boot_texture(),
+        }
+    }
+
+    fn present_boot_screen(
+        &mut self,
+        sdl_cache: &mut Option<SdlTextureCache<'_>>,
+        rgba: &[u8],
+    ) -> Result<()> {
+        match self {
+            Self::Sdl(p) => {
+                if let Some(cache) = sdl_cache.as_mut() {
+                    p.present_boot_screen(cache, rgba)?;
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => p.present_boot_screen(rgba),
+        }
+    }
+
+    fn present_frame(
+        &mut self,
+        sdl_cache: &mut Option<SdlTextureCache<'_>>,
+        frame: DecodedFrame,
+        hud_overlay: Option<(&[u8], bool)>,
+    ) -> Result<u64> {
+        match self {
+            Self::Sdl(p) => {
+                if let Some(cache) = sdl_cache.as_mut() {
+                    p.present_frame(cache, frame, hud_overlay)?;
+                    Ok(p.last_present_us)
+                } else {
+                    Ok(0)
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => {
+                p.present_frame(frame, hud_overlay)?;
+                Ok(p.last_present_us)
+            }
+        }
+    }
+
+    fn present_cached_hud(
+        &mut self,
+        sdl_cache: &mut Option<SdlTextureCache<'_>>,
+        hud_overlay: Option<(&[u8], bool)>,
+    ) -> Result<()> {
+        match self {
+            Self::Sdl(p) => {
+                if let Some(cache) = sdl_cache.as_mut() {
+                    p.present_cached_hud(cache, hud_overlay)?;
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => p.present_cached_hud(hud_overlay),
+        }
+    }
 }
 
 enum SessionLoopExit {
@@ -224,13 +335,40 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
     #[cfg(target_os = "linux")]
     let mut sdl_presenter = if vulkan_presenter.is_none() {
-        Some(SdlPresenter::new(&video_subsys, &render_cfg)?)
+        Some(DesktopPresenter::Sdl(SdlPresenter::new(
+            &video_subsys,
+            &render_cfg,
+        )?))
     } else {
         None
     };
 
-    #[cfg(not(target_os = "linux"))]
-    let mut sdl_presenter = Some(SdlPresenter::new(&video_subsys, &render_cfg)?);
+    #[cfg(target_os = "macos")]
+    let mut sdl_presenter = if decode_backend == DecodeBackend::VideoToolboxHw
+        && !opts.force_sdl_presenter
+    {
+        match MetalMacosPresenter::new(&video_subsys, &render_cfg) {
+            Ok(metal) => Some(DesktopPresenter::Metal(metal)),
+            Err(e) => {
+                warn!("Metal Zero-Copy init failed ({e}); falling back to SDL2 presenter");
+                Some(DesktopPresenter::Sdl(SdlPresenter::new(
+                    &video_subsys,
+                    &render_cfg,
+                )?))
+            }
+        }
+    } else {
+        Some(DesktopPresenter::Sdl(SdlPresenter::new(
+            &video_subsys,
+            &render_cfg,
+        )?))
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let mut sdl_presenter = Some(DesktopPresenter::Sdl(SdlPresenter::new(
+        &video_subsys,
+        &render_cfg,
+    )?));
 
     let presenter_label: String = {
         #[cfg(target_os = "linux")]
@@ -272,7 +410,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         .unwrap_or_else(|| "None detected yet (hot-plug ready; Keyboard active)".into());
 
     // 5. Persistent UI / Presenter / Boot Console state shared across startup & sleep/wake
-    let sdl_tex_creator = sdl_presenter.as_ref().map(SdlPresenter::texture_creator);
+    let sdl_tex_creator = sdl_presenter
+        .as_ref()
+        .and_then(DesktopPresenter::sdl_texture_creator);
     let mut sdl_tex_cache = sdl_tex_creator.as_ref().map(SdlTextureCache::new);
 
     let mut event_pump = sdl
@@ -1075,8 +1215,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         session_started_at.elapsed().as_secs_f64()
                     ),
                 });
-                if let Some(ref mut cache) = sdl_tex_cache {
-                    cache.release_boot_texture();
+                if let Some(ref mut pres) = sdl_presenter {
+                    pres.release_boot_texture(&mut sdl_tex_cache);
                 }
             }
             if first_frame_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)) {
@@ -1119,26 +1259,30 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     last_acquire_us = t.acquire_us;
                     last_submit_us = t.submit_us;
                     r
-                } else if let (Some(pres), Some(cache)) =
-                    (sdl_presenter.as_mut(), sdl_tex_cache.as_mut())
-                {
-                    let r = pres.present_frame(cache, frame, hud_arg);
-                    last_present_us = pres.last_present_us;
-                    r
+                } else if let Some(pres) = sdl_presenter.as_mut() {
+                    match pres.present_frame(&mut sdl_tex_cache, frame, hud_arg) {
+                        Ok(us) => {
+                            last_present_us = us;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     Ok(())
                 }
 
                 #[cfg(not(target_os = "linux"))]
-                if let (Some(pres), Some(cache)) =
-                    (sdl_presenter.as_mut(), sdl_tex_cache.as_mut())
-                {
-                    let r = pres.present_frame(cache, frame, hud_arg);
-                    last_present_us = pres.last_present_us;
-                    last_fence_us = 0;
-                    last_acquire_us = 0;
-                    last_submit_us = last_present_us;
-                    r
+                if let Some(pres) = sdl_presenter.as_mut() {
+                    match pres.present_frame(&mut sdl_tex_cache, frame, hud_arg) {
+                        Ok(us) => {
+                            last_present_us = us;
+                            last_fence_us = 0;
+                            last_acquire_us = 0;
+                            last_submit_us = us;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     Ok(())
                 }
@@ -1223,19 +1367,15 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 #[cfg(target_os = "linux")]
                 if let Some(ref mut vk) = vulkan_presenter {
                     vk.present_cached_hud(hud_arg)
-                } else if let (Some(pres), Some(cache)) =
-                    (sdl_presenter.as_mut(), sdl_tex_cache.as_mut())
-                {
-                    pres.present_cached_hud(cache, hud_arg)
+                } else if let Some(pres) = sdl_presenter.as_mut() {
+                    pres.present_cached_hud(&mut sdl_tex_cache, hud_arg)
                 } else {
                     Ok(())
                 }
 
                 #[cfg(not(target_os = "linux"))]
-                if let (Some(pres), Some(cache)) =
-                    (sdl_presenter.as_mut(), sdl_tex_cache.as_mut())
-                {
-                    pres.present_cached_hud(cache, hud_arg)
+                if let Some(pres) = sdl_presenter.as_mut() {
+                    pres.present_cached_hud(&mut sdl_tex_cache, hud_arg)
                 } else {
                     Ok(())
                 }
@@ -1742,7 +1882,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 fn present_boot_screen(
     boot_console: &BootConsole,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
-    sdl_presenter: &mut Option<SdlPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
     sdl_tex_cache: &mut Option<SdlTextureCache<'_>>,
 ) {
     #[cfg(target_os = "linux")]
@@ -1750,14 +1890,16 @@ fn present_boot_screen(
         let _ = vk.present_boot_screen(&boot_console.rgba);
         return;
     }
-    if let (Some(pres), Some(cache)) = (sdl_presenter.as_mut(), sdl_tex_cache.as_mut()) {
-        let _ = pres.present_boot_screen(cache, &boot_console.rgba);
+    if let Some(pres) = sdl_presenter.as_mut() {
+        let _ = pres.present_boot_screen(sdl_tex_cache, &boot_console.rgba);
     }
 }
 
 fn short_render_label(label: &str) -> &str {
     if label.contains("VK DMA-BUF") {
         "VK DMA-BUF"
+    } else if label.contains("Metal ZERO-COPY") {
+        "Metal 0-COPY"
     } else if label.contains("Metal") {
         "SDL Metal"
     } else if label.contains("OpenGL") {
@@ -1860,7 +2002,7 @@ fn resolve_initial_session_with_boot_console(
     boot_console: &mut BootConsole,
     route_badge: &str,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
-    sdl_presenter: &mut Option<SdlPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
     sdl_tex_cache: &mut Option<SdlTextureCache<'_>>,
 ) -> ReconnectOutcome {
     loop {
@@ -2075,7 +2217,7 @@ fn wait_for_wake(
     input_mgr: &mut InputManager,
     suspend_clock: &mut SuspendClockDetector,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
-    sdl_presenter: &mut Option<SdlPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
 ) -> bool {
     suspend_clock.reset();
     loop {
@@ -2162,7 +2304,7 @@ fn wait_for_wifi_and_reconnect(
     banner_reason: &str,
     skip_dhcp_settle: bool,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
-    sdl_presenter: &mut Option<SdlPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
     sdl_tex_cache: &mut Option<SdlTextureCache<'_>>,
 ) -> ReconnectOutcome {
     loop {
@@ -2515,7 +2657,7 @@ fn process_event(
     latest_changed_frame: &mut Option<GamepadInputFrame>,
     cmd_tx: &tokio_mpsc::UnboundedSender<InputCommand>,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
-    sdl_presenter: &mut Option<SdlPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
 ) {
     if ev.is_user_event() {
         if ev.as_user_event_type::<SessionEndedWake>().is_some() && exit_reason.is_none() {

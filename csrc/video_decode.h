@@ -163,6 +163,12 @@ int32_t xb_decoded_frame_lock_nv12(
 
 void xb_decoded_frame_unlock_nv12(XbDecodedFrame *frame);
 
+/*
+ * Returns the borrowed underlying `CVPixelBufferRef` (as `void *`) on macOS VideoToolbox frames
+ * for true zero-copy Metal `CVMetalTextureCache` presentation (NULL on non-macOS).
+ */
+void *xb_decoded_frame_cv_pixel_buffer(const XbDecodedFrame *frame);
+
 #ifdef __cplusplus
 }
 #endif

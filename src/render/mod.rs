@@ -1,5 +1,7 @@
 pub mod gui_prompt;
 pub mod hud;
+#[cfg(target_os = "macos")]
+pub mod metal_macos;
 pub mod sdl_presenter;
 pub mod spirv;
 #[cfg(target_os = "linux")]

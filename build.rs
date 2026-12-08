@@ -3,16 +3,65 @@ use std::env;
 fn main() {
     println!("cargo:rerun-if-changed=csrc/video_decode.h");
     println!("cargo:rerun-if-changed=csrc/video_decode.c");
+    println!("cargo:rerun-if-changed=csrc/video_decode_macos.m");
     println!("cargo:rerun-if-changed=csrc/audio_pipewire.h");
     println!("cargo:rerun-if-changed=csrc/audio_pipewire.c");
+    println!("cargo:rerun-if-changed=csrc/audio_coreaudio.h");
+    println!("cargo:rerun-if-changed=csrc/audio_coreaudio.c");
     println!("cargo:rerun-if-changed=csrc/macos_native.h");
     println!("cargo:rerun-if-changed=csrc/macos_native.m");
+    println!("cargo:rerun-if-changed=csrc/metal_presenter_macos.h");
+    println!("cargo:rerun-if-changed=csrc/metal_presenter_macos.m");
 
     println!("cargo:rustc-check-cfg=cfg(xb_has_vaapi)");
     println!("cargo:rustc-check-cfg=cfg(xb_has_pipewire)");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
+    if target_os == "macos" {
+        // Pure Apple Silicon / macOS native stack: ZERO FFmpeg dependency!
+        // Uses direct VideoToolbox (VTDecompressionSession), direct Metal zero-copy
+        // (CVMetalTextureCache -> CAMetalLayer), direct CoreAudio (AudioUnit HALOutput),
+        // plus Foundation/IOKit App Nap & lid sleep/wake integration.
+        let mut mac_objc = cc::Build::new();
+        mac_objc
+            .file("csrc/macos_native.m")
+            .file("csrc/video_decode_macos.m")
+            .file("csrc/metal_presenter_macos.m")
+            .include("csrc")
+            .flag("-fobjc-arc")
+            .flag_if_supported("-Wall")
+            .flag_if_supported("-Wextra")
+            .flag_if_supported("-Wno-unused-parameter");
+        mac_objc.compile("xstream_macos_native");
+
+        let mut mac_audio = cc::Build::new();
+        mac_audio
+            .file("csrc/audio_coreaudio.c")
+            .include("csrc")
+            .flag_if_supported("-Wall")
+            .flag_if_supported("-Wextra")
+            .flag_if_supported("-Wno-unused-parameter");
+        mac_audio.compile("xstream_coreaudio");
+
+        pkg_config::Config::new()
+            .probe("opus")
+            .expect("Failed to find `opus` via pkg-config. Install libopus development libraries.");
+
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=IOKit");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
+        println!("cargo:rustc-link-lib=framework=CoreVideo");
+        println!("cargo:rustc-link-lib=framework=VideoToolbox");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        println!("cargo:rustc-link-lib=framework=CoreMedia");
+        println!("cargo:rustc-link-lib=framework=AudioToolbox");
+        println!("cargo:rustc-link-lib=framework=CoreAudio");
+        return;
+    }
+
+    // Linux / SteamOS (and other non-macOS targets): FFmpeg VA-API zero-copy + PipeWire RT
     // Probe include paths first (without emitting link flags yet) so our C static library
     // `xstream_video_decode` is placed BEFORE `libavcodec`/`libavutil` on the GNU ld
     // command line — required when linking static `libavcodec.a` + `libavutil.a` on Linux!
@@ -102,24 +151,7 @@ fn main() {
         .probe("opus")
         .expect("Failed to find `opus` via pkg-config. Install libopus development libraries.");
 
-    if target_os == "macos" {
-        let mut mac_cc = cc::Build::new();
-        mac_cc
-            .file("csrc/macos_native.m")
-            .include("csrc")
-            .flag("-fobjc-arc")
-            .flag_if_supported("-Wall")
-            .flag_if_supported("-Wextra")
-            .flag_if_supported("-Wno-unused-parameter");
-        mac_cc.compile("xstream_macos_native");
-
-        println!("cargo:rustc-link-lib=framework=Foundation");
-        println!("cargo:rustc-link-lib=framework=IOKit");
-        println!("cargo:rustc-link-lib=framework=CoreVideo");
-        println!("cargo:rustc-link-lib=framework=VideoToolbox");
-        println!("cargo:rustc-link-lib=framework=CoreFoundation");
-        println!("cargo:rustc-link-lib=framework=CoreMedia");
-    } else if target_os == "linux" {
+    if target_os == "linux" {
         if has_linux_vaapi {
             let _ = pkg_config::Config::new().probe("libva");
             let _ = pkg_config::Config::new().probe("libva-drm");

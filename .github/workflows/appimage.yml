@@ -176,15 +176,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Homebrew dependencies (opus, pkgconf, librsvg)
+      - name: Install Homebrew dependencies (opus, pkgconf)
         run: |
-          brew install opus pkgconf librsvg
+          brew install opus pkgconf
 
-      - name: Cache minimal static FFmpeg (H.264 + VideoToolbox) & classic SDL 2.30.11
+      - name: Cache classic SDL 2.30.11 (zero FFmpeg on macOS)
         uses: actions/cache@v4
         with:
           path: /tmp/xb-macos-deps-arm64
-          key: xb-macos-ffmpeg612-sdl23011-arm64-v1
+          key: xb-macos-sdl23011-arm64-v1
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable

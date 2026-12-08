@@ -149,6 +149,9 @@ unsafe extern "C" {
     ) -> i32;
 
     fn xb_decoded_frame_unlock_nv12(frame: *mut XbDecodedFrame);
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn xb_decoded_frame_cv_pixel_buffer(frame: *const XbDecodedFrame) -> *mut std::ffi::c_void;
 }
 
 #[cfg(target_os = "linux")]
@@ -168,7 +171,7 @@ impl DecodeBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::VaapiZeroCopy => "VA-API ZERO-COPY",
-            Self::VideoToolboxHw => "VideoToolbox HW",
+            Self::VideoToolboxHw => "VideoToolbox DIRECT",
             Self::SoftwareFallback => "SOFTWARE FALLBACK (WARNING!)",
         }
     }
@@ -366,6 +369,14 @@ impl DecodedFrame {
             bail!("{}", c_err_to_string(&err_buf));
         }
         Ok(DrmPrimeSurface { info })
+    }
+
+    /// Returns the underlying `CVPixelBufferRef` on macOS VideoToolbox frames for 0-copy Metal
+    /// presentation via `CVMetalTextureCache`.
+    #[cfg(target_os = "macos")]
+    pub fn cv_pixel_buffer(&self) -> Option<*mut std::ffi::c_void> {
+        let p = unsafe { xb_decoded_frame_cv_pixel_buffer(self.raw) };
+        if p.is_null() { None } else { Some(p) }
     }
 
     /// Locks NV12 (or fallback YUV420P) planes for presentation on macOS / SDL2 fallback.

@@ -653,3 +653,8 @@ void xb_decoded_frame_unlock_nv12(XbDecodedFrame *frame) {
     (void)frame;
 #endif
 }
+
+void *xb_decoded_frame_cv_pixel_buffer(const XbDecodedFrame *frame) {
+    (void)frame;
+    return NULL;
+}
