@@ -13,7 +13,7 @@ use crate::render::metal_macos::{
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use tracing::info;
+use tracing::{debug, info};
 
 const XB_MAX_GAMEPADS: usize = 8;
 const XB_GP_EVENT_ATTACHED: i32 = 1;
@@ -345,6 +345,13 @@ impl InputManager {
         let prev_b = (self.last_pad_buttons.0 & GamepadButtons::B.0) != 0;
         let now_b = (combined_pad_buttons.0 & GamepadButtons::B.0) != 0;
         let b_edge_down = now_b && !prev_b;
+        if combined_pad_buttons != self.last_pad_buttons {
+            debug!(
+                "[INPUT] GameController buttons=0x{:04x} (pads={})",
+                combined_pad_buttons.0,
+                self.cached_snaps.len()
+            );
+        }
         self.last_pad_buttons = combined_pad_buttons;
 
         let hud_chord = GamepadButtons::VIEW.union(GamepadButtons::MENU);

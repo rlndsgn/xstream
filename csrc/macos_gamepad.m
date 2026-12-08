@@ -133,7 +133,10 @@ static void push_hotplug_locked(
     copy_cstr(ev->name, sizeof(ev->name), name);
 }
 
-static void refresh_slot_from_gamepad(XbGamepadSlotObj *slot, GCExtendedGamepad *pad) {
+static BOOL refresh_slot_from_gamepad(XbGamepadSlotObj *slot, GCExtendedGamepad *pad) {
+    if (!pad) {
+        return NO;
+    }
     uint16_t btns = 0;
     if (pad.buttonA.isPressed) btns |= XB_BTN_A;
     if (pad.buttonB.isPressed) btns |= XB_BTN_B;
@@ -151,15 +154,28 @@ static void refresh_slot_from_gamepad(XbGamepadSlotObj *slot, GCExtendedGamepad 
     if (pad.leftThumbstickButton && pad.leftThumbstickButton.isPressed) btns |= XB_BTN_LEFT_THUMB;
     if (pad.rightThumbstickButton && pad.rightThumbstickButton.isPressed) btns |= XB_BTN_RIGHT_THUMB;
 
-    slot.buttons = btns;
-    slot.lx = pad.leftThumbstick.xAxis.value;
+    float lx = pad.leftThumbstick.xAxis.value;
     // GCExtendedGamepad yAxis is +1.0 UP / -1.0 DOWN; internal xStream frame uses
     // -1.0 UP / +1.0 DOWN (matching SDL2/W3C, negated again in protocol::input::encode_gamepad_packet).
-    slot.ly = -pad.leftThumbstick.yAxis.value;
-    slot.rx = pad.rightThumbstick.xAxis.value;
-    slot.ry = -pad.rightThumbstick.yAxis.value;
-    slot.lt = pad.leftTrigger.value;
-    slot.rt = pad.rightTrigger.value;
+    float ly = -pad.leftThumbstick.yAxis.value;
+    float rx = pad.rightThumbstick.xAxis.value;
+    float ry = -pad.rightThumbstick.yAxis.value;
+    float lt = pad.leftTrigger.value;
+    float rt = pad.rightTrigger.value;
+
+    BOOL changed = (slot.buttons != btns) ||
+                   (slot.lx != lx) || (slot.ly != ly) ||
+                   (slot.rx != rx) || (slot.ry != ry) ||
+                   (slot.lt != lt) || (slot.rt != rt);
+
+    slot.buttons = btns;
+    slot.lx = lx;
+    slot.ly = ly;
+    slot.rx = rx;
+    slot.ry = ry;
+    slot.lt = lt;
+    slot.rt = rt;
+    return changed;
 }
 
 static CHHapticEngine *create_engine_for_locality(GCController *ctrl, GCHapticsLocality locality) {
@@ -443,7 +459,7 @@ XbMacosGamepadManager *xb_macos_gamepad_create(XbGamepadWakeFn wake_fn, void *wa
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         mgr->connect_observer = [nc addObserverForName:GCControllerDidConnectNotification
                                                 object:nil
-                                                 queue:nil
+                                                 queue:[NSOperationQueue mainQueue]
                                             usingBlock:^(NSNotification *note) {
                                                 GCController *ctrl = note.object;
                                                 if ([ctrl isKindOfClass:[GCController class]]) {
@@ -452,7 +468,7 @@ XbMacosGamepadManager *xb_macos_gamepad_create(XbGamepadWakeFn wake_fn, void *wa
                                             }];
         mgr->disconnect_observer = [nc addObserverForName:GCControllerDidDisconnectNotification
                                                    object:nil
-                                                    queue:nil
+                                                    queue:[NSOperationQueue mainQueue]
                                                usingBlock:^(NSNotification *note) {
                                                    GCController *ctrl = note.object;
                                                    if ([ctrl isKindOfClass:[GCController class]]) {
@@ -460,6 +476,8 @@ XbMacosGamepadManager *xb_macos_gamepad_create(XbGamepadWakeFn wake_fn, void *wa
                                                    }
                                                }];
 
+        // Give gamecontrollerd XPC a brief main-runloop slice to deliver already-paired controllers
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
         for (GCController *ctrl in [GCController controllers]) {
             attach_controller(mgr, ctrl);
         }
@@ -540,31 +558,49 @@ size_t xb_macos_gamepad_snapshot(
         if (out_change_gen) *out_change_gen = 0;
         return 0;
     }
-    pthread_mutex_lock(&mgr->mu);
-    if (out_change_gen) {
-        *out_change_gen = mgr->change_gen;
+    @autoreleasepool {
+        // Belt-and-suspenders: auto-attach any controller reported by [GCController controllers]
+        // even if a connect notification arrived before our observer or was coalesced.
+        NSArray<GCController *> *live_ctrls = [GCController controllers];
+        if (live_ctrls.count > 0) {
+            for (GCController *ctrl in live_ctrls) {
+                attach_controller(mgr, ctrl);
+            }
+        }
+
+        pthread_mutex_lock(&mgr->mu);
+        size_t n = mgr->slots.count;
+        if (n > max_count) {
+            n = max_count;
+        }
+        for (size_t i = 0; i < n; i++) {
+            XbGamepadSlotObj *slot = mgr->slots[i];
+            // Also sample live GCExtendedGamepad state directly so input still works at 250 Hz
+            // even if a macOS focus/queue policy suppresses valueChangedHandler callbacks!
+            if (slot.controller && slot.controller.extendedGamepad) {
+                if (refresh_slot_from_gamepad(slot, slot.controller.extendedGamepad)) {
+                    mgr->change_gen++;
+                }
+            }
+            XbGamepadSnapshot *dst = &out_snaps[i];
+            memset(dst, 0, sizeof(*dst));
+            dst->id = slot.slotId;
+            dst->buttons = slot.buttons;
+            dst->lx = slot.lx;
+            dst->ly = slot.ly;
+            dst->rx = slot.rx;
+            dst->ry = slot.ry;
+            dst->lt = slot.lt;
+            dst->rt = slot.rt;
+            dst->has_trigger_haptics = slot.hasTriggerHaptics ? 1 : 0;
+            copy_cstr(dst->name, sizeof(dst->name), slot.displayName);
+        }
+        if (out_change_gen) {
+            *out_change_gen = mgr->change_gen;
+        }
+        pthread_mutex_unlock(&mgr->mu);
+        return n;
     }
-    size_t n = mgr->slots.count;
-    if (n > max_count) {
-        n = max_count;
-    }
-    for (size_t i = 0; i < n; i++) {
-        XbGamepadSlotObj *slot = mgr->slots[i];
-        XbGamepadSnapshot *dst = &out_snaps[i];
-        memset(dst, 0, sizeof(*dst));
-        dst->id = slot.slotId;
-        dst->buttons = slot.buttons;
-        dst->lx = slot.lx;
-        dst->ly = slot.ly;
-        dst->rx = slot.rx;
-        dst->ry = slot.ry;
-        dst->lt = slot.lt;
-        dst->rt = slot.rt;
-        dst->has_trigger_haptics = slot.hasTriggerHaptics ? 1 : 0;
-        copy_cstr(dst->name, sizeof(dst->name), slot.displayName);
-    }
-    pthread_mutex_unlock(&mgr->mu);
-    return n;
 }
 
 size_t xb_macos_gamepad_drain_hotplug(

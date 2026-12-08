@@ -33,7 +33,7 @@ const LAN_MAX_QUEUED_MS: usize = 85;
 /// Default Direct-LAN target trim depth (~42 ms).
 const LAN_TARGET_TRIM_MS: usize = 42;
 /// Hardware callback quantum (256 frames @ 48 kHz = 5.33 ms — crisp low-latency PipeWire RT / SDL2).
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 const AUDIO_QUANTUM_FRAMES: u32 = 256;
 /// Ignore startup connection handshake blips for the first ~2.5s of callbacks (~460 callbacks @ 5.33ms).
 const WARMUP_CALLBACKS: u64 = 460;

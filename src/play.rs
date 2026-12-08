@@ -363,13 +363,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         None
     };
 
-    // 3. Initialize physical gamepad + rumble + keyboard input manager
-    #[cfg(not(target_os = "macos"))]
-    let mut input_mgr = InputManager::new(controller_subsys, opts.deadzone, opts.rumble_gain);
-    #[cfg(target_os = "macos")]
-    let mut input_mgr = InputManager::new(opts.deadzone, opts.rumble_gain);
-
-    // 4. Create optimal GPU presenter (Linux: Vulkan Zero-Copy DMA-BUF -> fallback SDL2; macOS: Pure AppKit + Metal Zero-Copy)
+    // 3. Create optimal GPU presenter FIRST on macOS so NSApplication + NSWindow are active
+    //    before Apple GameController.framework enumerates paired Bluetooth controllers.
     let (init_w, init_h) = default_window_size(opts.session.resolution.dimensions());
     let render_cfg = RenderConfig {
         title: format!("XSTREAM | {} | Connecting...", opts.session.console_name),
@@ -428,6 +423,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         &video_subsys,
         &render_cfg,
     )?));
+
+    // 4. Initialize physical gamepad + rumble + keyboard input manager
+    #[cfg(not(target_os = "macos"))]
+    let mut input_mgr = InputManager::new(controller_subsys, opts.deadzone, opts.rumble_gain);
+    #[cfg(target_os = "macos")]
+    let mut input_mgr = InputManager::new(opts.deadzone, opts.rumble_gain);
 
     let presenter_label: String = {
         #[cfg(target_os = "linux")]

@@ -111,6 +111,13 @@ cat << EOF > "${STAGE_APP}/Contents/Info.plist"
     <true/>
     <key>GCSupportsControllerUserInteraction</key>
     <true/>
+    <key>GCSupportedGameControllers</key>
+    <array>
+        <dict>
+            <key>ProfileName</key>
+            <string>ExtendedGamepad</string>
+        </dict>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>xStream connects directly to your Xbox console over your local network for low-latency Remote Play.</string>
 </dict>

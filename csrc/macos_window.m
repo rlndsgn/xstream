@@ -457,7 +457,13 @@ XbMacosWindow *xb_macos_window_create(
         g_active_window = win;
 
         [nswin makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
+        if (@available(macOS 14.0, *)) {
+            [NSApp activate];
+        } else {
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+        [[NSRunningApplication currentApplication]
+            activateWithOptions:NSApplicationActivateAllWindows];
 
         if (fullscreen) {
             [nswin toggleFullScreen:nil];
@@ -550,6 +556,8 @@ static size_t drain_queue(XbMacosWindow *win, XbWinEvent *out_events, size_t max
 }
 
 static void pump_nsapp_nonblocking(void) {
+    // Service CFRunLoop sources/XPC (including Apple gamecontrollerd HID updates) with zero wait
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
     for (;;) {
         NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
                                          untilDate:[NSDate distantPast]
