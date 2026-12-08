@@ -66,6 +66,18 @@ See [PROJECT_PLAN.md](PROJECT_PLAN.md) for the full architecture, latency budget
 
 ---
 
+## macOS Quick Start (`.dmg` App Bundle)
+
+1. Download **`XboxStream-macos-arm64.dmg`** from GitHub **Releases** (or build locally with `./packaging/build-macos-app.sh`).
+2. Open the `.dmg` and drag **`XboxStream.app`** into **Applications**.
+3. If macOS Gatekeeper flags the unsigned download, clear the quarantine attribute once in Terminal:
+   ```bash
+   xattr -cr /Applications/XboxStream.app
+   ```
+4. Double-click **`XboxStream`** — graphical Microsoft sign-in and streaming work with zero Terminal commands!
+
+---
+
 ## Local Build & Test (macOS / Linux)
 
 * **macOS prerequisites:** `brew install rust ffmpeg opus sdl2 pkgconf`

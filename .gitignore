@@ -1,6 +1,8 @@
 /target
 /dist
 *.AppImage
+*.dmg
+XboxStream.app
 *.log
 .DS_Store
 tokens.json
