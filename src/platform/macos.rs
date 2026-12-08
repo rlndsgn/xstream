@@ -23,6 +23,7 @@ unsafe extern "C" {
         userdata: *mut c_void,
     ) -> *mut XbMacosPowerMonitor;
     pub fn xb_macos_power_monitor_stop(monitor: *mut XbMacosPowerMonitor);
+    pub fn xb_macos_read_battery_power(out_watts: *mut f64) -> i32;
 }
 
 /// Promotes the current thread to `QOS_CLASS_USER_INTERACTIVE` so Apple Silicon keeps latency-
@@ -146,5 +147,15 @@ mod tests {
         unsafe { libc::close(fd) };
         assert_eq!(rc, 0);
         assert_eq!(svc_type, NET_SERVICE_TYPE_VI);
+    }
+
+    #[test]
+    fn reads_macos_battery_status_without_panicking() {
+        let mut watts = 0.0f64;
+        let status = unsafe { xb_macos_read_battery_power(&mut watts) };
+        assert!((0..=2).contains(&status));
+        if status == 2 {
+            assert!(watts > 0.1 && watts < 200.0);
+        }
     }
 }

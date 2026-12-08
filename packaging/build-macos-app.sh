@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 # Builds a lean, self-contained macOS `xStream.app` bundle + drag-to-Applications `.dmg`
-# with zero Homebrew dependencies required on end-user Macs and ZERO FFmpeg dependency.
+# with ZERO FFmpeg and ZERO SDL2 dependencies!
 #
 # Architecture:
-#   1. Builds (and caches in /tmp/xb-macos-deps-<arch>) classic SDL 2.30.11 from source
-#      (avoiding Homebrew's `sdl2-compat`, which dynamically dlopen()s libSDL3 and pops a modal
-#      alert if unbundled). Video decode, Metal zero-copy presentation, and CoreAudio RT output
-#      all talk directly to Apple system frameworks (VideoToolbox, Metal, CoreVideo, CoreAudio).
-#   2. Compiles `xstream` in release mode linking direct Apple frameworks + classic SDL 2.30.11.
-#   3. Generates a full Retina `AppIcon.icns` from `packaging/xstream.svg` and writes a
+#   1. Compiles `xstream` in release mode linking pure Apple system frameworks:
+#      AppKit (NSWindow + CAMetalLayer), VideoToolbox, Metal zero-copy (CVMetalTextureCache),
+#      CoreAudio RT (AudioUnit HALOutput), GameController + 4-channel CoreHaptics, and IOKit.
+#   2. Generates a full Retina `AppIcon.icns` from `packaging/xstream.png` and writes a
 #      macOS-native `Info.plist` (Retina HiDPI, Local Network usage description, Game Mode).
-#   4. Bundles all remaining non-system dylibs (SDL2, libopus) into `Contents/Frameworks/`,
+#   3. Bundles the ONLY remaining non-system dylib (`libopus.0.dylib`) into `Contents/Frameworks/`,
 #      rewrites every Mach-O install name to `@executable_path/../Frameworks/...`, verifies zero
-#      `/opt/homebrew` or `/usr/local` leaks via `otool -L`, ad-hoc signs, and packs a `.dmg`.
+#      `/opt/homebrew`, `/usr/local`, `libSDL2`, or `libavcodec` leaks via `otool -L`, ad-hoc
+#      signs inside `/tmp`, and packs a compressed `.dmg`.
 
 set -euo pipefail
 
@@ -26,37 +25,11 @@ fi
 
 ARCH="$(uname -m)"
 VERSION="${XB_APP_VERSION:-$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)}"
-DEPS_PREFIX="${XB_MACOS_DEPS_PREFIX:-/tmp/xb-macos-deps-${ARCH}}"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/xStream.app"
 OUT_DMG="${DIST_DIR}/xStream-macos-${ARCH}.dmg"
 
-# 1. Build/cache classic SDL 2.30.11 from source so we never accidentally bundle Homebrew's
-#    `sdl2-compat` (which dlopen()s SDL3). macOS uses direct VideoToolbox + Metal + CoreAudio
-#    frameworks — ZERO FFmpeg needed!
-if [[ ! -f "${DEPS_PREFIX}/lib/pkgconfig/sdl2.pc" || ! -f "${DEPS_PREFIX}/lib/libSDL2-2.0.0.dylib" ]]; then
-    echo "==> Building classic SDL 2.30.11 (no sdl2-compat/SDL3 runtime dependency) into ${DEPS_PREFIX}..."
-    SDL_SRC_DIR="/tmp/xb-macos-sdl2-src-${ARCH}"
-    rm -rf "$SDL_SRC_DIR"
-    mkdir -p "$SDL_SRC_DIR" "$DEPS_PREFIX"
-    curl --connect-timeout 30 --max-time 180 -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-2.30.11/SDL2-2.30.11.tar.gz" -o "${SDL_SRC_DIR}/sdl2.tar.gz"
-    tar -xf "${SDL_SRC_DIR}/sdl2.tar.gz" -C "$SDL_SRC_DIR"
-    pushd "${SDL_SRC_DIR}/SDL2-2.30.11" >/dev/null
-    MACOSX_DEPLOYMENT_TARGET=12.0 ./configure \
-        --prefix="${DEPS_PREFIX}" \
-        --enable-shared \
-        --disable-static
-    make -j"$(sysctl -n hw.ncpu)"
-    make install
-    popd >/dev/null
-    rm -rf "$SDL_SRC_DIR"
-else
-    echo "==> Reusing cached classic SDL 2.30.11 in ${DEPS_PREFIX}"
-fi
-
-export PKG_CONFIG_PATH="${DEPS_PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-
-echo "==> Building release binary for macOS (${ARCH})..."
+echo "==> Building pure Apple-native release binary for macOS (${ARCH})..."
 cargo build --release
 
 BIN_PATH="${ROOT_DIR}/target/release/xstream"
@@ -168,7 +141,7 @@ resolve_dylib_path() {
     fi
     if [[ "$dep" == @rpath/* ]]; then
         local rel="${dep#@rpath/}"
-        for dir in "$(dirname "$parent")" "${DEPS_PREFIX}/lib" /opt/homebrew/lib /usr/local/lib; do
+        for dir in "$(dirname "$parent")" /opt/homebrew/lib /usr/local/lib; do
             [[ -f "${dir}/${rel}" ]] && { echo "${dir}/${rel}"; return 0; }
         done
     fi
@@ -232,11 +205,11 @@ if [[ "$FAILED_GATE" -ne 0 ]]; then
     echo "FAIL: macOS bundle standalone verification failed!" >&2
     exit 1
 fi
-if [[ -f "${FRAMEWORKS_DIR}/libSDL2-2.0.0.dylib" ]] && grep -aq "sdl2-compat" "${FRAMEWORKS_DIR}/libSDL2-2.0.0.dylib"; then
-    echo "FAIL: Bundled libSDL2 is sdl2-compat (hidden libSDL3 dlopen dependency)!" >&2
+if ls "${FRAMEWORKS_DIR}/"libSDL2* "${FRAMEWORKS_DIR}/"libavcodec* >/dev/null 2>&1; then
+    echo "FAIL: Unexpected SDL2 or FFmpeg dylib found in pure Apple-native macOS bundle!" >&2
     exit 1
 fi
-echo "PASS: xStream.app depends ONLY on Apple system frameworks and bundled Frameworks/!"
+echo "PASS: xStream.app depends ONLY on Apple system frameworks and libopus (ZERO SDL2, ZERO FFmpeg)!"
 
 # 6. Strip Finder/quarantine xattrs & ad-hoc sign in /tmp so iCloud FileProvider cannot interfere
 echo "==> Ad-hoc code signing xStream.app..."

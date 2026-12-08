@@ -41,6 +41,15 @@ XbMacosPowerMonitor *xb_macos_power_monitor_start(XbMacosPowerCallback cb, void 
  */
 void xb_macos_power_monitor_stop(XbMacosPowerMonitor *monitor);
 
+/**
+ * Samples macOS battery power status from IOKit (`AppleSmartBattery`).
+ * Returns:
+ *   - `0`: Unknown / desktop Mac without battery
+ *   - `1`: External AC power connected / charging
+ *   - `2`: Discharging on battery (`*out_watts` set to discharge draw in Watts)
+ */
+int32_t xb_macos_read_battery_power(double *out_watts);
+
 #ifdef __cplusplus
 }
 #endif

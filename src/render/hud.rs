@@ -678,7 +678,16 @@ pub fn read_system_power_status() -> SystemPowerReading {
         }
         SystemPowerReading::Unknown
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut watts = 0.0f64;
+        match unsafe { crate::platform::os::xb_macos_read_battery_power(&mut watts) } {
+            1 => SystemPowerReading::Charging,
+            2 => SystemPowerReading::Discharging(watts),
+            _ => SystemPowerReading::Unknown,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         SystemPowerReading::Unknown
     }

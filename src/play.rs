@@ -13,12 +13,19 @@ use crate::render::hud::{
     read_system_power_status,
 };
 #[cfg(target_os = "macos")]
-use crate::render::metal_macos::MetalMacosPresenter;
+use crate::input::macos_gc::{KEY_ESCAPE, KEY_RETURN, KEY_SPACE};
+#[cfg(target_os = "macos")]
+use crate::render::metal_macos::{
+    MetalMacosPresenter, RawMacosWinEvent, WIN_EVENT_CLOSE, WIN_EVENT_FOCUS_GAINED,
+    WIN_EVENT_FOCUS_LOST, WIN_EVENT_KEY_DOWN, WIN_EVENT_MINIMIZED, WIN_EVENT_QUIT,
+    wake_macos_window,
+};
+#[cfg(not(target_os = "macos"))]
 use crate::render::sdl_presenter::{SdlPresenter, SdlTextureCache};
 #[cfg(target_os = "linux")]
 use crate::render::vulkan_linux::{VulkanLinuxPresenter, VulkanPresentTimings};
 use crate::render::{PresentModePref, RenderConfig};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use crate::video::decoder::DecodeBackend;
 use crate::video::decoder::{DecodedFrame, VideoDecoder};
 use crate::video::depacketizer::VideoAccessUnit;
@@ -31,8 +38,11 @@ use crate::webrtc::{
 use crate::xhome::XHomeClient;
 use crate::xhome::wake::wake_console;
 use anyhow::{Result, anyhow};
+#[cfg(not(target_os = "macos"))]
 use sdl2::controller::Button as SdlButton;
+#[cfg(not(target_os = "macos"))]
 use sdl2::event::Event;
+#[cfg(not(target_os = "macos"))]
 use sdl2::keyboard::Keycode;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -46,9 +56,23 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 /// Zero-sized custom SDL2 event pushed when the background WebRTC session terminates.
+#[cfg(not(target_os = "macos"))]
 struct SessionEndedWake;
 /// Zero-sized custom SDL2 event pushed when OS suspend/resume (`systemd-logind`) fires.
+#[cfg(not(target_os = "macos"))]
 struct PowerEventWake;
+
+#[cfg(not(target_os = "macos"))]
+type PlatformEventPump = sdl2::EventPump;
+
+#[cfg(target_os = "macos")]
+struct PlatformEventPump {
+    session_ended: Arc<AtomicBool>,
+    scratch: Vec<RawMacosWinEvent>,
+}
+
+#[cfg(target_os = "macos")]
+struct SdlTextureCache<'a>(std::marker::PhantomData<&'a ()>);
 
 /// Metadata needed to refresh tokens, optionally wake the Xbox, and reconnect cleanly after
 /// Steam Deck wakes from sleep.
@@ -80,6 +104,7 @@ pub struct PlayOptions {
 }
 
 enum DesktopPresenter {
+    #[cfg(not(target_os = "macos"))]
     Sdl(SdlPresenter),
     #[cfg(target_os = "macos")]
     Metal(MetalMacosPresenter),
@@ -88,22 +113,25 @@ enum DesktopPresenter {
 impl DesktopPresenter {
     fn backend_label(&self) -> &str {
         match self {
+            #[cfg(not(target_os = "macos"))]
             Self::Sdl(p) => p.backend_label(),
             #[cfg(target_os = "macos")]
             Self::Metal(p) => p.backend_label(),
         }
     }
 
-    fn sdl_texture_creator(&self) -> Option<sdl2::render::TextureCreator<sdl2::video::WindowContext>> {
+    #[cfg(not(target_os = "macos"))]
+    fn sdl_texture_creator(
+        &self,
+    ) -> Option<sdl2::render::TextureCreator<sdl2::video::WindowContext>> {
         match self {
             Self::Sdl(p) => Some(p.texture_creator()),
-            #[cfg(target_os = "macos")]
-            Self::Metal(_) => None,
         }
     }
 
     fn set_window_title(&mut self, title: &str) {
         match self {
+            #[cfg(not(target_os = "macos"))]
             Self::Sdl(p) => p.set_window_title(title),
             #[cfg(target_os = "macos")]
             Self::Metal(p) => p.set_window_title(title),
@@ -112,6 +140,7 @@ impl DesktopPresenter {
 
     fn toggle_fullscreen(&mut self) -> Result<bool> {
         match self {
+            #[cfg(not(target_os = "macos"))]
             Self::Sdl(p) => p.toggle_fullscreen(),
             #[cfg(target_os = "macos")]
             Self::Metal(p) => p.toggle_fullscreen(),
@@ -120,13 +149,17 @@ impl DesktopPresenter {
 
     fn release_boot_texture(&mut self, sdl_cache: &mut Option<SdlTextureCache<'_>>) {
         match self {
+            #[cfg(not(target_os = "macos"))]
             Self::Sdl(_) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     cache.release_boot_texture();
                 }
             }
             #[cfg(target_os = "macos")]
-            Self::Metal(p) => p.release_boot_texture(),
+            Self::Metal(p) => {
+                let _ = sdl_cache;
+                p.release_boot_texture();
+            }
         }
     }
 
@@ -136,6 +169,7 @@ impl DesktopPresenter {
         rgba: &[u8],
     ) -> Result<()> {
         match self {
+            #[cfg(not(target_os = "macos"))]
             Self::Sdl(p) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     p.present_boot_screen(cache, rgba)?;
@@ -143,7 +177,10 @@ impl DesktopPresenter {
                 Ok(())
             }
             #[cfg(target_os = "macos")]
-            Self::Metal(p) => p.present_boot_screen(rgba),
+            Self::Metal(p) => {
+                let _ = sdl_cache;
+                p.present_boot_screen(rgba)
+            }
         }
     }
 
@@ -154,6 +191,7 @@ impl DesktopPresenter {
         hud_overlay: Option<(&[u8], bool)>,
     ) -> Result<u64> {
         match self {
+            #[cfg(not(target_os = "macos"))]
             Self::Sdl(p) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     p.present_frame(cache, frame, hud_overlay)?;
@@ -164,6 +202,7 @@ impl DesktopPresenter {
             }
             #[cfg(target_os = "macos")]
             Self::Metal(p) => {
+                let _ = sdl_cache;
                 p.present_frame(frame, hud_overlay)?;
                 Ok(p.last_present_us)
             }
@@ -176,6 +215,7 @@ impl DesktopPresenter {
         hud_overlay: Option<(&[u8], bool)>,
     ) -> Result<()> {
         match self {
+            #[cfg(not(target_os = "macos"))]
             Self::Sdl(p) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     p.present_cached_hud(cache, hud_overlay)?;
@@ -183,7 +223,10 @@ impl DesktopPresenter {
                 Ok(())
             }
             #[cfg(target_os = "macos")]
-            Self::Metal(p) => p.present_cached_hud(hud_overlay),
+            Self::Metal(p) => {
+                let _ = sdl_cache;
+                p.present_cached_hud(hud_overlay)
+            }
         }
     }
 }
@@ -219,42 +262,55 @@ struct DecodeTelemetry {
 /// 4. Audio Decode Thread: `libopus` 48kHz stereo f32 -> lock-free `rtrb` SPSC ring buffer
 /// 5. Audio Output RT Thread: PipeWire RT (Linux) / CoreAudio via SDL2 (macOS)
 pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Result<()> {
-    // On SteamOS / Linux, prefer native Wayland directly into Gamescope (VK_KHR_wayland_surface)
-    // before X11 fallback. Keep default kernel timer slack on the SDL main thread so Zen 2 cores
-    // drop cleanly into deep C6 sleep between 60 Hz frames (1 ns PR_SET_TIMERSLACK stays exclusively
-    // on the str0m UDP network thread where sub-millisecond timing matters).
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("SDL_VIDEODRIVER").is_none() {
-            let _ = sdl2::hint::set("SDL_VIDEODRIVER", "wayland,x11");
+    #[cfg(not(target_os = "macos"))]
+    let (
+        sdl,
+        video_subsys,
+        event_subsys,
+        controller_subsys,
+        power_monitor,
+    ) = {
+        // On SteamOS / Linux, prefer native Wayland directly into Gamescope (VK_KHR_wayland_surface)
+        // before X11 fallback. Keep default kernel timer slack on the SDL main thread so Zen 2 cores
+        // drop cleanly into deep C6 sleep between 60 Hz frames (1 ns PR_SET_TIMERSLACK stays exclusively
+        // on the str0m UDP network thread where sub-millisecond timing matters).
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("SDL_VIDEODRIVER").is_none() {
+                let _ = sdl2::hint::set("SDL_VIDEODRIVER", "wayland,x11");
+            }
+            let _ = sdl2::hint::set("SDL_VIDEO_WAYLAND_PREFER_LIBDECOR", "0");
         }
-        let _ = sdl2::hint::set("SDL_VIDEO_WAYLAND_PREFER_LIBDECOR", "0");
-    }
 
-    // Let Tokio handle Ctrl+C cleanly so SIGINT triggers single-DELETE teardown & wakes SDL2
-    let _ = sdl2::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
-    // Keep gamepad events active even when window loses focus momentarily
-    let _ = sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
+        // Let Tokio handle Ctrl+C cleanly so SIGINT triggers single-DELETE teardown & wakes SDL2
+        let _ = sdl2::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
+        // Keep gamepad events active even when window loses focus momentarily
+        let _ = sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
 
-    let sdl = sdl2::init().map_err(|e| anyhow!("SDL2 init failed: {e}"))?;
-    let video_subsys = sdl
-        .video()
-        .map_err(|e| anyhow!("SDL2 video subsystem init failed: {e}"))?;
-    let event_subsys = sdl
-        .event()
-        .map_err(|e| anyhow!("SDL2 event subsystem init failed: {e}"))?;
-    let controller_subsys = sdl
-        .game_controller()
-        .map_err(|e| anyhow!("SDL2 game_controller subsystem init failed: {e}"))?;
+        let sdl = sdl2::init().map_err(|e| anyhow!("SDL2 init failed: {e}"))?;
+        let video_subsys = sdl
+            .video()
+            .map_err(|e| anyhow!("SDL2 video subsystem init failed: {e}"))?;
+        let event_subsys = sdl
+            .event()
+            .map_err(|e| anyhow!("SDL2 event subsystem init failed: {e}"))?;
+        let controller_subsys = sdl
+            .game_controller()
+            .map_err(|e| anyhow!("SDL2 game_controller subsystem init failed: {e}"))?;
 
-    let _ = event_subsys.register_custom_event::<SessionEndedWake>();
-    let _ = event_subsys.register_custom_event::<PowerEventWake>();
+        let _ = event_subsys.register_custom_event::<SessionEndedWake>();
+        let _ = event_subsys.register_custom_event::<PowerEventWake>();
 
-    // Start OS sleep/wake monitor (systemd-logind delay inhibitor on SteamOS/Linux + CLOCK_BOOTTIME fallback)
-    let power_wake_sender = event_subsys.event_sender();
-    let power_monitor = PowerMonitor::start(move || {
-        let _ = power_wake_sender.push_custom_event(PowerEventWake);
-    });
+        let power_wake_sender = event_subsys.event_sender();
+        let power_monitor = PowerMonitor::start(move || {
+            let _ = power_wake_sender.push_custom_event(PowerEventWake);
+        });
+        (sdl, video_subsys, event_subsys, controller_subsys, power_monitor)
+    };
+
+    #[cfg(target_os = "macos")]
+    let power_monitor = PowerMonitor::start(wake_macos_window);
+
     let mut suspend_clock = SuspendClockDetector::new();
 
     // 1. Initialize hardware H.264 decoder (VA-API on Linux / VideoToolbox on macOS)
@@ -272,8 +328,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         println!();
     }
 
-    // 2. Open SDL audio subsystem once; AudioEngine itself is started per-connection so PipeWire
-    //    is torn down cleanly before Steam Deck sleep and reopened fresh on wake.
+    // 2. Open audio subsystem once; AudioEngine itself is started per-connection so audio is
+    //    torn down cleanly before OS sleep and reopened fresh on wake.
+    #[cfg(not(target_os = "macos"))]
     let audio_subsys = if opts.enable_audio {
         Some(
             sdl.audio()
@@ -282,6 +339,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     } else {
         None
     };
+    #[cfg(not(target_os = "macos"))]
     let mut initial_audio_engine = audio_subsys
         .as_ref()
         .and_then(|subsys| match AudioEngine::start(subsys, opts.audio_gain) {
@@ -292,10 +350,26 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             }
         });
 
-    // 3. Initialize physical gamepad + rumble (with Steam Deck LRA boost) + keyboard input manager
-    let mut input_mgr = InputManager::new(controller_subsys, opts.deadzone, opts.rumble_gain);
+    #[cfg(target_os = "macos")]
+    let mut initial_audio_engine = if opts.enable_audio {
+        match AudioEngine::start(opts.audio_gain) {
+            Ok(engine) => Some(engine),
+            Err(e) => {
+                warn!("CoreAudio initialization failed ({e}); continuing with video only");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
-    // 4. Create optimal GPU presenter (Linux: Vulkan Zero-Copy DMA-BUF -> fallback SDL2; macOS: SDL2 Metal NV12)
+    // 3. Initialize physical gamepad + rumble + keyboard input manager
+    #[cfg(not(target_os = "macos"))]
+    let mut input_mgr = InputManager::new(controller_subsys, opts.deadzone, opts.rumble_gain);
+    #[cfg(target_os = "macos")]
+    let mut input_mgr = InputManager::new(opts.deadzone, opts.rumble_gain);
+
+    // 4. Create optimal GPU presenter (Linux: Vulkan Zero-Copy DMA-BUF -> fallback SDL2; macOS: Pure AppKit + Metal Zero-Copy)
     let (init_w, init_h) = default_window_size(opts.session.resolution.dimensions());
     let render_cfg = RenderConfig {
         title: format!("XSTREAM | {} | Connecting...", opts.session.console_name),
@@ -344,24 +418,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     };
 
     #[cfg(target_os = "macos")]
-    let mut sdl_presenter = if decode_backend == DecodeBackend::VideoToolboxHw
-        && !opts.force_sdl_presenter
-    {
-        match MetalMacosPresenter::new(&video_subsys, &render_cfg) {
-            Ok(metal) => Some(DesktopPresenter::Metal(metal)),
-            Err(e) => {
-                warn!("Metal Zero-Copy init failed ({e}); falling back to SDL2 presenter");
-                Some(DesktopPresenter::Sdl(SdlPresenter::new(
-                    &video_subsys,
-                    &render_cfg,
-                )?))
-            }
-        }
-    } else {
-        Some(DesktopPresenter::Sdl(SdlPresenter::new(
-            &video_subsys,
-            &render_cfg,
-        )?))
+    let mut sdl_presenter = {
+        let _ = decode_backend;
+        Some(DesktopPresenter::Metal(MetalMacosPresenter::new(&render_cfg)?))
     };
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -410,14 +469,26 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         .unwrap_or_else(|| "None detected yet (hot-plug ready; Keyboard active)".into());
 
     // 5. Persistent UI / Presenter / Boot Console state shared across startup & sleep/wake
+    #[cfg(not(target_os = "macos"))]
     let sdl_tex_creator = sdl_presenter
         .as_ref()
         .and_then(DesktopPresenter::sdl_texture_creator);
+    #[cfg(not(target_os = "macos"))]
     let mut sdl_tex_cache = sdl_tex_creator.as_ref().map(SdlTextureCache::new);
+    #[cfg(target_os = "macos")]
+    let mut sdl_tex_cache: Option<SdlTextureCache<'_>> = None;
 
+    #[cfg(not(target_os = "macos"))]
     let mut event_pump = sdl
         .event_pump()
         .map_err(|e| anyhow!("SDL2 event_pump failed: {e}"))?;
+    #[cfg(target_os = "macos")]
+    let mut event_pump = PlatformEventPump {
+        session_ended: Arc::new(AtomicBool::new(false)),
+        scratch: Vec::with_capacity(64),
+    };
+    #[cfg(target_os = "macos")]
+    input_mgr.set_wake_callback(Some(wake_macos_window));
 
     // Start focus-aware macOS AWDL (`awdl0`) Wi-Fi hitch suppressor + App Nap / display-sleep
     // guard (both are zero-overhead no-ops on Linux/SteamOS). Automatically release on window
@@ -532,6 +603,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     drop(focus_guards);
     drop(power_monitor);
                 drop(sdl_tex_cache);
+                #[cfg(not(target_os = "macos"))]
                 drop(sdl_tex_creator);
                 drop(sdl_presenter);
                 #[cfg(target_os = "linux")]
@@ -559,7 +631,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
     // Re-check connected controllers after startup auth (Steam Input often spawns its virtual
     // gamepad ~0.5-1s after launch) so the flight log header reflects every active controller.
+    #[cfg(not(target_os = "macos"))]
     input_mgr.attach_all_available();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = input_mgr.poll_gamepad();
+    }
     let controller_label = input_mgr
         .controller_name()
         .unwrap_or_else(|| "None detected yet (hot-plug ready; Keyboard active)".into());
@@ -614,7 +691,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     let final_net_res: Result<()>;
 
     'session_outer: loop {
+        #[cfg(not(target_os = "macos"))]
         input_mgr.attach_all_available();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = input_mgr.poll_gamepad();
+        }
         for msg in input_mgr.drain_log_events() {
             flight_handle.record(FlightEvent::SessionNote {
                 t_ms: flight_handle.elapsed_ms(),
@@ -629,6 +711,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             None => VideoDecoder::new(opts.drm_render_node.as_deref(), opts.allow_sw_decode)?,
         };
         decoder.set_async_vaapi_sync(use_async_vaapi_sync);
+        #[cfg(not(target_os = "macos"))]
         let mut audio_engine = match initial_audio_engine.take() {
             Some(eng) => Some(eng),
             None => audio_subsys
@@ -640,6 +723,21 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         None
                     }
                 }),
+        };
+        #[cfg(target_os = "macos")]
+        let mut audio_engine = match initial_audio_engine.take() {
+            Some(eng) => Some(eng),
+            None => if opts.enable_audio {
+                match AudioEngine::start(opts.audio_gain) {
+                    Ok(engine) => Some(engine),
+                    Err(e) => {
+                        warn!("CoreAudio reopen after wake failed ({e}); continuing with video only");
+                        None
+                    }
+                }
+            } else {
+                None
+            },
         };
 
         let mailbox = Arc::new(FrameMailbox::<DecodedFrame>::new());
@@ -774,7 +872,23 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             })?;
 
         // Spawn Thread 2: WebRTC / str0m Network Thread (returns Runtime on exit so wake can reuse it!)
+        #[cfg(not(target_os = "macos"))]
         let ended_wake = event_subsys.event_sender();
+        #[cfg(target_os = "macos")]
+        let ended_flag = {
+            event_pump.session_ended.store(false, Ordering::Release);
+            Arc::clone(&event_pump.session_ended)
+        };
+        #[cfg(target_os = "macos")]
+        {
+            // Wake the FrameMailbox condvar immediately (<0.05 ms!) whenever Apple GameController
+            // receives a button/stick/trigger event on its USER_INTERACTIVE dispatch queue!
+            let gp_mailbox = Arc::clone(&mailbox);
+            input_mgr.set_wake_callback(Some(move || {
+                gp_mailbox.notify_wake();
+                wake_macos_window();
+            }));
+        }
         let ended_mailbox = Arc::clone(&mailbox);
         let sinks = MediaSinks {
             video_tx: Some(video_tx),
@@ -785,7 +899,13 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             status_tx: Some(status_tx),
             end_kind: Some(Arc::clone(&end_kind)),
             on_session_ended: Some(Box::new(move || {
+                #[cfg(not(target_os = "macos"))]
                 let _ = ended_wake.push_custom_event(SessionEndedWake);
+                #[cfg(target_os = "macos")]
+                {
+                    ended_flag.store(true, Ordering::Release);
+                    wake_macos_window();
+                }
                 ended_mailbox.notify_wake();
             })),
         };
@@ -862,6 +982,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             mailbox.wait_for_frame_or_wake(wait_cap, &mut mailbox_wake_gen);
 
             let iter_start = Instant::now();
+            #[cfg(not(target_os = "macos"))]
             {
                 // Coalesce all simultaneous controller axis/button events within one SDL poll batch
                 // into a single 38-byte binary Xbox packet (cuts half-duplex Wi-Fi TX packets by ~65%!).
@@ -883,6 +1004,64 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         &mut sdl_presenter,
                     );
                 }
+                if let Some(frame) = latest_changed_frame {
+                    let _ = cmd_tx.send(InputCommand::SetGamepadState(frame));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if event_pump.session_ended.swap(false, Ordering::Acquire)
+                    && exit_reason.is_none()
+                {
+                    exit_reason = Some(SessionLoopExit::SessionEnded);
+                }
+
+                let mut latest_changed_frame: Option<GamepadInputFrame> = None;
+                if let Some(DesktopPresenter::Metal(ref mut metal)) = sdl_presenter {
+                    metal.poll_events(&mut event_pump.scratch);
+                }
+                for ev in event_pump.scratch.iter() {
+                    update_macos_focus_from_event(ev, &mut focus_guards);
+                    if !first_frame_presented
+                        && ev.kind == WIN_EVENT_KEY_DOWN
+                        && ev.key == KEY_ESCAPE
+                    {
+                        exit_reason = Some(SessionLoopExit::UserQuit);
+                        continue;
+                    }
+                    let (action, changed) = input_mgr.handle_window_event(ev);
+                    if let Some(frame) = changed {
+                        latest_changed_frame = Some(frame);
+                    }
+                    apply_app_action(
+                        action,
+                        &mut exit_reason,
+                        &mut hud_visible,
+                        &mut hud_needs_redraw,
+                        &mut hud_needs_present,
+                        &cmd_tx,
+                        &mut sdl_presenter,
+                    );
+                }
+
+                let (gp_action, gp_frame, gp_b_edge) = input_mgr.poll_gamepad();
+                if !first_frame_presented && gp_b_edge {
+                    exit_reason = Some(SessionLoopExit::UserQuit);
+                } else {
+                    if let Some(frame) = gp_frame {
+                        latest_changed_frame = Some(frame);
+                    }
+                    apply_app_action(
+                        gp_action,
+                        &mut exit_reason,
+                        &mut hud_visible,
+                        &mut hud_needs_redraw,
+                        &mut hud_needs_present,
+                        &cmd_tx,
+                        &mut sdl_presenter,
+                    );
+                }
+
                 if let Some(frame) = latest_changed_frame {
                     let _ = cmd_tx.send(InputCommand::SetGamepadState(frame));
                 }
@@ -1543,8 +1722,10 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             diagnostics.audio_underruns += a.underruns;
             diagnostics.audio_drift_trims += a.drift_trims;
         }
-        // Drop PipeWire / SDL audio cleanly across sleep so resume never glitches audio
+        // Drop PipeWire / CoreAudio / SDL audio cleanly across sleep so resume never glitches audio
         drop(audio_engine.take());
+        #[cfg(target_os = "macos")]
+        input_mgr.set_wake_callback(Some(wake_macos_window));
 
         let mut reconnect_title = "WAKE RECONNECT";
         let mut reconnect_banner = "System resumed from sleep".to_string();
@@ -1610,6 +1791,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         &mut input_mgr,
                         #[cfg(target_os = "linux")]
                         &mut vulkan_presenter,
+                        &mut sdl_presenter,
                     ) {
                         final_net_res = Ok(());
                         break 'session_outer;
@@ -1665,6 +1847,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         &mut input_mgr,
                         #[cfg(target_os = "linux")]
                         &mut vulkan_presenter,
+                        &mut sdl_presenter,
                     ) {
                         final_net_res = Ok(());
                         break 'session_outer;
@@ -1708,6 +1891,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     &mut input_mgr,
                     #[cfg(target_os = "linux")]
                     &mut vulkan_presenter,
+                    &mut sdl_presenter,
                 ) {
                     final_net_res = Ok(());
                     break 'session_outer;
@@ -1738,6 +1922,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     &mut input_mgr,
                     #[cfg(target_os = "linux")]
                     &mut vulkan_presenter,
+                    &mut sdl_presenter,
                 ) {
                     #[cfg(target_os = "linux")]
                     if let Some(ref mut vk) = vulkan_presenter {
@@ -1871,6 +2056,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     drop(focus_guards);
     drop(power_monitor);
     drop(sdl_tex_cache);
+    #[cfg(not(target_os = "macos"))]
     drop(sdl_tex_creator);
     drop(sdl_presenter);
     #[cfg(target_os = "linux")]
@@ -1921,6 +2107,7 @@ impl FocusGuards {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn update_window_focus_from_event(ev: &Event, focus_guards: &mut FocusGuards) {
     if let Event::Window { win_event, .. } = ev {
         match win_event {
@@ -1933,54 +2120,132 @@ fn update_window_focus_from_event(ev: &Event, focus_guards: &mut FocusGuards) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn update_macos_focus_from_event(ev: &RawMacosWinEvent, focus_guards: &mut FocusGuards) {
+    match ev.kind {
+        WIN_EVENT_FOCUS_GAINED => focus_guards.set_focused(true),
+        WIN_EVENT_FOCUS_LOST | WIN_EVENT_MINIMIZED => focus_guards.set_focused(false),
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_app_action(
+    action: AppAction,
+    exit_reason: &mut Option<SessionLoopExit>,
+    hud_visible: &mut bool,
+    hud_needs_redraw: &mut bool,
+    hud_needs_present: &mut bool,
+    cmd_tx: &tokio_mpsc::UnboundedSender<InputCommand>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
+) {
+    match action {
+        AppAction::None | AppAction::WindowResized(_, _) => {}
+        AppAction::Quit => {
+            *exit_reason = Some(SessionLoopExit::UserQuit);
+        }
+        AppAction::ToggleHud => {
+            *hud_visible = !*hud_visible;
+            if *hud_visible {
+                *hud_needs_redraw = true;
+            }
+            *hud_needs_present = true;
+            println!(
+                "[HUD] Telemetry overlay {}",
+                if *hud_visible { "ON" } else { "OFF" }
+            );
+        }
+        AppAction::ToggleFullscreen => {
+            if let Some(pres) = sdl_presenter.as_mut() {
+                let _ = pres.toggle_fullscreen();
+            }
+        }
+        AppAction::RequestKeyframe => {
+            let _ = cmd_tx.send(InputCommand::RequestKeyframe);
+        }
+    }
+}
+
 /// Waits for `A / Enter / Space` (returns `true` = retry) or `B / Esc / Quit` (returns `false` = exit).
 fn wait_retry_or_exit(
-    event_pump: &mut sdl2::EventPump,
+    event_pump: &mut PlatformEventPump,
     power_monitor: &PowerMonitor,
     focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
 ) -> bool {
     loop {
-        if let Some(ev) = event_pump.wait_event_timeout(120) {
-            for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
-                update_window_focus_from_event(&e, focus_guards);
-                input_mgr.handle_hotplug_event(&e);
-                match e {
-                    Event::Quit { .. }
-                    | Event::Window {
-                        win_event: sdl2::event::WindowEvent::Close,
-                        ..
-                    }
-                    | Event::KeyDown {
-                        keycode: Some(Keycode::Escape),
-                        ..
-                    }
-                    | Event::ControllerButtonDown {
-                        button: SdlButton::B,
-                        ..
-                    } => return false,
-                    Event::KeyDown {
-                        keycode: Some(Keycode::Return | Keycode::Space),
-                        ..
-                    }
-                    | Event::ControllerButtonDown {
-                        button: SdlButton::A,
-                        ..
-                    } => return true,
-                    Event::Window {
-                        win_event:
-                            sdl2::event::WindowEvent::Resized(_, _)
-                            | sdl2::event::WindowEvent::SizeChanged(_, _),
-                        ..
-                    } => {
-                        #[cfg(target_os = "linux")]
-                        if let Some(vk) = vulkan_presenter.as_mut() {
-                            vk.on_resize();
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = sdl_presenter;
+            if let Some(ev) = event_pump.wait_event_timeout(120) {
+                for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
+                    update_window_focus_from_event(&e, focus_guards);
+                    input_mgr.handle_hotplug_event(&e);
+                    match e {
+                        Event::Quit { .. }
+                        | Event::Window {
+                            win_event: sdl2::event::WindowEvent::Close,
+                            ..
                         }
+                        | Event::KeyDown {
+                            keycode: Some(Keycode::Escape),
+                            ..
+                        }
+                        | Event::ControllerButtonDown {
+                            button: SdlButton::B,
+                            ..
+                        } => return false,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Return | Keycode::Space),
+                            ..
+                        }
+                        | Event::ControllerButtonDown {
+                            button: SdlButton::A,
+                            ..
+                        } => return true,
+                        Event::Window {
+                            win_event:
+                                sdl2::event::WindowEvent::Resized(_, _)
+                                | sdl2::event::WindowEvent::SizeChanged(_, _),
+                            ..
+                        } => {
+                            #[cfg(target_os = "linux")]
+                            if let Some(vk) = vulkan_presenter.as_mut() {
+                                vk.on_resize();
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
+                metal.wait_events(120, &mut event_pump.scratch);
+            } else {
+                thread::sleep(Duration::from_millis(50));
+                event_pump.scratch.clear();
+            }
+            for ev in event_pump.scratch.iter() {
+                update_macos_focus_from_event(ev, focus_guards);
+                if matches!(ev.kind, WIN_EVENT_QUIT | WIN_EVENT_CLOSE)
+                    || (ev.kind == WIN_EVENT_KEY_DOWN && ev.key == KEY_ESCAPE)
+                {
+                    return false;
+                }
+                if ev.kind == WIN_EVENT_KEY_DOWN && matches!(ev.key, KEY_RETURN | KEY_SPACE) {
+                    return true;
+                }
+            }
+            let (a_edge, b_edge) = input_mgr.poll_modal_pad_edges();
+            if b_edge {
+                return false;
+            }
+            if a_edge {
+                return true;
             }
         }
         while let Some(pev) = power_monitor.try_recv() {
@@ -1995,7 +2260,7 @@ fn wait_retry_or_exit(
 fn resolve_initial_session_with_boot_console(
     mut rt: tokio::runtime::Runtime,
     opts: &PlayOptions,
-    event_pump: &mut sdl2::EventPump,
+    event_pump: &mut PlatformEventPump,
     power_monitor: &PowerMonitor,
     focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
@@ -2049,6 +2314,7 @@ fn resolve_initial_session_with_boot_console(
                 50,
                 #[cfg(target_os = "linux")]
                 vulkan_presenter,
+                sdl_presenter,
             ) {
                 return ReconnectOutcome::UserCancelled;
             }
@@ -2098,6 +2364,7 @@ fn resolve_initial_session_with_boot_console(
                     input_mgr,
                     #[cfg(target_os = "linux")]
                     vulkan_presenter,
+                    sdl_presenter,
                 ) {
                     return ReconnectOutcome::UserCancelled;
                 }
@@ -2212,7 +2479,7 @@ async fn try_resolve_initial(
 /// `systemd-logind` `PrepareForSleep(false)`, `CLOCK_BOOTTIME` jump, or manual A/Enter),
 /// or `false` if the user quits.
 fn wait_for_wake(
-    event_pump: &mut sdl2::EventPump,
+    event_pump: &mut PlatformEventPump,
     power_monitor: &PowerMonitor,
     input_mgr: &mut InputManager,
     suspend_clock: &mut SuspendClockDetector,
@@ -2221,45 +2488,74 @@ fn wait_for_wake(
 ) -> bool {
     suspend_clock.reset();
     loop {
-        if let Some(ev) = event_pump.wait_event_timeout(200) {
-            for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
-                input_mgr.handle_hotplug_event(&e);
-                match e {
-                    Event::Quit { .. }
-                    | Event::Window {
-                        win_event: sdl2::event::WindowEvent::Close,
-                        ..
-                    }
-                    | Event::KeyDown {
-                        keycode: Some(Keycode::Escape),
-                        ..
-                    }
-                    | Event::ControllerButtonDown {
-                        button: SdlButton::B,
-                        ..
-                    } => return false,
-                    Event::KeyDown {
-                        keycode: Some(Keycode::Return | Keycode::Space),
-                        ..
-                    }
-                    | Event::ControllerButtonDown {
-                        button: SdlButton::A,
-                        ..
-                    } => return true,
-                    Event::Window {
-                        win_event:
-                            sdl2::event::WindowEvent::Resized(_, _)
-                            | sdl2::event::WindowEvent::SizeChanged(_, _),
-                        ..
-                    } => {
-                        #[cfg(target_os = "linux")]
-                        if let Some(vk) = vulkan_presenter.as_mut() {
-                            vk.on_resize();
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(ev) = event_pump.wait_event_timeout(200) {
+                for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
+                    input_mgr.handle_hotplug_event(&e);
+                    match e {
+                        Event::Quit { .. }
+                        | Event::Window {
+                            win_event: sdl2::event::WindowEvent::Close,
+                            ..
                         }
-                        let _ = sdl_presenter;
+                        | Event::KeyDown {
+                            keycode: Some(Keycode::Escape),
+                            ..
+                        }
+                        | Event::ControllerButtonDown {
+                            button: SdlButton::B,
+                            ..
+                        } => return false,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Return | Keycode::Space),
+                            ..
+                        }
+                        | Event::ControllerButtonDown {
+                            button: SdlButton::A,
+                            ..
+                        } => return true,
+                        Event::Window {
+                            win_event:
+                                sdl2::event::WindowEvent::Resized(_, _)
+                                | sdl2::event::WindowEvent::SizeChanged(_, _),
+                            ..
+                        } => {
+                            #[cfg(target_os = "linux")]
+                            if let Some(vk) = vulkan_presenter.as_mut() {
+                                vk.on_resize();
+                            }
+                            let _ = sdl_presenter;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
+                metal.wait_events(200, &mut event_pump.scratch);
+            } else {
+                thread::sleep(Duration::from_millis(100));
+                event_pump.scratch.clear();
+            }
+            for ev in event_pump.scratch.iter() {
+                if matches!(ev.kind, WIN_EVENT_QUIT | WIN_EVENT_CLOSE)
+                    || (ev.kind == WIN_EVENT_KEY_DOWN && ev.key == KEY_ESCAPE)
+                {
+                    return false;
+                }
+                if ev.kind == WIN_EVENT_KEY_DOWN && matches!(ev.key, KEY_RETURN | KEY_SPACE) {
+                    return true;
+                }
+            }
+            let (a_edge, b_edge) = input_mgr.poll_modal_pad_edges();
+            if b_edge {
+                return false;
+            }
+            if a_edge {
+                return true;
             }
         }
 
@@ -2294,7 +2590,7 @@ fn wait_for_wifi_and_reconnect(
     opts: &PlayOptions,
     prev_cfg: &SessionRunConfig,
     last_xbox_ip: Option<Ipv4Addr>,
-    event_pump: &mut sdl2::EventPump,
+    event_pump: &mut PlatformEventPump,
     power_monitor: &PowerMonitor,
     focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
@@ -2348,6 +2644,7 @@ fn wait_for_wifi_and_reconnect(
                 80,
                 #[cfg(target_os = "linux")]
                 vulkan_presenter,
+                sdl_presenter,
             ) {
                 return ReconnectOutcome::UserCancelled;
             }
@@ -2380,6 +2677,7 @@ fn wait_for_wifi_and_reconnect(
                         60,
                         #[cfg(target_os = "linux")]
                         vulkan_presenter,
+                        sdl_presenter,
                     ) {
                         return ReconnectOutcome::UserCancelled;
                     }
@@ -2492,6 +2790,7 @@ fn wait_for_wifi_and_reconnect(
                 60,
                 #[cfg(target_os = "linux")]
                 vulkan_presenter,
+                sdl_presenter,
             ) {
                 return ReconnectOutcome::UserCancelled;
             }
@@ -2546,6 +2845,7 @@ fn wait_for_wifi_and_reconnect(
                     input_mgr,
                     #[cfg(target_os = "linux")]
                     vulkan_presenter,
+                    sdl_presenter,
                 ) {
                     return ReconnectOutcome::UserCancelled;
                 }
@@ -2554,46 +2854,72 @@ fn wait_for_wifi_and_reconnect(
     }
 }
 
-/// Pumps SDL events during status-banner waits. Returns `false` if the user wants to quit.
+/// Pumps window & controller events during status-banner waits. Returns `false` if the user wants to quit.
 fn pump_banner_events(
-    event_pump: &mut sdl2::EventPump,
+    event_pump: &mut PlatformEventPump,
     power_monitor: &PowerMonitor,
     focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
     timeout_ms: u32,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
 ) -> bool {
-    if let Some(ev) = event_pump.wait_event_timeout(timeout_ms) {
-        for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
-            update_window_focus_from_event(&e, focus_guards);
-            input_mgr.handle_hotplug_event(&e);
-            match e {
-                Event::Quit { .. }
-                | Event::Window {
-                    win_event: sdl2::event::WindowEvent::Close,
-                    ..
-                }
-                | Event::KeyDown {
-                    keycode: Some(Keycode::Escape),
-                    ..
-                }
-                | Event::ControllerButtonDown {
-                    button: SdlButton::B,
-                    ..
-                } => return false,
-                Event::Window {
-                    win_event:
-                        sdl2::event::WindowEvent::Resized(_, _)
-                        | sdl2::event::WindowEvent::SizeChanged(_, _),
-                    ..
-                } => {
-                    #[cfg(target_os = "linux")]
-                    if let Some(vk) = vulkan_presenter.as_mut() {
-                        vk.on_resize();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = sdl_presenter;
+        if let Some(ev) = event_pump.wait_event_timeout(timeout_ms) {
+            for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
+                update_window_focus_from_event(&e, focus_guards);
+                input_mgr.handle_hotplug_event(&e);
+                match e {
+                    Event::Quit { .. }
+                    | Event::Window {
+                        win_event: sdl2::event::WindowEvent::Close,
+                        ..
                     }
+                    | Event::KeyDown {
+                        keycode: Some(Keycode::Escape),
+                        ..
+                    }
+                    | Event::ControllerButtonDown {
+                        button: SdlButton::B,
+                        ..
+                    } => return false,
+                    Event::Window {
+                        win_event:
+                            sdl2::event::WindowEvent::Resized(_, _)
+                            | sdl2::event::WindowEvent::SizeChanged(_, _),
+                        ..
+                    } => {
+                        #[cfg(target_os = "linux")]
+                        if let Some(vk) = vulkan_presenter.as_mut() {
+                            vk.on_resize();
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
+            metal.wait_events(timeout_ms, &mut event_pump.scratch);
+        } else {
+            thread::sleep(Duration::from_millis(u64::from(timeout_ms).min(50)));
+            event_pump.scratch.clear();
+        }
+        for ev in event_pump.scratch.iter() {
+            update_macos_focus_from_event(ev, focus_guards);
+            if matches!(ev.kind, WIN_EVENT_QUIT | WIN_EVENT_CLOSE)
+                || (ev.kind == WIN_EVENT_KEY_DOWN && ev.key == KEY_ESCAPE)
+            {
+                return false;
+            }
+        }
+        let (_, b_edge) = input_mgr.poll_modal_pad_edges();
+        if b_edge {
+            return false;
         }
     }
     while let Some(pev) = power_monitor.try_recv() {
@@ -2645,6 +2971,7 @@ async fn try_resolve_after_wake(
     Ok((xhome, chosen.server_id, chosen.device_name))
 }
 
+#[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 fn process_event(
     ev: &Event,

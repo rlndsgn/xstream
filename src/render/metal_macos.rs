@@ -1,33 +1,77 @@
-//! Direct Apple Metal zero-copy NV12 presenter (`CVMetalTextureCache` → `CAMetalLayer`).
+//! Pure Apple `AppKit` (`NSWindow`) + Metal zero-copy NV12 presenter (`CVMetalTextureCache` → `CAMetalLayer`).
 //!
-//! Mirrors `vulkan_linux.rs` on Steam Deck: owns an SDL2 Metal-capable window (for events,
-//! focus, Retina HiDPI sizing, fullscreen, and gamepad input) while presenting VideoToolbox
-//! `CVPixelBuffer`s directly via `IOSurface` with **zero RAM copies**.
+//! Zero SDL2 dependency on macOS: owns a native Cocoa `NSWindow` backed directly by a Retina
+//! `CAMetalLayer`, handles AppKit focus/resize/fullscreen/keyboard events, and presents
+//! VideoToolbox `CVPixelBuffer`s directly via `IOSurface` with **zero RAM copies**.
 
 use crate::render::hud::{BOOT_HEIGHT, BOOT_WIDTH, HUD_HEIGHT, HUD_WIDTH};
 use crate::render::{PresentModePref, RenderConfig};
 use crate::video::decoder::DecodedFrame;
-use anyhow::{Result, anyhow, bail};
-use sdl2::VideoSubsystem;
-use sdl2::video::{FullscreenType, Window};
-use std::ffi::{CStr, c_char, c_int, c_void};
+use anyhow::{Result, bail};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::time::Instant;
+
+#[repr(C)]
+struct XbMacosWindow {
+    _private: [u8; 0],
+}
 
 #[repr(C)]
 struct XbMetalPresenter {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RawMacosWinEvent {
+    pub kind: i32,
+    pub key: i32,
+    pub mods: u32,
+    pub repeat: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub const WIN_EVENT_QUIT: i32 = 1;
+pub const WIN_EVENT_CLOSE: i32 = 2;
+pub const WIN_EVENT_FOCUS_GAINED: i32 = 3;
+pub const WIN_EVENT_FOCUS_LOST: i32 = 4;
+pub const WIN_EVENT_MINIMIZED: i32 = 5;
+pub const WIN_EVENT_RESIZED: i32 = 6;
+pub const WIN_EVENT_KEY_DOWN: i32 = 7;
+pub const WIN_EVENT_KEY_UP: i32 = 8;
+pub const WIN_EVENT_WAKE: i32 = 9;
+
+pub const KEYMOD_CTRL: u32 = 1 << 0;
+pub const KEYMOD_CMD: u32 = 1 << 1;
+
 unsafe extern "C" {
-    fn SDL_Metal_CreateView(window: *mut sdl2::sys::SDL_Window) -> *mut c_void;
-    fn SDL_Metal_GetLayer(view: *mut c_void) -> *mut c_void;
-    fn SDL_Metal_DestroyView(view: *mut c_void);
-    fn SDL_Metal_GetDrawableSize(
-        window: *mut sdl2::sys::SDL_Window,
-        w: *mut c_int,
-        h: *mut c_int,
-    );
+    fn xb_macos_window_create(
+        title_utf8: *const c_char,
+        width: u32,
+        height: u32,
+        fullscreen: i32,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut XbMacosWindow;
+    fn xb_macos_window_destroy(win: *mut XbMacosWindow);
+    fn xb_macos_window_get_metal_layer(win: *mut XbMacosWindow) -> *mut c_void;
+    fn xb_macos_window_get_drawable_size(win: *mut XbMacosWindow, out_w: *mut u32, out_h: *mut u32);
+    fn xb_macos_window_set_title(win: *mut XbMacosWindow, title_utf8: *const c_char);
+    fn xb_macos_window_toggle_fullscreen(win: *mut XbMacosWindow) -> i32;
+    fn xb_macos_window_poll_events(
+        win: *mut XbMacosWindow,
+        out_events: *mut RawMacosWinEvent,
+        max_events: usize,
+    ) -> usize;
+    fn xb_macos_window_wait_events(
+        win: *mut XbMacosWindow,
+        timeout_ms: u32,
+        out_events: *mut RawMacosWinEvent,
+        max_events: usize,
+    ) -> usize;
+    fn xb_macos_window_wake();
 
     fn xb_metal_presenter_create(
         cametal_layer: *mut c_void,
@@ -79,40 +123,42 @@ unsafe extern "C" {
     fn xb_metal_presenter_release_boot_texture(pres: *mut XbMetalPresenter);
 }
 
+/// Thread-safe wakeup for any `wait_events()` call running on the macOS AppKit main thread.
+pub fn wake_macos_window() {
+    unsafe { xb_macos_window_wake() };
+}
+
 pub struct MetalMacosPresenter {
-    window: Window,
-    metal_view: *mut c_void,
+    window: *mut XbMacosWindow,
     raw: *mut XbMetalPresenter,
     backend_label: String,
-    fullscreen: bool,
     pub presented_frames: u64,
     pub last_video_dims: (u32, u32),
     pub last_present_us: u64,
 }
 
 impl MetalMacosPresenter {
-    pub fn new(video: &VideoSubsystem, cfg: &RenderConfig) -> Result<Self> {
-        let mut builder = video.window(&cfg.title, cfg.initial_width, cfg.initial_height);
-        builder
-            .position_centered()
-            .resizable()
-            .allow_highdpi()
-            .metal_view();
-        if cfg.fullscreen {
-            builder.fullscreen_desktop();
+    pub fn new(cfg: &RenderConfig) -> Result<Self> {
+        let title_c = CString::new(cfg.title.as_str()).unwrap_or_else(|_| CString::new("xStream").unwrap());
+        let mut err_buf = [0 as c_char; 512];
+        let window = unsafe {
+            xb_macos_window_create(
+                title_c.as_ptr(),
+                cfg.initial_width,
+                cfg.initial_height,
+                i32::from(cfg.fullscreen),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if window.is_null() {
+            bail!("Failed to create native AppKit window: {}", c_buf_to_string(&err_buf));
         }
-        let window = builder
-            .build()
-            .map_err(|e| anyhow!("Failed to create Metal SDL2 window: {e}"))?;
 
-        let metal_view = unsafe { SDL_Metal_CreateView(window.raw()) };
-        if metal_view.is_null() {
-            bail!("SDL_Metal_CreateView failed: {}", sdl2::get_error());
-        }
-        let cametal_layer = unsafe { SDL_Metal_GetLayer(metal_view) };
+        let cametal_layer = unsafe { xb_macos_window_get_metal_layer(window) };
         if cametal_layer.is_null() {
-            unsafe { SDL_Metal_DestroyView(metal_view) };
-            bail!("SDL_Metal_GetLayer returned NULL");
+            unsafe { xb_macos_window_destroy(window) };
+            bail!("Native AppKit view returned NULL CAMetalLayer");
         }
 
         let pm_int = match cfg.present_mode {
@@ -121,7 +167,6 @@ impl MetalMacosPresenter {
             PresentModePref::Immediate => 2,
         };
         let mut dev_name_buf = [0 as c_char; 128];
-        let mut err_buf = [0 as c_char; 512];
         let raw = unsafe {
             xb_metal_presenter_create(
                 cametal_layer,
@@ -133,23 +178,21 @@ impl MetalMacosPresenter {
             )
         };
         if raw.is_null() {
-            unsafe { SDL_Metal_DestroyView(metal_view) };
+            unsafe { xb_macos_window_destroy(window) };
             let msg = c_buf_to_string(&err_buf);
             bail!("Metal zero-copy presenter init failed: {msg}");
         }
 
         let dev_name = c_buf_to_string(&dev_name_buf);
         let backend_label = format!(
-            "Metal ZERO-COPY ({dev_name}, {})",
+            "Metal ZERO-COPY ({dev_name}, AppKit, {})",
             cfg.present_mode.label()
         );
 
         Ok(Self {
             window,
-            metal_view,
             raw,
             backend_label,
-            fullscreen: cfg.fullscreen,
             presented_frames: 0,
             last_video_dims: (0, 0),
             last_present_us: 0,
@@ -161,43 +204,69 @@ impl MetalMacosPresenter {
     }
 
     pub fn set_window_title(&mut self, title: &str) {
-        let _ = self.window.set_title(title);
+        if let Ok(c) = CString::new(title) {
+            unsafe { xb_macos_window_set_title(self.window, c.as_ptr()) };
+        }
     }
 
     pub fn toggle_fullscreen(&mut self) -> Result<bool> {
-        let next = !self.fullscreen;
-        let mode = if next {
-            FullscreenType::Desktop
-        } else {
-            FullscreenType::Off
-        };
-        self.window
-            .set_fullscreen(mode)
-            .map_err(|e| anyhow!("Failed to toggle fullscreen: {e}"))?;
-        self.fullscreen = next;
-        Ok(next)
+        let next = unsafe { xb_macos_window_toggle_fullscreen(self.window) };
+        Ok(next != 0)
     }
 
     pub fn release_boot_texture(&mut self) {
         unsafe { xb_metal_presenter_release_boot_texture(self.raw) };
     }
 
-    fn drawable_size(&self) -> (u32, u32) {
-        let mut w: c_int = 0;
-        let mut h: c_int = 0;
-        unsafe { SDL_Metal_GetDrawableSize(self.window.raw(), &mut w, &mut h) };
-        (w.max(1) as u32, h.max(1) as u32)
+    pub fn poll_events(&mut self, out: &mut Vec<RawMacosWinEvent>) {
+        out.clear();
+        let mut scratch = [RawMacosWinEvent::default(); 64];
+        loop {
+            let n = unsafe {
+                xb_macos_window_poll_events(self.window, scratch.as_mut_ptr(), scratch.len())
+            };
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&scratch[..n]);
+            if n < scratch.len() {
+                break;
+            }
+        }
     }
 
-    pub fn present_boot_screen(&mut self, rgba: &[u8]) -> Result<()> {
+    pub fn wait_events(&mut self, timeout_ms: u32, out: &mut Vec<RawMacosWinEvent>) {
+        out.clear();
+        let mut scratch = [RawMacosWinEvent::default(); 64];
+        let n = unsafe {
+            xb_macos_window_wait_events(
+                self.window,
+                timeout_ms,
+                scratch.as_mut_ptr(),
+                scratch.len(),
+            )
+        };
+        if n > 0 {
+            out.extend_from_slice(&scratch[..n]);
+        }
+    }
+
+    fn drawable_size(&self) -> (u32, u32) {
+        let mut w: u32 = 1;
+        let mut h: u32 = 1;
+        unsafe { xb_macos_window_get_drawable_size(self.window, &mut w, &mut h) };
+        (w.max(1), h.max(1))
+    }
+
+    pub fn present_rgba(&mut self, rgba: &[u8], img_w: u32, img_h: u32) -> Result<()> {
         let (dw, dh) = self.drawable_size();
         let mut err_buf = [0 as c_char; 256];
         let rc = unsafe {
             xb_metal_presenter_present_rgba(
                 self.raw,
                 rgba.as_ptr(),
-                BOOT_WIDTH,
-                BOOT_HEIGHT,
+                img_w,
+                img_h,
                 dw,
                 dh,
                 err_buf.as_mut_ptr(),
@@ -208,6 +277,10 @@ impl MetalMacosPresenter {
             bail!("{}", c_buf_to_string(&err_buf));
         }
         Ok(())
+    }
+
+    pub fn present_boot_screen(&mut self, rgba: &[u8]) -> Result<()> {
+        self.present_rgba(rgba, BOOT_WIDTH, BOOT_HEIGHT)
     }
 
     pub fn present_frame(
@@ -278,13 +351,14 @@ impl MetalMacosPresenter {
 
 impl Drop for MetalMacosPresenter {
     fn drop(&mut self) {
+        // Destroy Metal presenter BEFORE tearing down the AppKit window & CAMetalLayer
         if !self.raw.is_null() {
             unsafe { xb_metal_presenter_destroy(self.raw) };
             self.raw = ptr::null_mut();
         }
-        if !self.metal_view.is_null() {
-            unsafe { SDL_Metal_DestroyView(self.metal_view) };
-            self.metal_view = ptr::null_mut();
+        if !self.window.is_null() {
+            unsafe { xb_macos_window_destroy(self.window) };
+            self.window = ptr::null_mut();
         }
     }
 }

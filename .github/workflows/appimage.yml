@@ -180,27 +180,18 @@ jobs:
         run: |
           brew install opus pkgconf
 
-      - name: Cache classic SDL 2.30.11 (zero FFmpeg on macOS)
-        uses: actions/cache@v4
-        with:
-          path: /tmp/xb-macos-deps-arm64
-          key: xb-macos-sdl23011-arm64-v1
-
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build standalone xStream.app & DMG
+      - name: Build standalone xStream.app & DMG (zero SDL2, zero FFmpeg)
         run: |
           chmod +x packaging/build-macos-app.sh
           ./packaging/build-macos-app.sh
 
       - name: Run Rust unit & WebRTC loopback tests on macOS
-        env:
-          PKG_CONFIG_PATH: /tmp/xb-macos-deps-arm64/lib/pkgconfig
-          DYLD_LIBRARY_PATH: /tmp/xb-macos-deps-arm64/lib
         run: |
           cargo test --lib
           cargo test --test webrtc_loopback

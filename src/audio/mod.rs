@@ -4,8 +4,11 @@ use crate::audio::opus::{
     OPUS_CHANNELS, OPUS_DEFAULT_FRAME_SAMPLES_PER_CH, OPUS_MAX_FRAME_SAMPLES_PER_CH,
     OPUS_SAMPLE_RATE, OpusDecoder,
 };
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+#[cfg(not(target_os = "macos"))]
+use anyhow::anyhow;
 use rtrb::{Consumer, RingBuffer};
+#[cfg(not(target_os = "macos"))]
 use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -29,7 +32,8 @@ const LAN_PRIME_MS: usize = 38;
 const LAN_MAX_QUEUED_MS: usize = 85;
 /// Default Direct-LAN target trim depth (~42 ms).
 const LAN_TARGET_TRIM_MS: usize = 42;
-/// Hardware callback quantum (256 frames @ 48 kHz = 5.33 ms — crisp low-latency PipeWire RT / CoreAudio).
+/// Hardware callback quantum (256 frames @ 48 kHz = 5.33 ms — crisp low-latency PipeWire RT / SDL2).
+#[cfg(not(target_os = "macos"))]
 const AUDIO_QUANTUM_FRAMES: u32 = 256;
 /// Ignore startup connection handshake blips for the first ~2.5s of callbacks (~460 callbacks @ 5.33ms).
 const WARMUP_CALLBACKS: u64 = 460;
@@ -201,10 +205,12 @@ impl RtAudioPuller {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 struct SdlAudioPullCallback {
     puller: RtAudioPuller,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl AudioCallback for SdlAudioPullCallback {
     type Channel = f32;
 
@@ -399,6 +405,7 @@ enum AudioOutputBackend {
     PipeWire(pipewire_ffi::PipeWireOutput),
     #[cfg(target_os = "macos")]
     CoreAudio(coreaudio_ffi::CoreAudioOutput),
+    #[cfg(not(target_os = "macos"))]
     Sdl2(AudioDevice<SdlAudioPullCallback>),
 }
 
@@ -416,9 +423,33 @@ impl AudioEngine {
     /// Starts the decoupled Opus decoder thread and opens the lowest-latency OS audio backend.
     ///
     /// `audio_gain` scales decoded 48 kHz stereo PCM (clamped to `0.0..=3.0`) through a
-    /// C1-continuous soft-knee limiter so Xbox's quiet broadcast mix sounds full on Steam Deck
-    /// speakers without harsh digital clipping on loud explosions.
+    /// C1-continuous soft-knee limiter so Xbox's quiet broadcast mix sounds full on speakers
+    /// without harsh digital clipping on loud explosions.
+    #[cfg(target_os = "macos")]
+    pub fn start(audio_gain: f32) -> Result<Self> {
+        Self::start_with_opener(audio_gain, |puller| {
+            // Pure Apple CoreAudio AudioUnit HALOutput at 128 frames (2.67 ms @ 48 kHz), zero SDL2
+            coreaudio_ffi::CoreAudioOutput::start(
+                OPUS_SAMPLE_RATE,
+                OPUS_CHANNELS as u32,
+                128,
+                puller,
+            )
+            .map(|ca| (AudioOutputBackend::CoreAudio(ca), "CoreAudio RT (2.7ms)"))
+            .map_err(|(_, e)| e)
+        })
+    }
+
+    /// Starts the decoupled Opus decoder thread and opens the lowest-latency OS audio backend.
+    #[cfg(not(target_os = "macos"))]
     pub fn start(sdl_audio: &sdl2::AudioSubsystem, audio_gain: f32) -> Result<Self> {
+        Self::start_with_opener(audio_gain, |puller| Self::open_output(sdl_audio, puller))
+    }
+
+    fn start_with_opener<F>(audio_gain: f32, open_fn: F) -> Result<Self>
+    where
+        F: FnOnce(RtAudioPuller) -> Result<(AudioOutputBackend, &'static str)>,
+    {
         let gain = audio_gain.clamp(0.0, 3.0);
         let (mut producer, consumer) = RingBuffer::<f32>::new(RING_CAPACITY_FLOATS);
         let counters = Arc::new(AudioCounters::default());
@@ -429,7 +460,7 @@ impl AudioEngine {
             callbacks_since_first_prime: 0,
         };
 
-        let (output, backend_name) = Self::open_output(sdl_audio, puller)?;
+        let (output, backend_name) = open_fn(puller)?;
 
         let (tx, rx) = mpsc::sync_channel::<OpusAudioPacket>(24);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -518,6 +549,7 @@ impl AudioEngine {
         })
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn open_output(
         sdl_audio: &sdl2::AudioSubsystem,
         puller: RtAudioPuller,
@@ -540,32 +572,14 @@ impl AudioEngine {
             }
         }
 
-        #[cfg(target_os = "macos")]
-        {
-            // Direct CoreAudio AudioUnit HALOutput at 128 frames (2.67 ms @ 48 kHz)
-            match coreaudio_ffi::CoreAudioOutput::start(
-                OPUS_SAMPLE_RATE,
-                OPUS_CHANNELS as u32,
-                128,
-                puller,
-            ) {
-                Ok(ca) => {
-                    return Ok((AudioOutputBackend::CoreAudio(ca), "CoreAudio RT (2.7ms)"));
-                }
-                Err((recovered_puller, e)) => {
-                    warn!("Direct CoreAudio AudioUnit unavailable ({e}); falling back to SDL2 audio");
-                    return Self::open_sdl_output(sdl_audio, recovered_puller);
-                }
-            }
-        }
-
-        #[cfg(not(any(all(target_os = "linux", xb_has_pipewire), target_os = "macos")))]
+        #[cfg(not(all(target_os = "linux", xb_has_pipewire)))]
         {
             Self::open_sdl_output(sdl_audio, puller)
         }
     }
 
-    #[cfg_attr(any(all(target_os = "linux", xb_has_pipewire), target_os = "macos"), allow(dead_code))]
+    #[cfg(not(target_os = "macos"))]
+    #[cfg_attr(all(target_os = "linux", xb_has_pipewire), allow(dead_code))]
     fn open_sdl_output(
         sdl_audio: &sdl2::AudioSubsystem,
         puller: RtAudioPuller,
@@ -580,12 +594,7 @@ impl AudioEngine {
             .map_err(|e| anyhow!("SDL2 open_playback failed: {e}"))?;
         device.resume();
 
-        #[cfg(target_os = "macos")]
-        let label = "SDL2 CoreAudio (5.3ms)";
-        #[cfg(not(target_os = "macos"))]
-        let label = "SDL2 Audio (5.3ms)";
-
-        Ok((AudioOutputBackend::Sdl2(device), label))
+        Ok((AudioOutputBackend::Sdl2(device), "SDL2 Audio (5.3ms)"))
     }
 
     pub fn backend_name(&self) -> &'static str {

@@ -10,6 +10,10 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/audio_coreaudio.c");
     println!("cargo:rerun-if-changed=csrc/macos_native.h");
     println!("cargo:rerun-if-changed=csrc/macos_native.m");
+    println!("cargo:rerun-if-changed=csrc/macos_gamepad.h");
+    println!("cargo:rerun-if-changed=csrc/macos_gamepad.m");
+    println!("cargo:rerun-if-changed=csrc/macos_window.h");
+    println!("cargo:rerun-if-changed=csrc/macos_window.m");
     println!("cargo:rerun-if-changed=csrc/metal_presenter_macos.h");
     println!("cargo:rerun-if-changed=csrc/metal_presenter_macos.m");
 
@@ -19,13 +23,15 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     if target_os == "macos" {
-        // Pure Apple Silicon / macOS native stack: ZERO FFmpeg dependency!
-        // Uses direct VideoToolbox (VTDecompressionSession), direct Metal zero-copy
-        // (CVMetalTextureCache -> CAMetalLayer), direct CoreAudio (AudioUnit HALOutput),
-        // plus Foundation/IOKit App Nap & lid sleep/wake integration.
+        // Pure Apple Silicon / macOS native stack: ZERO FFmpeg & ZERO SDL2 dependencies!
+        // Uses direct AppKit (NSWindow + CAMetalLayer), VideoToolbox (VTDecompressionSession),
+        // direct Metal zero-copy (CVMetalTextureCache -> CAMetalLayer), direct CoreAudio
+        // (AudioUnit HALOutput), GameController + 4-channel CoreHaptics, and Foundation/IOKit.
         let mut mac_objc = cc::Build::new();
         mac_objc
             .file("csrc/macos_native.m")
+            .file("csrc/macos_gamepad.m")
+            .file("csrc/macos_window.m")
             .file("csrc/video_decode_macos.m")
             .file("csrc/metal_presenter_macos.m")
             .include("csrc")
@@ -48,6 +54,7 @@ fn main() {
             .probe("opus")
             .expect("Failed to find `opus` via pkg-config. Install libopus development libraries.");
 
+        println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=IOKit");
         println!("cargo:rustc-link-lib=framework=Metal");
@@ -58,6 +65,8 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreMedia");
         println!("cargo:rustc-link-lib=framework=AudioToolbox");
         println!("cargo:rustc-link-lib=framework=CoreAudio");
+        println!("cargo:rustc-link-lib=framework=GameController");
+        println!("cargo:rustc-link-lib=framework=CoreHaptics");
         return;
     }
 

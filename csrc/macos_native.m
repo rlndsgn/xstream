@@ -4,8 +4,10 @@
 
 #import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 
@@ -199,6 +201,61 @@ void xb_macos_power_monitor_stop(XbMacosPowerMonitor *monitor) {
     pthread_cond_destroy(&monitor->ready_cond);
     pthread_mutex_destroy(&monitor->mu);
     free(monitor);
+}
+
+int32_t xb_macos_read_battery_power(double *out_watts) {
+    if (out_watts) {
+        *out_watts = 0.0;
+    }
+    @autoreleasepool {
+        io_service_t battery = IOServiceGetMatchingService(
+            MACH_PORT_NULL,
+            IOServiceMatching("AppleSmartBattery")
+        );
+        if (battery == IO_OBJECT_NULL) {
+            return 0;
+        }
+
+        CFMutableDictionaryRef props_cf = NULL;
+        kern_return_t kr = IORegistryEntryCreateCFProperties(
+            battery,
+            &props_cf,
+            kCFAllocatorDefault,
+            0
+        );
+        IOObjectRelease(battery);
+        if (kr != KERN_SUCCESS || !props_cf) {
+            return 0;
+        }
+
+        NSDictionary *props = CFBridgingRelease(props_cf);
+        NSNumber *ext_conn = props[@"ExternalConnected"];
+        NSNumber *is_charging = props[@"IsCharging"];
+        if ((ext_conn && ext_conn.boolValue) || (is_charging && is_charging.boolValue)) {
+            return 1;
+        }
+
+        NSNumber *voltage_mv = props[@"Voltage"];
+        NSNumber *inst_ma = props[@"InstantAmperage"];
+        if (!inst_ma) {
+            inst_ma = props[@"Amperage"];
+        }
+        if (voltage_mv && inst_ma) {
+            double mv = voltage_mv.doubleValue;
+            // On Apple Silicon, InstantAmperage is a signed 64-bit integer stored in CFNumber
+            // (negative when discharging).
+            long long ma_raw = inst_ma.longLongValue;
+            double ma = fabs((double)ma_raw);
+            double watts = (mv * ma) / 1000000.0;
+            if (watts > 0.1 && watts < 200.0) {
+                if (out_watts) {
+                    *out_watts = watts;
+                }
+                return 2;
+            }
+        }
+        return 0;
+    }
 }
 
 #endif /* __APPLE__ */
