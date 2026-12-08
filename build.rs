@@ -5,6 +5,8 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/video_decode.c");
     println!("cargo:rerun-if-changed=csrc/audio_pipewire.h");
     println!("cargo:rerun-if-changed=csrc/audio_pipewire.c");
+    println!("cargo:rerun-if-changed=csrc/macos_native.h");
+    println!("cargo:rerun-if-changed=csrc/macos_native.m");
 
     println!("cargo:rustc-check-cfg=cfg(xb_has_vaapi)");
     println!("cargo:rustc-check-cfg=cfg(xb_has_pipewire)");
@@ -101,6 +103,18 @@ fn main() {
         .expect("Failed to find `opus` via pkg-config. Install libopus development libraries.");
 
     if target_os == "macos" {
+        let mut mac_cc = cc::Build::new();
+        mac_cc
+            .file("csrc/macos_native.m")
+            .include("csrc")
+            .flag("-fobjc-arc")
+            .flag_if_supported("-Wall")
+            .flag_if_supported("-Wextra")
+            .flag_if_supported("-Wno-unused-parameter");
+        mac_cc.compile("xstream_macos_native");
+
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=IOKit");
         println!("cargo:rustc-link-lib=framework=CoreVideo");
         println!("cargo:rustc-link-lib=framework=VideoToolbox");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");

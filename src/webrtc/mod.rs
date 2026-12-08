@@ -3,6 +3,7 @@ pub mod lan;
 pub mod sdp;
 
 use crate::audio::OpusAudioPacket;
+use crate::platform::{self, ThreadRole};
 use crate::protocol::{control, input, message};
 use crate::render::hud::{BootLogLevel, BootStatusEvent};
 use crate::video::depacketizer::{H264Depacketizer, VideoAccessUnit};
@@ -342,49 +343,6 @@ fn ingest_udp_packet(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn apply_linux_realtime_tuning(raw_fd: std::os::unix::io::RawFd) {
-    unsafe extern "C" {
-        fn prctl(option: std::ffi::c_int, arg2: usize, arg3: usize, arg4: usize, arg5: usize)
-        -> std::ffi::c_int;
-        fn setsockopt(
-            socket: std::ffi::c_int,
-            level: std::ffi::c_int,
-            name: std::ffi::c_int,
-            value: *const std::ffi::c_void,
-            option_len: u32,
-        ) -> std::ffi::c_int;
-    }
-    const PR_SET_TIMERSLACK: std::ffi::c_int = 29;
-    const IPPROTO_IP: std::ffi::c_int = 0;
-    const IP_TOS: std::ffi::c_int = 1;
-    const SOL_SOCKET: std::ffi::c_int = 1;
-    const SO_PRIORITY: std::ffi::c_int = 12;
-
-    // 1 ns Linux kernel timer precision (eliminates default 50-500us timer coalescing on epoll/sleep)
-    unsafe {
-        prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
-        // DSCP EF (46 -> 0xB8) maps outbound gamepad input & NACK/PLI to highest Wi-Fi WMM TX queue
-        let dscp_ef: std::ffi::c_int = 0xB8;
-        setsockopt(
-            raw_fd,
-            IPPROTO_IP,
-            IP_TOS,
-            (&dscp_ef as *const std::ffi::c_int).cast(),
-            std::mem::size_of::<std::ffi::c_int>() as u32,
-        );
-        // High kernel qdisc priority for interactive traffic
-        let prio: std::ffi::c_int = 6;
-        setsockopt(
-            raw_fd,
-            SOL_SOCKET,
-            SO_PRIORITY,
-            (&prio as *const std::ffi::c_int).cast(),
-            std::mem::size_of::<std::ffi::c_int>() as u32,
-        );
-    }
-}
-
 /// Interactive, scripted, or live physical gamepad input command fed into the network loop.
 #[derive(Debug, Clone, Copy)]
 pub enum InputCommand {
@@ -462,10 +420,11 @@ async fn run_streaming_session_guarded(
     raw_sock
         .set_nonblocking(true)
         .context("Failed to set UDP socket non-blocking")?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        apply_linux_realtime_tuning(raw_sock.as_raw_fd());
+        platform::promote_realtime_thread(ThreadRole::NetworkUdp);
+        platform::tune_udp_socket(raw_sock.as_raw_fd());
     }
     let std_sock: std::net::UdpSocket = raw_sock.into();
     let local_port = std_sock.local_addr()?.port();

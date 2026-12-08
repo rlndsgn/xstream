@@ -5,6 +5,7 @@ use crate::diagnose::{
     FlightEvent, SessionDiagnostics, SessionFlightHeader, SessionFlightRecorder,
 };
 use crate::input::{AppAction, InputManager};
+use crate::platform::{self, StreamingActivityGuard, ThreadRole};
 use crate::power::{PowerEvent, PowerMonitor, SuspendClockDetector};
 use crate::protocol::input::GamepadInputFrame;
 use crate::render::hud::{
@@ -278,9 +279,13 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         .event_pump()
         .map_err(|e| anyhow!("SDL2 event_pump failed: {e}"))?;
 
-    // Start focus-aware macOS AWDL (`awdl0`) Wi-Fi hitch suppressor (no-op on Linux/SteamOS).
-    // Automatically restores `awdl0 up` on window FocusLost/Minimize/Hide and on Drop/exit.
-    let awdl_suppressor = AwdlSuppressor::start(opts.suppress_awdl, true);
+    // Start focus-aware macOS AWDL (`awdl0`) Wi-Fi hitch suppressor + App Nap / display-sleep
+    // guard (both are zero-overhead no-ops on Linux/SteamOS). Automatically release on window
+    // FocusLost / Minimize / Hide / Sleep and on Drop/exit.
+    let mut focus_guards = FocusGuards {
+        awdl: AwdlSuppressor::start(opts.suppress_awdl, true),
+        activity: StreamingActivityGuard::new(true),
+    };
 
     let route_badge = if opts.session.strict_lan {
         "DIRECT-LAN"
@@ -325,7 +330,13 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     );
     #[cfg(target_os = "macos")]
     {
-        if awdl_suppressor.is_active() {
+        if focus_guards.activity.is_active() {
+            boot_console.push_line(
+                BootLogLevel::Ok,
+                "macOS native: P-core QoS + WMM VI + App Nap/Display guard",
+            );
+        }
+        if focus_guards.awdl.is_active() {
             boot_console.push_line(
                 BootLogLevel::Ok,
                 "macOS AWDL Wi-Fi guard: ACTIVE (focus-aware)",
@@ -356,7 +367,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             &opts,
             &mut event_pump,
             &power_monitor,
-            &awdl_suppressor,
+            &mut focus_guards,
             &mut input_mgr,
             &mut boot_console,
             route_badge,
@@ -372,13 +383,13 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 console_name,
             } => (Some(rt), xhome, server_id, console_name),
             ReconnectOutcome::UserCancelled => {
-                if awdl_suppressor.is_active() {
+                if focus_guards.awdl.is_active() {
         info!(
             "[AWDL] Restoring awdl0 on exit (suppressed {} wakeups during session)",
-            awdl_suppressor.suppression_count()
+            focus_guards.awdl.suppression_count()
         );
     }
-    drop(awdl_suppressor);
+    drop(focus_guards);
     drop(power_monitor);
                 drop(sdl_tex_cache);
                 drop(sdl_tex_creator);
@@ -515,6 +526,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let decode_handle = thread::Builder::new()
             .name("xstream-video-dec".into())
             .spawn(move || {
+                platform::promote_realtime_thread(ThreadRole::VideoDecode);
                 let mut decoder = decoder;
                 let mut prev_au_assembled: Option<Instant> = None;
                 let mut prev_dec_done: Option<Instant> = None;
@@ -715,7 +727,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 // into a single 38-byte binary Xbox packet (cuts half-duplex Wi-Fi TX packets by ~65%!).
                 let mut latest_changed_frame: Option<GamepadInputFrame> = None;
                 for ev in event_pump.poll_iter() {
-                    update_awdl_focus_from_event(&ev, &awdl_suppressor);
+                    update_window_focus_from_event(&ev, &mut focus_guards);
                     process_event(
                         &ev,
                         &mut exit_reason,
@@ -1400,7 +1412,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
         match reason {
             SessionLoopExit::GoingToSleep(ack) => {
-                awdl_suppressor.set_focused(false);
+                focus_guards.set_focused(false);
                 // Release systemd-logind sleep delay inhibitor IMMEDIATELY (no Vulkan calls while
                 // Gamescope is hidden for sleep!) so Steam Deck enters s2idle cleanly right away.
                 let _ = ack.send(());
@@ -1454,7 +1466,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     if !wait_retry_or_exit(
                         &mut event_pump,
                         &power_monitor,
-                        &awdl_suppressor,
+                        &mut focus_guards,
                         &mut input_mgr,
                         #[cfg(target_os = "linux")]
                         &mut vulkan_presenter,
@@ -1509,7 +1521,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     if !wait_retry_or_exit(
                         &mut event_pump,
                         &power_monitor,
-                        &awdl_suppressor,
+                        &mut focus_guards,
                         &mut input_mgr,
                         #[cfg(target_os = "linux")]
                         &mut vulkan_presenter,
@@ -1552,7 +1564,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 if !wait_retry_or_exit(
                     &mut event_pump,
                     &power_monitor,
-                    &awdl_suppressor,
+                    &mut focus_guards,
                     &mut input_mgr,
                     #[cfg(target_os = "linux")]
                     &mut vulkan_presenter,
@@ -1582,7 +1594,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 if wait_retry_or_exit(
                     &mut event_pump,
                     &power_monitor,
-                    &awdl_suppressor,
+                    &mut focus_guards,
                     &mut input_mgr,
                     #[cfg(target_os = "linux")]
                     &mut vulkan_presenter,
@@ -1630,7 +1642,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             last_xbox_ip,
             &mut event_pump,
             &power_monitor,
-            &awdl_suppressor,
+            &mut focus_guards,
             &mut input_mgr,
             &mut boot_console,
             route_badge,
@@ -1710,13 +1722,13 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         println!("[LOG]    Saved session flight log to {}", p.display());
     }
 
-    if awdl_suppressor.is_active() {
+    if focus_guards.awdl.is_active() {
         info!(
             "[AWDL] Restoring awdl0 on exit (suppressed {} wakeups during session)",
-            awdl_suppressor.suppression_count()
+            focus_guards.awdl.suppression_count()
         );
     }
-    drop(awdl_suppressor);
+    drop(focus_guards);
     drop(power_monitor);
     drop(sdl_tex_cache);
     drop(sdl_tex_creator);
@@ -1755,13 +1767,25 @@ fn short_render_label(label: &str) -> &str {
     }
 }
 
-fn update_awdl_focus_from_event(ev: &Event, awdl_suppressor: &AwdlSuppressor) {
+struct FocusGuards {
+    awdl: AwdlSuppressor,
+    activity: StreamingActivityGuard,
+}
+
+impl FocusGuards {
+    fn set_focused(&mut self, focused: bool) {
+        self.awdl.set_focused(focused);
+        self.activity.set_active(focused);
+    }
+}
+
+fn update_window_focus_from_event(ev: &Event, focus_guards: &mut FocusGuards) {
     if let Event::Window { win_event, .. } = ev {
         match win_event {
-            sdl2::event::WindowEvent::FocusGained => awdl_suppressor.set_focused(true),
+            sdl2::event::WindowEvent::FocusGained => focus_guards.set_focused(true),
             sdl2::event::WindowEvent::FocusLost
             | sdl2::event::WindowEvent::Minimized
-            | sdl2::event::WindowEvent::Hidden => awdl_suppressor.set_focused(false),
+            | sdl2::event::WindowEvent::Hidden => focus_guards.set_focused(false),
             _ => {}
         }
     }
@@ -1771,14 +1795,14 @@ fn update_awdl_focus_from_event(ev: &Event, awdl_suppressor: &AwdlSuppressor) {
 fn wait_retry_or_exit(
     event_pump: &mut sdl2::EventPump,
     power_monitor: &PowerMonitor,
-    awdl_suppressor: &AwdlSuppressor,
+    focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
 ) -> bool {
     loop {
         if let Some(ev) = event_pump.wait_event_timeout(120) {
             for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
-                update_awdl_focus_from_event(&e, awdl_suppressor);
+                update_window_focus_from_event(&e, focus_guards);
                 input_mgr.handle_hotplug_event(&e);
                 match e {
                     Event::Quit { .. }
@@ -1831,7 +1855,7 @@ fn resolve_initial_session_with_boot_console(
     opts: &PlayOptions,
     event_pump: &mut sdl2::EventPump,
     power_monitor: &PowerMonitor,
-    awdl_suppressor: &AwdlSuppressor,
+    focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
     boot_console: &mut BootConsole,
     route_badge: &str,
@@ -1878,7 +1902,7 @@ fn resolve_initial_session_with_boot_console(
             if !pump_banner_events(
                 event_pump,
                 power_monitor,
-                awdl_suppressor,
+                focus_guards,
                 input_mgr,
                 50,
                 #[cfg(target_os = "linux")]
@@ -1928,7 +1952,7 @@ fn resolve_initial_session_with_boot_console(
                 if !wait_retry_or_exit(
                     event_pump,
                     power_monitor,
-                    awdl_suppressor,
+                    focus_guards,
                     input_mgr,
                     #[cfg(target_os = "linux")]
                     vulkan_presenter,
@@ -2130,7 +2154,7 @@ fn wait_for_wifi_and_reconnect(
     last_xbox_ip: Option<Ipv4Addr>,
     event_pump: &mut sdl2::EventPump,
     power_monitor: &PowerMonitor,
-    awdl_suppressor: &AwdlSuppressor,
+    focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
     boot_console: &mut BootConsole,
     route_badge: &str,
@@ -2177,7 +2201,7 @@ fn wait_for_wifi_and_reconnect(
             if !pump_banner_events(
                 event_pump,
                 power_monitor,
-                awdl_suppressor,
+                focus_guards,
                 input_mgr,
                 80,
                 #[cfg(target_os = "linux")]
@@ -2209,7 +2233,7 @@ fn wait_for_wifi_and_reconnect(
                     if !pump_banner_events(
                         event_pump,
                         power_monitor,
-                        awdl_suppressor,
+                        focus_guards,
                         input_mgr,
                         60,
                         #[cfg(target_os = "linux")]
@@ -2321,7 +2345,7 @@ fn wait_for_wifi_and_reconnect(
             if !pump_banner_events(
                 event_pump,
                 power_monitor,
-                awdl_suppressor,
+                focus_guards,
                 input_mgr,
                 60,
                 #[cfg(target_os = "linux")]
@@ -2376,7 +2400,7 @@ fn wait_for_wifi_and_reconnect(
                 if !wait_retry_or_exit(
                     event_pump,
                     power_monitor,
-                    awdl_suppressor,
+                    focus_guards,
                     input_mgr,
                     #[cfg(target_os = "linux")]
                     vulkan_presenter,
@@ -2392,14 +2416,14 @@ fn wait_for_wifi_and_reconnect(
 fn pump_banner_events(
     event_pump: &mut sdl2::EventPump,
     power_monitor: &PowerMonitor,
-    awdl_suppressor: &AwdlSuppressor,
+    focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
     timeout_ms: u32,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
 ) -> bool {
     if let Some(ev) = event_pump.wait_event_timeout(timeout_ms) {
         for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
-            update_awdl_focus_from_event(&e, awdl_suppressor);
+            update_window_focus_from_event(&e, focus_guards);
             input_mgr.handle_hotplug_event(&e);
             match e {
                 Event::Quit { .. }

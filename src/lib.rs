@@ -4,6 +4,7 @@ pub mod awdl;
 pub mod config;
 pub mod diagnose;
 pub mod input;
+pub mod platform;
 pub mod play;
 pub mod power;
 pub mod protocol;

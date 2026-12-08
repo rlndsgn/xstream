@@ -1,5 +1,5 @@
 //! System suspend/resume monitor for Steam Deck OLED (SteamOS / Linux `systemd-logind`)
-//! with a `CLOCK_BOOTTIME - CLOCK_MONOTONIC` sleep-jump fallback.
+//! and macOS (`IOKit` `IORegisterForSystemPower`), with OS sleep-clock jump fallbacks.
 //!
 //! When the user presses the Steam Deck Power button to sleep:
 //! 1. `systemd-logind` emits `PrepareForSleep(true)` and pauses suspend while we hold our
@@ -43,10 +43,13 @@ pub struct PowerMonitor {
     stop_tx: Option<oneshot::Sender<()>>,
     #[cfg(target_os = "linux")]
     thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    macos_handle: Option<macos_iokit::MacosPowerHandle>,
 }
 
 impl PowerMonitor {
-    /// Starts listening for `systemd-logind` `PrepareForSleep` events on Linux/SteamOS.
+    /// Starts listening for OS suspend/resume events (`systemd-logind` on Linux/SteamOS,
+    /// `IOKit` `IORegisterForSystemPower` on macOS).
     /// `wake_ui` is invoked immediately whenever a power event is queued (e.g., to push an
     /// SDL custom wake event so the main loop reacts in `<1 ms`).
     pub fn start<F>(wake_ui: F) -> Self
@@ -74,7 +77,18 @@ impl PowerMonitor {
             }
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let cmd_slot = Arc::clone(&active_cmd_tx);
+            let macos_handle = macos_iokit::start_monitor(tx, cmd_slot, wake_ui);
+            Self {
+                rx,
+                active_cmd_tx,
+                macos_handle,
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (tx, wake_ui);
             Self { rx, active_cmd_tx }
@@ -106,6 +120,10 @@ impl Drop for PowerMonitor {
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
             }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            drop(self.macos_handle.take());
         }
     }
 }
@@ -171,9 +189,135 @@ fn read_suspend_offset_ms() -> Option<i64> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn read_suspend_offset_ms() -> Option<i64> {
+    unsafe {
+        let mut mono = std::mem::zeroed::<libc::timespec>();
+        let mut uptime = std::mem::zeroed::<libc::timespec>();
+        // On macOS, CLOCK_MONOTONIC keeps advancing across system sleep while CLOCK_UPTIME_RAW
+        // pauses during sleep — so (mono - uptime) jumps by the exact sleep duration!
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono) != 0 {
+            return None;
+        }
+        if libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut uptime) != 0 {
+            return None;
+        }
+        let mono_ms = (mono.tv_sec as i64) * 1000 + (mono.tv_nsec as i64) / 1_000_000;
+        let uptime_ms = (uptime.tv_sec as i64) * 1000 + (uptime.tv_nsec as i64) / 1_000_000;
+        Some(mono_ms - uptime_ms)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_suspend_offset_ms() -> Option<i64> {
     None
+}
+
+#[cfg(target_os = "macos")]
+mod macos_iokit {
+    use super::{PowerEvent, SharedCmdTx};
+    use crate::platform::os::{
+        XbMacosPowerMonitor, xb_macos_power_monitor_start, xb_macos_power_monitor_stop,
+    };
+    use crate::webrtc::InputCommand;
+    use std::ffi::c_void;
+    use std::sync::mpsc::Sender;
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+    use tracing::info;
+
+    const SLEEP_PREP_MAX_WAIT: Duration = Duration::from_millis(2000);
+
+    struct CallbackContext {
+        tx: Sender<PowerEvent>,
+        active_cmd_tx: SharedCmdTx,
+        wake_ui: Box<dyn Fn() + Send + 'static>,
+    }
+
+    pub struct MacosPowerHandle {
+        raw: *mut XbMacosPowerMonitor,
+        ctx_ptr: *mut CallbackContext,
+    }
+
+    unsafe impl Send for MacosPowerHandle {}
+
+    impl Drop for MacosPowerHandle {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { xb_macos_power_monitor_stop(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+            if !self.ctx_ptr.is_null() {
+                unsafe { drop(Box::from_raw(self.ctx_ptr)) };
+                self.ctx_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    extern "C" fn on_power_event(userdata: *mut c_void, going_to_sleep: i32) {
+        if userdata.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(userdata as *const CallbackContext) };
+        if going_to_sleep != 0 {
+            let t0 = Instant::now();
+            // Immediately fire Nexus-pause + clean disconnect into the WebRTC thread (<0.1 ms)
+            // before macOS tears down Wi-Fi for lid sleep.
+            let sent_direct = ctx
+                .active_cmd_tx
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().cloned())
+                .is_some_and(|cmd_tx| cmd_tx.send(InputCommand::PauseAndSleepDisconnect).is_ok());
+            info!("[POWER] macOS IOKit SystemWillSleep -> direct_pause_sent={sent_direct}");
+
+            let (ack_tx, mut ack_rx) = oneshot::channel::<()>();
+            if ctx.tx.send(PowerEvent::GoingToSleep(ack_tx)).is_ok() {
+                (ctx.wake_ui)();
+                let deadline = Instant::now() + SLEEP_PREP_MAX_WAIT;
+                while Instant::now() < deadline {
+                    match ack_rx.try_recv() {
+                        Ok(()) | Err(oneshot::error::TryRecvError::Closed) => break,
+                        Err(oneshot::error::TryRecvError::Empty) => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            }
+            info!(
+                "[POWER] macOS IOKit sleep handoff completed in {} ms",
+                t0.elapsed().as_millis()
+            );
+        } else {
+            info!("[POWER] macOS IOKit SystemHasPoweredOn — Mac woke up!");
+            if ctx.tx.send(PowerEvent::WokeUp).is_ok() {
+                (ctx.wake_ui)();
+            }
+        }
+    }
+
+    pub fn start_monitor<F>(
+        tx: Sender<PowerEvent>,
+        active_cmd_tx: SharedCmdTx,
+        wake_ui: F,
+    ) -> Option<MacosPowerHandle>
+    where
+        F: Fn() + Send + 'static,
+    {
+        let ctx = Box::new(CallbackContext {
+            tx,
+            active_cmd_tx,
+            wake_ui: Box::new(wake_ui),
+        });
+        let ctx_ptr = Box::into_raw(ctx);
+        let raw = unsafe { xb_macos_power_monitor_start(on_power_event, ctx_ptr.cast::<c_void>()) };
+        if raw.is_null() {
+            unsafe { drop(Box::from_raw(ctx_ptr)) };
+            return None;
+        }
+        info!("[POWER] macOS IOKit sleep/wake monitor ACTIVE");
+        Some(MacosPowerHandle { raw, ctx_ptr })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -329,5 +473,14 @@ mod tests {
         assert_eq!(det.check_with_sample(1_050, 2_000), None);
         assert_eq!(det.check_with_sample(15_250, 2_000), Some(14_200));
         assert_eq!(det.check_with_sample(15_260, 2_000), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_power_monitor_and_suspend_clock_work_cleanly() {
+        assert!(read_suspend_offset_ms().is_some());
+        let mon = PowerMonitor::start(|| {});
+        assert!(mon.try_recv().is_none());
+        drop(mon);
     }
 }
