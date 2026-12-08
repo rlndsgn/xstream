@@ -39,8 +39,14 @@ chmod +x "${APPDIR}/usr/bin/xstream"
 
 cp "${ROOT_DIR}/packaging/xstream.desktop" "${APPDIR}/xstream.desktop"
 
-# Generate crisp 256x256 PNG icon so appimagetool validates .DirIcon cleanly
-if command -v rsvg-convert >/dev/null 2>&1; then
+# Bundle crisp 256x256 PNG icon so appimagetool validates .DirIcon cleanly
+if [[ -f "${ROOT_DIR}/packaging/xstream-256.png" ]]; then
+    cp "${ROOT_DIR}/packaging/xstream-256.png" "${APPDIR}/xstream.png"
+    cp "${APPDIR}/xstream.png" "${APPDIR}/.DirIcon"
+elif [[ -f "${ROOT_DIR}/packaging/xstream.png" ]]; then
+    cp "${ROOT_DIR}/packaging/xstream.png" "${APPDIR}/xstream.png"
+    cp "${APPDIR}/xstream.png" "${APPDIR}/.DirIcon"
+elif command -v rsvg-convert >/dev/null 2>&1 && [[ -f "${ROOT_DIR}/packaging/xstream.svg" ]]; then
     rsvg-convert -w 256 -h 256 "${ROOT_DIR}/packaging/xstream.svg" -o "${APPDIR}/xstream.png"
     cp "${APPDIR}/xstream.png" "${APPDIR}/.DirIcon"
 else

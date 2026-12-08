@@ -118,12 +118,14 @@ mkdir -p \
 cp "$BIN_PATH" "${STAGE_APP}/Contents/MacOS/xstream"
 chmod +x "${STAGE_APP}/Contents/MacOS/xstream"
 
-# Generate multi-resolution Retina AppIcon.icns from packaging/xstream.svg
+# Generate multi-resolution Retina AppIcon.icns from packaging/xstream.png (or fallback SVG)
 MASTER_PNG="${WORK_TMP}/icon_1024.png"
 
-if command -v rsvg-convert >/dev/null 2>&1; then
+if [[ -f "${ROOT_DIR}/packaging/xstream.png" ]]; then
+    cp "${ROOT_DIR}/packaging/xstream.png" "$MASTER_PNG"
+elif command -v rsvg-convert >/dev/null 2>&1 && [[ -f "${ROOT_DIR}/packaging/xstream.svg" ]]; then
     rsvg-convert -w 1024 -h 1024 "${ROOT_DIR}/packaging/xstream.svg" -o "$MASTER_PNG"
-elif command -v qlmanage >/dev/null 2>&1; then
+elif command -v qlmanage >/dev/null 2>&1 && [[ -f "${ROOT_DIR}/packaging/xstream.svg" ]]; then
     qlmanage -t -s 1024 -o "$WORK_TMP" "${ROOT_DIR}/packaging/xstream.svg" >/dev/null 2>&1 || true
     if [[ -f "${WORK_TMP}/xstream.svg.png" ]]; then
         cp "${WORK_TMP}/xstream.svg.png" "$MASTER_PNG"
