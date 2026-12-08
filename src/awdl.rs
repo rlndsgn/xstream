@@ -206,10 +206,10 @@ mod imp {
         run_privileged_gui_script(&script)
     }
 
-    /// Removes `/etc/sudoers.d/xstream-awdl` and brings `awdl0` back up.
+    /// Removes `/etc/sudoers.d/xstream-awdl` (and any legacy pre-rename rule) and brings `awdl0` back up.
     pub fn remove_sudoers_rule(prefer_gui: bool) -> Result<bool> {
         let script = format!(
-            "/bin/rm -f '{SUDOERS_PATH}' '{SUDOERS_TMP_PATH}'; \
+            "/bin/rm -f '{SUDOERS_PATH}' '{SUDOERS_TMP_PATH}' /etc/sudoers.d/xboxstream-awdl /etc/sudoers.d/.xboxstream-awdl.tmp; \
              {IFCONFIG_BIN} awdl0 up >/dev/null 2>&1 || true"
         );
         let stdin_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };

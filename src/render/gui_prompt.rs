@@ -121,17 +121,27 @@ pub fn run_graphical_device_login(
     println!("2. Enter: {}", prompt.user_code);
     println!("Waiting for sign-in...");
 
-    // Start polling Microsoft in the background on Tokio while SDL2 displays the code
+    // Start polling Microsoft on a dedicated OS thread driving its own current_thread Tokio
+    // runtime while the main thread runs the synchronous SDL2 UI loop.
+    // (Note: calling `rt.spawn()` on a `current_thread` runtime would never poll unless a thread
+    // is actively inside `rt.block_on(...)`, which would hang sign-in on both macOS and SteamOS!)
     let (done_tx, done_rx) = mpsc::channel::<Result<TokenStore>>();
     let poll_prompt = prompt.clone();
     let poll_path = token_path.clone();
-    rt.spawn(async move {
-        let res = match AuthClient::new() {
-            Ok(client) => client.finish_device_login(&poll_prompt, &poll_path).await,
-            Err(e) => Err(e),
-        };
-        let _ = done_tx.send(res);
-    });
+    std::thread::Builder::new()
+        .name("xstream-oauth-poll".into())
+        .spawn(move || {
+            let res = (|| -> Result<TokenStore> {
+                let poll_rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| anyhow!("Failed to create OAuth polling runtime: {e}"))?;
+                let client = AuthClient::new()?;
+                poll_rt.block_on(client.finish_device_login(&poll_prompt, &poll_path))
+            })();
+            let _ = done_tx.send(res);
+        })
+        .map_err(|e| anyhow!("Failed to spawn Microsoft sign-in polling thread: {e}"))?;
 
     #[cfg(target_os = "linux")]
     {
