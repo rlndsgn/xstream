@@ -2252,6 +2252,7 @@ impl CloudUi {
         }
 
         self.render_top_navbar();
+        self.render_bottom_gradient_scrim();
         self.render_bottom_action_toolbar();
         self.render_footer_bar();
         if self.filter_menu_open {
@@ -2294,18 +2295,6 @@ impl CloudUi {
         let icon_y = (nav_cy - icon_sz as f32 * 0.5).round() as i32;
         let icon_r = l.px(10.0).clamp(7.0, 10.0);
         if let Some(icon) = &self.app_icon {
-            draw_soft_shadow_rounded_rect(
-                &mut self.rgba,
-                bw,
-                bh,
-                icon_x as f32,
-                (icon_y + 3) as f32,
-                icon_sz as f32,
-                icon_sz as f32,
-                icon_r,
-                l.px(10.0).max(6.0),
-                110,
-            );
             blit_rounded_aa_scaled_clipped(
                 &mut self.rgba,
                 bw,
@@ -2347,18 +2336,6 @@ impl CloudUi {
         }
 
         // --- CENTER: Always horizontally centered sleek glass tab switcher + LB/RB bumpers ---
-        draw_soft_shadow_rounded_rect(
-            &mut self.rgba,
-            bw,
-            bh,
-            track_x as f32,
-            (track_y + 4) as f32,
-            track_w as f32,
-            track_h as f32,
-            track_r,
-            l.px(14.0).max(8.0),
-            120,
-        );
         fill_rounded_rect_aa(
             &mut self.rgba,
             bw,
@@ -2392,7 +2369,7 @@ impl CloudUi {
             self.draw_bumper_badge(track_x + track_w + bump_gap, bump_y, bump_w, bump_h, rb_lbl);
         }
 
-        // Smoothly sliding active tab pill
+        // Smoothly sliding active tab pill (vibrant neon green with crisp black label)
         let pill_x = if self.tab_pill_initialized {
             self.tab_pill_x
         } else {
@@ -2416,21 +2393,23 @@ impl CloudUi {
             pill_w,
             pill_h,
             pill_h * 0.5,
-            if topbar_on_tabs { [32, 168, 62, 255] } else { [52, 60, 72, 245] },
-            if topbar_on_tabs { [16, 124, 24, 255] } else { [38, 44, 54, 245] },
+            [62, 255, 114, 255],
+            [34, 232, 90, 255],
         );
-        stroke_rounded_rect_aa(
-            &mut self.rgba,
-            bw,
-            bh,
-            pill_x,
-            pill_y,
-            pill_w,
-            pill_h,
-            pill_h * 0.5,
-            1.2,
-            if topbar_on_tabs { [255, 255, 255, 210] } else { [255, 255, 255, 48] },
-        );
+        if topbar_on_tabs {
+            stroke_rounded_rect_aa(
+                &mut self.rgba,
+                bw,
+                bh,
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                pill_h * 0.5,
+                1.8,
+                [255, 255, 255, 235],
+            );
+        }
 
         let tab_font = l.font_px(19);
         for (idx, &(tab, label, tx, tw)) in tabs.iter().enumerate() {
@@ -2466,12 +2445,20 @@ impl CloudUi {
                 }
             }
 
-            let weight = if active || focused {
+            let weight = if active {
+                FontWeight::Bold
+            } else if focused {
                 FontWeight::SemiBold
             } else {
                 FontWeight::Regular
             };
-            let col = if active || focused || hovered { WHITE } else { MUTED };
+            let col = if active {
+                [10, 14, 16, 255]
+            } else if focused || hovered {
+                WHITE
+            } else {
+                MUTED
+            };
             self.font.draw_center_xy(
                 &mut self.rgba,
                 bw,
@@ -2493,26 +2480,12 @@ impl CloudUi {
             });
         }
 
-        // --- RIGHT: Circular Xbox Gamerpic ONLY + Remote Play Icon Button ---
+        // --- RIGHT: Circular Xbox Gamerpic ONLY + Remote Play Icon Button (flat, no shadows) ---
         let avatar_d = l.px(46.0).round().clamp(34.0, 46.0) as i32;
         let avatar_x = bw as i32 - l.margin_x - avatar_d;
-        let avatar_y = (nav_cy - avatar_d as f32 * 0.5).round() as i32;
         let avatar_cx = avatar_x as f32 + avatar_d as f32 * 0.5;
         let avatar_cy = nav_cy;
         let avatar_r = avatar_d as f32 * 0.5;
-
-        draw_soft_shadow_rounded_rect(
-            &mut self.rgba,
-            bw,
-            bh,
-            avatar_x as f32,
-            (avatar_y + 3) as f32,
-            avatar_d as f32,
-            avatar_d as f32,
-            avatar_r,
-            l.px(10.0).max(6.0),
-            115,
-        );
 
         if let Some(pic) = self.art.get("user_gamerpic") {
             blit_circle_aa(&mut self.rgba, bw, bh, avatar_cx, avatar_cy, avatar_r, pic);
@@ -2567,18 +2540,6 @@ impl CloudUi {
             let focused = self.focus == FocusArea::TopBar(3);
             let hovered = self.hover_target == Some(HitTarget::RemotePlay);
 
-            draw_soft_shadow_rounded_rect(
-                &mut self.rgba,
-                bw,
-                bh,
-                rp_x,
-                rp_y + 3.0,
-                rp_w,
-                rp_h,
-                rp_r,
-                l.px(10.0).max(6.0),
-                110,
-            );
             if focused || hovered {
                 fill_pill_gradient_aa(
                     &mut self.rgba,
@@ -2980,7 +2941,7 @@ impl CloudUi {
                 }
                 let focused = self.focus == FocusArea::Content && r_idx == self.sel_row && col == sel_col;
                 let hovered = self.hover_target == Some(HitTarget::HomeCard { row: r_idx, col });
-                self.draw_game_card(cx, cards_y, game, focused, hovered, l.home_view_top, l.home_view_bottom);
+                self.draw_game_card(cx, cards_y, game, focused, hovered, l.home_view_top, bh as i32);
 
                 if cards_y < l.home_view_bottom && (cards_y + l.card_h as i32) > l.home_view_top {
                     self.hit_rects.push(HitRect {
@@ -3396,7 +3357,7 @@ impl CloudUi {
         let first_vis_row = ((scroll_y - l.grid_row_stride) / l.grid_row_stride.max(1.0))
             .floor()
             .max(0.0) as usize;
-        let last_vis_row = (((scroll_y + (l.grid_view_bottom - l.grid_top) as f32)
+        let last_vis_row = (((scroll_y + (bh as i32 - l.grid_top) as f32)
             / l.grid_row_stride.max(1.0))
         .ceil() as usize
             + 1)
@@ -3404,7 +3365,7 @@ impl CloudUi {
 
         for r in first_vis_row..last_vis_row {
             let cy = (l.grid_top as f32 + (r as f32) * l.grid_row_stride - scroll_y).round() as i32;
-            if (cy + l.card_h as i32) < clip_top || cy > l.grid_view_bottom + 16 {
+            if (cy + l.card_h as i32) < clip_top || cy > bh as i32 {
                 continue;
             }
             for c in 0..cols {
@@ -3415,7 +3376,7 @@ impl CloudUi {
                 let cx = l.margin_x + (c as i32) * step_x;
                 let focused = self.focus == FocusArea::Content && idx == self.grid_sel;
                 let hovered = self.hover_target == Some(HitTarget::GridCard { index: idx });
-                self.draw_game_card(cx, cy, game, focused, hovered, clip_top, l.grid_view_bottom);
+                self.draw_game_card(cx, cy, game, focused, hovered, clip_top, bh as i32);
 
                 if cy < l.grid_view_bottom && (cy + l.card_h as i32) > clip_top {
                     self.hit_rects.push(HitRect {
@@ -4121,7 +4082,25 @@ impl CloudUi {
         }
     }
 
-    /// Native controller-aware bottom action toolbar with exact optical vertical centering!
+    /// Smooth full-black-to-transparent bottom gradient scrim behind the action prompts and keybinds.
+    fn render_bottom_gradient_scrim(&mut self) {
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
+        let grad_top = ((l.toolbar_y as f32) - l.px(96.0)).round().max(0.0) as i32;
+        let span = (bh as i32 - grad_top).max(1) as f32;
+        for y in grad_top..bh as i32 {
+            let t = ((y - grad_top) as f32 / span).clamp(0.0, 1.0);
+            // Smooth ease from 0% alpha (transparent) to 100% solid black at the bottom edge
+            let ease = t * t * (1.85 - 0.85 * t);
+            let a = (ease * 255.0).round().clamp(0.0, 255.0) as u8;
+            if a > 0 {
+                blend_rect(&mut self.rgba, bw, bh, 0, y, bw as i32, 1, [0, 0, 0, a]);
+            }
+        }
+    }
+
+    /// Native controller-aware bottom action prompts (clean, background-free over the bottom gradient).
     fn render_bottom_action_toolbar(&mut self) {
         let l = self.layout;
         let bw = self.width;
@@ -4169,59 +4148,24 @@ impl CloudUi {
 
         let bar_y = l.toolbar_y;
         let btn_h = l.toolbar_h;
-        let btn_r = btn_h as f32 * 0.5;
         let btn_cy = bar_y as f32 + btn_h as f32 * 0.5;
         let right_edge = l.content_right;
         let btn_font = l.font_px(18);
-        let face_x_off = l.px(24.0).clamp(18.0, 25.0);
-        let text_x_off = l.px(46.0).round().clamp(36.0, 47.0) as i32;
-        let right_pad = l.px(20.0).round().clamp(14.0, 20.0) as i32;
+        let face_r = l.px(13.0).clamp(10.0, 13.0);
+        let face_x_off = face_r + 2.0;
+        let text_x_off = (face_r * 2.0 + l.px(12.0).clamp(8.0, 12.0)).round() as i32;
+        let item_gap = l.px(32.0).round().clamp(18.0, 34.0) as i32;
 
         let play_tw = self.font.measure(play_label, btn_font, FontWeight::SemiBold);
-        let play_w = play_tw + text_x_off + right_pad;
-        let back_w = back_label.map(|lbl| self.font.measure(lbl, btn_font, FontWeight::SemiBold) + text_x_off + right_pad);
+        let play_w = text_x_off + play_tw;
+        let back_w = back_label.map(|lbl| text_x_off + self.font.measure(lbl, btn_font, FontWeight::SemiBold));
 
         let mut cursor_right = right_edge;
 
-        // Secondary action: (B) / (○) Back to Home / Back to Boot Menu
+        // Secondary action: (B) / (○) Back to Home / Back to Boot Menu (no pill background)
         if let (Some(blabel), Some(back_btn_w)) = (back_label, back_w) {
             let bx = cursor_right - back_btn_w;
             let hovered = self.hover_target == Some(HitTarget::ActionBack);
-            draw_soft_shadow_rounded_rect(
-                &mut self.rgba,
-                bw,
-                bh,
-                bx as f32,
-                (bar_y + 3) as f32,
-                back_btn_w as f32,
-                btn_h as f32,
-                btn_r,
-                l.px(10.0).max(6.0),
-                105,
-            );
-            fill_rounded_rect_aa(
-                &mut self.rgba,
-                bw,
-                bh,
-                bx as f32,
-                bar_y as f32,
-                back_btn_w as f32,
-                btn_h as f32,
-                btn_r,
-                if hovered { [44, 52, 66, 238] } else { [26, 31, 40, 224] },
-            );
-            stroke_rounded_rect_aa(
-                &mut self.rgba,
-                bw,
-                bh,
-                bx as f32,
-                bar_y as f32,
-                back_btn_w as f32,
-                btn_h as f32,
-                btn_r,
-                1.2,
-                [255, 255, 255, if hovered { 95 } else { 42 }],
-            );
             self.draw_controller_face_button(bx as f32 + face_x_off, btn_cy, false);
             self.font.draw_vcenter(
                 &mut self.rgba,
@@ -4231,84 +4175,22 @@ impl CloudUi {
                 btn_cy,
                 blabel,
                 btn_font,
-                FontWeight::SemiBold,
-                [235, 240, 246, 255],
+                if hovered { FontWeight::Bold } else { FontWeight::SemiBold },
+                if hovered { [255, 255, 255, 255] } else { [224, 232, 242, 240] },
             );
             self.hit_rects.push(HitRect {
-                x: bx,
+                x: bx - 6,
                 y: bar_y,
-                w: back_btn_w,
+                w: back_btn_w + 12,
                 h: btn_h,
                 target: HitTarget::ActionBack,
             });
-            cursor_right = bx - l.px(16.0).round().clamp(10.0, 16.0) as i32;
+            cursor_right = bx - item_gap;
         }
 
-        // Primary action: (A) / (✕) Play
+        // Primary action: (A) / (✕) Play (no pill background)
         let px = cursor_right - play_w;
         let play_hovered = self.hover_target == Some(HitTarget::ActionPlay);
-        draw_soft_shadow_rounded_rect(
-            &mut self.rgba,
-            bw,
-            bh,
-            px as f32,
-            (bar_y + 3) as f32,
-            play_w as f32,
-            btn_h as f32,
-            btn_r,
-            l.px(12.0).max(7.0),
-            if can_play { 135 } else { 90 },
-        );
-        if can_play {
-            fill_pill_gradient_aa(
-                &mut self.rgba,
-                bw,
-                bh,
-                px as f32,
-                bar_y as f32,
-                play_w as f32,
-                btn_h as f32,
-                btn_r,
-                if play_hovered { [40, 192, 74, 255] } else { [24, 154, 46, 255] },
-                if play_hovered { [20, 146, 40, 255] } else { [16, 118, 24, 255] },
-            );
-            stroke_rounded_rect_aa(
-                &mut self.rgba,
-                bw,
-                bh,
-                px as f32,
-                bar_y as f32,
-                play_w as f32,
-                btn_h as f32,
-                btn_r,
-                1.3,
-                [255, 255, 255, if play_hovered { 215 } else { 95 }],
-            );
-        } else {
-            fill_rounded_rect_aa(
-                &mut self.rgba,
-                bw,
-                bh,
-                px as f32,
-                bar_y as f32,
-                play_w as f32,
-                btn_h as f32,
-                btn_r,
-                [30, 35, 44, 215],
-            );
-            stroke_rounded_rect_aa(
-                &mut self.rgba,
-                bw,
-                bh,
-                px as f32,
-                bar_y as f32,
-                play_w as f32,
-                btn_h as f32,
-                btn_r,
-                1.2,
-                [255, 255, 255, 36],
-            );
-        }
         self.draw_controller_face_button(px as f32 + face_x_off, btn_cy, true);
         self.font.draw_vcenter(
             &mut self.rgba,
@@ -4318,13 +4200,19 @@ impl CloudUi {
             btn_cy,
             play_label,
             btn_font,
-            FontWeight::SemiBold,
-            if can_play { [255, 255, 255, 255] } else { [180, 190, 204, 255] },
+            if can_play || play_hovered { FontWeight::Bold } else { FontWeight::SemiBold },
+            if can_play && play_hovered {
+                [62, 255, 114, 255]
+            } else if can_play {
+                [255, 255, 255, 255]
+            } else {
+                [172, 182, 196, 230]
+            },
         );
         self.hit_rects.push(HitRect {
-            x: px,
+            x: px - 6,
             y: bar_y,
-            w: play_w,
+            w: play_w + 12,
             h: btn_h,
             target: HitTarget::ActionPlay,
         });
@@ -4392,8 +4280,6 @@ impl CloudUi {
         let bh = self.height;
         let fy = bh as i32 - l.footer_h;
         let fcy = fy as f32 + l.footer_h as f32 * 0.5;
-        fill_rect(&mut self.rgba, bw, bh, 0, fy, bw as i32, l.footer_h, [11, 13, 17, 248]);
-        fill_rect(&mut self.rgba, bw, bh, 0, fy, bw as i32, 1, [255, 255, 255, 20]);
 
         let mut items: Vec<(&str, &str)> = vec![
             ("D-Pad", "Navigate"),
@@ -4407,51 +4293,26 @@ impl CloudUi {
 
         let mut cx = l.margin_x;
         let max_x = bw as i32 - l.margin_x;
-        let kh = l.px(24.0).clamp(18.0, 24.0);
-        let key_font = l.font_px(13);
-        let desc_font = l.font_px(15);
-        let key_pad = l.px(16.0).round().clamp(12.0, 18.0) as i32;
-        let gap_inner = l.px(10.0).round().clamp(6.0, 10.0) as i32;
-        let gap_outer = l.px(26.0).round().clamp(14.0, 28.0) as i32;
+        let key_font = l.font_px(14);
+        let desc_font = l.font_px(14);
+        let gap_inner = l.px(8.0).round().clamp(5.0, 9.0) as i32;
+        let gap_outer = l.px(28.0).round().clamp(16.0, 30.0) as i32;
         for (key, desc) in items {
-            let kw = self.font.measure(key, key_font, FontWeight::Bold) + key_pad;
+            let kw = self.font.measure(key, key_font, FontWeight::Bold);
             let dw = self.font.measure(desc, desc_font, FontWeight::Regular);
             if cx + kw + gap_inner + dw > max_x {
                 break;
             }
-            fill_rounded_rect_aa(
+            self.font.draw_vcenter(
                 &mut self.rgba,
                 bw,
                 bh,
-                cx as f32,
-                fcy - kh * 0.5,
-                kw as f32,
-                kh,
-                l.px(7.0).clamp(5.0, 7.0),
-                [28, 33, 42, 235],
-            );
-            stroke_rounded_rect_aa(
-                &mut self.rgba,
-                bw,
-                bh,
-                cx as f32,
-                fcy - kh * 0.5,
-                kw as f32,
-                kh,
-                l.px(7.0).clamp(5.0, 7.0),
-                1.0,
-                [255, 255, 255, 42],
-            );
-            self.font.draw_center_xy(
-                &mut self.rgba,
-                bw,
-                bh,
-                cx as f32 + kw as f32 * 0.5,
+                cx,
                 fcy,
                 key,
                 key_font,
                 FontWeight::Bold,
-                [214, 222, 234, 240],
+                [230, 236, 244, 235],
             );
             cx += kw + gap_inner;
             self.font.draw_vcenter(
@@ -4463,7 +4324,7 @@ impl CloudUi {
                 desc,
                 desc_font,
                 FontWeight::Regular,
-                [142, 152, 166, 255],
+                [146, 156, 170, 225],
             );
             cx += dw + gap_outer;
         }
