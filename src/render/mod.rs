@@ -48,6 +48,11 @@ pub fn compute_aspect_rect(win_w: u32, win_h: u32, vid_w: u32, vid_h: u32) -> (i
     }
     let win_aspect = f64::from(win_w) / f64::from(win_h);
     let vid_aspect = f64::from(vid_w) / f64::from(vid_h);
+    // Snap edge-to-edge when aspect ratios match within 0.8% (eliminates 1px even-rounding seams
+    // on Retina / 16:10 / arbitrary resized UI canvases while preserving real video letterboxing).
+    if (win_aspect - vid_aspect).abs() / win_aspect < 0.008 {
+        return (0, 0, win_w, win_h);
+    }
 
     if win_aspect > vid_aspect {
         // Window is wider than video -> pillarbox

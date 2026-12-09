@@ -2532,51 +2532,64 @@ fn present_boot_screen(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn macos_norm_to_cloud_norm(
-    raw_nx: u32,
-    raw_ny: u32,
-    sdl_presenter: Option<&DesktopPresenter>,
-) -> (u32, u32) {
-    let (win_w, win_h) = sdl_presenter
-        .map(DesktopPresenter::drawable_size)
-        .unwrap_or((CLOUD_UI_W, CLOUD_UI_H));
-    let px = ((u64::from(raw_nx) * u64::from(win_w)) / 10000) as i32;
-    let py = ((u64::from(raw_ny) * u64::from(win_h)) / 10000) as i32;
-    map_window_px_to_cloud_norm(px, py, win_w, win_h)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn window_px_to_cloud_norm(
-    px: i32,
-    py: i32,
+fn current_presenter_drawable_size(
     #[cfg(target_os = "linux")] vulkan_presenter: Option<&VulkanLinuxPresenter>,
     sdl_presenter: Option<&DesktopPresenter>,
 ) -> (u32, u32) {
-    let (win_w, win_h) = {
-        #[cfg(target_os = "linux")]
-        if let Some(vk) = vulkan_presenter {
-            vk.drawable_size()
-        } else {
-            sdl_presenter
-                .map(DesktopPresenter::drawable_size)
-                .unwrap_or((CLOUD_UI_W, CLOUD_UI_H))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            sdl_presenter
-                .map(DesktopPresenter::drawable_size)
-                .unwrap_or((CLOUD_UI_W, CLOUD_UI_H))
-        }
-    };
-    map_window_px_to_cloud_norm(px, py, win_w, win_h)
+    #[cfg(target_os = "linux")]
+    if let Some(vk) = vulkan_presenter {
+        return vk.drawable_size();
+    }
+    sdl_presenter
+        .map(DesktopPresenter::drawable_size)
+        .unwrap_or((CLOUD_UI_W, CLOUD_UI_H))
 }
 
-fn map_window_px_to_cloud_norm(px: i32, py: i32, win_w: u32, win_h: u32) -> (u32, u32) {
-    let (dx, dy, dw, dh) = compute_aspect_rect(win_w, win_h, CLOUD_UI_W, CLOUD_UI_H);
-    let nx = (((px - dx).clamp(0, dw as i32) as u64 * 10000) / u64::from(dw.max(1))).min(10000) as u32;
-    let ny = (((py - dy).clamp(0, dh as i32) as u64 * 10000) / u64::from(dh.max(1))).min(10000) as u32;
-    (nx, ny)
+#[cfg(target_os = "macos")]
+fn macos_norm_to_cloud_px(
+    raw_nx: u32,
+    raw_ny: u32,
+    ui_w: u32,
+    ui_h: u32,
+    sdl_presenter: Option<&DesktopPresenter>,
+) -> (u32, u32) {
+    let (win_w, win_h) = current_presenter_drawable_size(sdl_presenter);
+    let px = ((u64::from(raw_nx) * u64::from(win_w)) / 10000) as i32;
+    let py = ((u64::from(raw_ny) * u64::from(win_h)) / 10000) as i32;
+    map_window_px_to_cloud_px(px, py, win_w, win_h, ui_w, ui_h)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_px_to_cloud_px(
+    px: i32,
+    py: i32,
+    ui_w: u32,
+    ui_h: u32,
+    #[cfg(target_os = "linux")] vulkan_presenter: Option<&VulkanLinuxPresenter>,
+    sdl_presenter: Option<&DesktopPresenter>,
+) -> (u32, u32) {
+    let (win_w, win_h) = current_presenter_drawable_size(
+        #[cfg(target_os = "linux")]
+        vulkan_presenter,
+        sdl_presenter,
+    );
+    map_window_px_to_cloud_px(px, py, win_w, win_h, ui_w, ui_h)
+}
+
+fn map_window_px_to_cloud_px(
+    px: i32,
+    py: i32,
+    win_w: u32,
+    win_h: u32,
+    ui_w: u32,
+    ui_h: u32,
+) -> (u32, u32) {
+    let (dx, dy, dw, dh) = compute_aspect_rect(win_w, win_h, ui_w, ui_h);
+    let ux = (((px - dx).clamp(0, dw as i32) as u64 * u64::from(ui_w)) / u64::from(dw.max(1)))
+        .min(u64::from(ui_w)) as u32;
+    let uy = (((py - dy).clamp(0, dh as i32) as u64 * u64::from(ui_h)) / u64::from(dh.max(1)))
+        .min(u64::from(ui_h)) as u32;
+    (ux, uy)
 }
 
 fn present_ui_rgba(
@@ -3739,18 +3752,32 @@ fn run_cloud_ui_screen(
     let controller_family = ControllerFamily::from_name(
         &input_mgr.controller_name().unwrap_or_default(),
     );
+    let init_drawable = current_presenter_drawable_size(
+        #[cfg(target_os = "linux")]
+        vulkan_presenter.as_ref(),
+        sdl_presenter.as_ref(),
+    );
     let mut ui = CloudUi::new(
         catalog,
         has_xbox,
         xbox_label,
         has_xbox,
         controller_family,
+        init_drawable,
         wake_fn,
     );
     input_mgr.reset_menu_nav();
 
     let mut force_redraw = true;
     loop {
+        let (cur_dw, cur_dh) = current_presenter_drawable_size(
+            #[cfg(target_os = "linux")]
+            vulkan_presenter.as_ref(),
+            sdl_presenter.as_ref(),
+        );
+        if ui.resize(cur_dw, cur_dh) {
+            force_redraw = true;
+        }
         if let Some(ctrl_name) = input_mgr.controller_name() {
             ui.set_controller_family(ControllerFamily::from_name(&ctrl_name));
         }
@@ -3758,8 +3785,8 @@ fn run_cloud_ui_screen(
             ui.render();
             present_ui_rgba(
                 &ui.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                ui.width(),
+                ui.height(),
                 #[cfg(target_os = "linux")]
                 vulkan_presenter,
                 sdl_presenter,
@@ -3854,24 +3881,28 @@ fn run_cloud_ui_screen(
                             }
                         }
                         Event::MouseMotion { x, y, .. } => {
-                            let (nx, ny) = window_px_to_cloud_norm(
+                            let (ux, uy) = window_px_to_cloud_px(
                                 x,
                                 y,
+                                ui.width(),
+                                ui.height(),
                                 #[cfg(target_os = "linux")]
                                 vulkan_presenter.as_ref(),
                                 sdl_presenter.as_ref(),
                             );
-                            ui.handle_mouse_move(nx, ny);
+                            ui.handle_mouse_move(ux, uy);
                         }
                         Event::MouseButtonDown { x, y, .. } => {
-                            let (nx, ny) = window_px_to_cloud_norm(
+                            let (ux, uy) = window_px_to_cloud_px(
                                 x,
                                 y,
+                                ui.width(),
+                                ui.height(),
                                 #[cfg(target_os = "linux")]
                                 vulkan_presenter.as_ref(),
                                 sdl_presenter.as_ref(),
                             );
-                            action = ui.handle_mouse_click(nx, ny);
+                            action = ui.handle_mouse_click(ux, uy);
                         }
                         Event::MouseWheel { y, .. } => {
                             ui.handle_scroll(y);
@@ -3912,7 +3943,12 @@ fn run_cloud_ui_screen(
         #[cfg(target_os = "macos")]
         {
             if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
-                metal.wait_events(wait_ms, &mut event_pump.scratch);
+                metal.wait_events_with_live_resize(wait_ms, &mut event_pump.scratch, |dw, dh, present| {
+                    if ui.resize(dw, dh) {
+                        ui.render();
+                        present(&ui.rgba, ui.width(), ui.height());
+                    }
+                });
             } else {
                 thread::sleep(Duration::from_millis(wait_ms as u64));
                 event_pump.scratch.clear();
@@ -3925,23 +3961,30 @@ fn run_cloud_ui_screen(
                         return (rt, CloudScreenOutcome::QuitApp);
                     }
                     WIN_EVENT_RESIZED => {
+                        if ev.width > 0 && ev.height > 0 {
+                            ui.resize(ev.width, ev.height);
+                        }
                         force_redraw = true;
                     }
                     WIN_EVENT_MOUSE_MOVE => {
-                        let (nx, ny) = macos_norm_to_cloud_norm(
+                        let (ux, uy) = macos_norm_to_cloud_px(
                             ev.width,
                             ev.height,
+                            ui.width(),
+                            ui.height(),
                             sdl_presenter.as_ref(),
                         );
-                        ui.handle_mouse_move(nx, ny);
+                        ui.handle_mouse_move(ux, uy);
                     }
                     WIN_EVENT_MOUSE_DOWN => {
-                        let (nx, ny) = macos_norm_to_cloud_norm(
+                        let (ux, uy) = macos_norm_to_cloud_px(
                             ev.width,
                             ev.height,
+                            ui.width(),
+                            ui.height(),
                             sdl_presenter.as_ref(),
                         );
-                        action = ui.handle_mouse_click(nx, ny);
+                        action = ui.handle_mouse_click(ux, uy);
                     }
                     WIN_EVENT_SCROLL => {
                         ui.handle_scroll(ev.key);

@@ -62,6 +62,11 @@ unsafe extern "C" {
     fn xb_macos_window_destroy(win: *mut XbMacosWindow);
     fn xb_macos_window_get_metal_layer(win: *mut XbMacosWindow) -> *mut c_void;
     fn xb_macos_window_get_drawable_size(win: *mut XbMacosWindow, out_w: *mut u32, out_h: *mut u32);
+    fn xb_macos_window_set_live_resize_callback(
+        win: *mut XbMacosWindow,
+        cb: Option<unsafe extern "C" fn(u32, u32, *mut c_void)>,
+        userdata: *mut c_void,
+    );
     fn xb_macos_window_set_title(win: *mut XbMacosWindow, title_utf8: *const c_char);
     fn xb_macos_window_toggle_fullscreen(win: *mut XbMacosWindow) -> i32;
     fn xb_macos_window_poll_events(
@@ -258,6 +263,72 @@ impl MetalMacosPresenter {
         if n > 0 {
             out.extend_from_slice(&scratch[..n]);
         }
+    }
+
+    /// Waits for AppKit window events while invoking `on_resize` synchronously inside macOS's
+    /// modal live-resize loop (`windowDidResize:`), allowing fluid 60fps UI reflow while dragging.
+    pub fn wait_events_with_live_resize<F>(
+        &mut self,
+        timeout_ms: u32,
+        out: &mut Vec<RawMacosWinEvent>,
+        mut on_resize: F,
+    ) where
+        F: FnMut(u32, u32, &mut dyn FnMut(&[u8], u32, u32)),
+    {
+        struct LiveResizeCtx<'a, F> {
+            raw: *mut XbMetalPresenter,
+            on_resize: &'a mut F,
+        }
+        struct ClearGuard(*mut XbMacosWindow);
+        impl Drop for ClearGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    xb_macos_window_set_live_resize_callback(self.0, None, ptr::null_mut());
+                }
+            }
+        }
+        unsafe extern "C" fn trampoline<F>(dw: u32, dh: u32, userdata: *mut c_void)
+        where
+            F: FnMut(u32, u32, &mut dyn FnMut(&[u8], u32, u32)),
+        {
+            if userdata.is_null() {
+                return;
+            }
+            let ctx = unsafe { &mut *(userdata as *mut LiveResizeCtx<'_, F>) };
+            let raw = ctx.raw;
+            let mut present = |rgba: &[u8], img_w: u32, img_h: u32| {
+                if rgba.len() == (img_w * img_h * 4) as usize {
+                    let mut err_buf = [0 as c_char; 128];
+                    unsafe {
+                        let _ = xb_metal_presenter_present_rgba(
+                            raw,
+                            rgba.as_ptr(),
+                            img_w,
+                            img_h,
+                            dw,
+                            dh,
+                            err_buf.as_mut_ptr(),
+                            err_buf.len(),
+                        );
+                    }
+                }
+            };
+            (ctx.on_resize)(dw, dh, &mut present);
+        }
+
+        let mut ctx = LiveResizeCtx {
+            raw: self.raw,
+            on_resize: &mut on_resize,
+        };
+        unsafe {
+            xb_macos_window_set_live_resize_callback(
+                self.window,
+                Some(trampoline::<F>),
+                (&mut ctx as *mut LiveResizeCtx<'_, F>).cast::<c_void>(),
+            );
+        }
+        let _guard = ClearGuard(self.window);
+        self.wait_events(timeout_ms, out);
     }
 
     pub fn drawable_size(&self) -> (u32, u32) {

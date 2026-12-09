@@ -36,6 +36,12 @@ pub struct CloudGame {
     /// True if directly streamable right now under the active account's `XCloudCredentials`.
     pub playable: bool,
     pub is_free_to_play: bool,
+    /// True if the user owns/is entitled to stream this game via Buy-Your-Own-Game / FERDINAND.
+    pub is_owned: bool,
+    /// True if this title is part of the Xbox Game Pass Cloud catalog.
+    pub is_gamepass: bool,
+    /// ISO-8601 release date (`YYYY-MM-DD`) hydrated from Microsoft DisplayCatalog when available.
+    pub release_date: Option<String>,
     /// True if launching this title should authenticate with the dedicated `xgpuwebf2p`
     /// offering token (Free-to-Play cloud access without Game Pass).
     pub use_f2p_offering: bool,
@@ -66,6 +72,7 @@ struct GssvTitleEntry {
     title_id: String,
     product_id: String,
     programs: Vec<String>,
+    user_programs: Vec<String>,
     has_entitlement: bool,
     is_free_in_store: bool,
     has_user_subscription: bool,
@@ -78,6 +85,7 @@ pub struct HydratedProduct {
     pub publisher: String,
     pub description: String,
     pub categories: Vec<String>,
+    pub release_date: Option<String>,
     pub poster_url: Option<String>,
     pub hero_url: Option<String>,
 }
@@ -243,6 +251,12 @@ impl XCloudCatalogClient {
                 HashMap::new()
             });
 
+        let sigl_gamepass_pids: HashSet<String> = popular_sigl_ids
+            .iter()
+            .chain(recent_add_sigl_ids.iter())
+            .map(|p| p.to_ascii_uppercase())
+            .collect();
+
         let build_game = |entry: Option<&GssvTitleEntry>, pid: &str| -> CloudGame {
             let pid_up = pid.to_ascii_uppercase();
             let f2p_match = f2p_entitled_by_pid.get(&pid_up);
@@ -261,6 +275,21 @@ impl XCloudCatalogClient {
                             .iter()
                             .any(|p| p.eq_ignore_ascii_case("F2P") || p.to_ascii_lowercase().contains("free"))
                 });
+            let is_owned = eff_entry.is_some_and(|e| {
+                e.has_entitlement
+                    && (!e.has_user_subscription
+                        || e.user_programs.iter().any(|p| {
+                            p.eq_ignore_ascii_case("FERDINAND")
+                                || p.eq_ignore_ascii_case("BYOG")
+                        }))
+            });
+            let is_gamepass = sigl_gamepass_pids.contains(&pid_up)
+                || eff_entry.is_some_and(|e| {
+                    e.programs.iter().any(|p| {
+                        p.eq_ignore_ascii_case("GPULTIMATE")
+                            || p.to_ascii_uppercase().contains("GAMEPASS")
+                    })
+                });
             let is_recent = !title_id.is_empty()
                 && mru_title_ids.contains(&title_id.to_ascii_lowercase());
             let max_session_minutes = eff_entry
@@ -276,10 +305,13 @@ impl XCloudCatalogClient {
                     publisher: meta.publisher.clone(),
                     description: meta.description.clone(),
                     categories: meta.categories.clone(),
+                    release_date: meta.release_date.clone(),
                     poster_url: meta.poster_url.clone(),
                     hero_url: meta.hero_url.clone(),
                     playable,
                     is_free_to_play: is_f2p,
+                    is_owned,
+                    is_gamepass,
                     use_f2p_offering,
                     is_recent,
                     max_session_minutes,
@@ -297,10 +329,13 @@ impl XCloudCatalogClient {
                     publisher: "Xbox Cloud Gaming".into(),
                     description: String::new(),
                     categories: Vec::new(),
+                    release_date: None,
                     poster_url: None,
                     hero_url: None,
                     playable,
                     is_free_to_play: is_f2p,
+                    is_owned,
+                    is_gamepass,
                     use_f2p_offering,
                     is_recent,
                     max_session_minutes,
@@ -602,6 +637,15 @@ fn parse_gssv_titles_value(val: &Value) -> Vec<GssvTitleEntry> {
                     .collect()
             })
             .unwrap_or_default();
+        let user_programs = item
+            .pointer("/details/userPrograms")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
         let has_entitlement = item
             .pointer("/details/hasEntitlement")
             .and_then(|v| v.as_bool())
@@ -622,6 +666,7 @@ fn parse_gssv_titles_value(val: &Value) -> Vec<GssvTitleEntry> {
             title_id: title_id.to_string(),
             product_id,
             programs,
+            user_programs,
             has_entitlement,
             is_free_in_store,
             has_user_subscription,
@@ -675,6 +720,15 @@ fn parse_display_catalog_product(prod: &Value) -> Option<(String, HydratedProduc
         }
     }
 
+    let release_date = prod
+        .pointer("/MarketProperties/0/OriginalReleaseDate")
+        .or_else(|| prod.pointer("/Properties/OriginalReleaseDate"))
+        .or_else(|| prod.pointer("/DisplaySkuAvailabilities/0/Sku/MarketProperties/0/FirstAvailableDate"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.get(..10))
+        .filter(|s| s.len() == 10 && !s.starts_with("9999") && !s.starts_with("0001"))
+        .map(String::from);
+
     let images = loc.get("Images").and_then(|v| v.as_array());
     let poster_url = images.and_then(|imgs| {
         pick_best_image(
@@ -706,6 +760,7 @@ fn parse_display_catalog_product(prod: &Value) -> Option<(String, HydratedProduc
             publisher,
             description,
             categories,
+            release_date,
             poster_url,
             hero_url,
         },

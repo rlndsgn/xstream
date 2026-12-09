@@ -118,6 +118,10 @@ static MTLViewport compute_aspect_viewport(
     }
     double win_aspect = (double)win_w / (double)win_h;
     double vid_aspect = (double)vid_w / (double)vid_h;
+    if (fabs(win_aspect - vid_aspect) / win_aspect < 0.008) {
+        MTLViewport vp = { 0.0, 0.0, (double)win_w, (double)win_h, 0.0, 1.0 };
+        return vp;
+    }
     double x = 0.0, y = 0.0, w = (double)win_w, h = (double)win_h;
     if (win_aspect > vid_aspect) {
         w = round((double)win_h * vid_aspect);

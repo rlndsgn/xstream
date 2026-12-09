@@ -116,6 +116,9 @@ struct XbMacosWindow {
     XbWinEvent events[XB_WIN_EVENT_QUEUE_CAP];
     size_t event_head;
     size_t event_count;
+
+    XbLiveResizeCallback live_resize_cb;
+    void *live_resize_userdata;
 };
 
 static uint64_t win_monotonic_ms(void) {
@@ -506,12 +509,23 @@ static void ensure_nsapp_initialized(void) {
     ev.width = w;
     ev.height = h;
     push_win_event(self.owner, ev);
+    if (self.owner->live_resize_cb != NULL && w > 0 && h > 0) {
+        self.owner->live_resize_cb(w, h, self.owner->live_resize_userdata);
+    }
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification {
     (void)notification;
     if (self.owner && self.owner->view) {
         [self.owner->view syncMetalDrawableScale];
+        uint32_t w = 0, h = 0;
+        xb_macos_window_get_drawable_size(self.owner, &w, &h);
+        XbWinEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = XB_WIN_EVENT_RESIZED;
+        ev.width = w;
+        ev.height = h;
+        push_win_event(self.owner, ev);
     }
 }
 
@@ -661,6 +675,18 @@ void xb_macos_window_get_drawable_size(XbMacosWindow *win, uint32_t *out_w, uint
     }
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
+}
+
+void xb_macos_window_set_live_resize_callback(
+    XbMacosWindow *win,
+    XbLiveResizeCallback cb,
+    void *userdata
+) {
+    if (!win) {
+        return;
+    }
+    win->live_resize_cb = cb;
+    win->live_resize_userdata = userdata;
 }
 
 void xb_macos_window_set_title(XbMacosWindow *win, const char *title_utf8) {

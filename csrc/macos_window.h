@@ -105,6 +105,18 @@ void *xb_macos_window_get_metal_layer(XbMacosWindow *win);
 void xb_macos_window_get_drawable_size(XbMacosWindow *win, uint32_t *out_w, uint32_t *out_h);
 
 /**
+ * Callback fired directly inside AppKit's `windowDidResize:` (including during macOS modal live
+ * window-drag resize) so Metal UI can reflow and redraw smoothly at 60fps under the cursor.
+ */
+typedef void (*XbLiveResizeCallback)(uint32_t drawable_w, uint32_t drawable_h, void *userdata);
+
+void xb_macos_window_set_live_resize_callback(
+    XbMacosWindow *win,
+    XbLiveResizeCallback cb,
+    void *userdata
+);
+
+/**
  * Updates the window title bar text (UTF-8).
  */
 void xb_macos_window_set_title(XbMacosWindow *win, const char *title_utf8);

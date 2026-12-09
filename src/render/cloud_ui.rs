@@ -1,15 +1,18 @@
 //! Native Microsoft Xbox Cloud Gaming (`xCloud`) storefront & library UI.
 //!
-//! Renders a crisp Full HD (`1920x1080`) vector-anti-aliased RGBA dashboard inspired by
-//! `xbox.com/play` and modern Xbox / Fluent UI:
+//! Renders a crisp, fluid vector-anti-aliased RGBA dashboard that adapts dynamically to any
+//! display aspect ratio or live-resized window (Steam Deck `1280x800` 1:1 native, MacBook Pro
+//! `16:10` fullscreen with zero black bars, `16:9` 1080p/4K, `21:9` ultrawide, and live macOS
+//! window dragging):
 //! - Analytical Signed Distance Field (SDF) sub-pixel anti-aliasing on every rounded corner,
 //!   pill, circle, card mask, icon, focus halo, and Gaussian-falloff soft drop shadow
 //! - Optical cap-height vertical text centering across all fonts (`Avenir Next` / `SF Pro` on
 //!   macOS, `Roboto` / `Noto Sans` / `Cantarell` on Linux/SteamOS)
 //! - Smooth 60 fps damped animations for the sliding tab pill, expanding Remote Play label,
-//!   and vertical/horizontal card row scrolling on Home, All Games, and Search
-//! - Pre-baked background & hero vignette caches so animated frames stay ultra-lightweight
-//!   (<2 ms/frame on CPU) and idle CPU usage drops to 0.0%.
+//!   and vertical/horizontal card row scrolling on Home, Your Games, and All Games
+//! - Pre-baked background & hero vignette caches + fast bilinear poster/hero blitting so live
+//!   resizing and animations stay ultra-lightweight (~1–3 ms/frame) with zero artwork re-downloads
+//!   and 0.0% idle CPU usage.
 
 use crate::auth::XCloudTier;
 use crate::config::default_art_cache_dir;
@@ -26,22 +29,165 @@ use tokio::sync::Semaphore;
 pub const CLOUD_UI_W: u32 = 1920;
 pub const CLOUD_UI_H: u32 = 1080;
 
-const MARGIN_X: i32 = 88;
-const CARD_W: u32 = 260;
-const CARD_H: u32 = 348;
-const CARD_GAP: i32 = 26;
-const HERO_W: u32 = CLOUD_UI_W;
-const HERO_H: u32 = 550;
+// Canonical artwork decode sizes (decoded once & bilinear-scaled cleanly on any window resize)
+const POSTER_SRC_W: u32 = 260;
+const POSTER_SRC_H: u32 = 348;
+const HERO_SRC_W: u32 = 1920;
+const HERO_SRC_H: u32 = 550;
 
-// Vertical layout geometry for smooth animated scrolling
-const HOME_VIEW_TOP: i32 = 466;
-const HOME_VIEW_BOTTOM: i32 = 944;
-const HOME_ROW_STRIDE: f32 = 438.0;
+/// Computes the crisp responsive UI canvas dimensions for any live window/drawable size.
+///
+/// - Matches the exact aspect ratio of `(win_w, win_h)` so the UI fills 100% edge-to-edge on
+///   16:10 MacBook Pro, 16:10 Steam Deck (`1280x800` exact 1:1!), 16:9 displays, 21:9 ultrawides,
+///   and arbitrarily resized macOS windows with ZERO black bars.
+/// - Caps maximum dimensions at `1920x1080` to keep CPU rendering fast (<3ms) even on 3K/4K Retina.
+/// - Enforces a legible floor (`>= 720x540` where aspect permits) and even dimensions.
+pub fn compute_responsive_ui_size(win_w: u32, win_h: u32) -> (u32, u32) {
+    let mut w = win_w.max(320) as f64;
+    let mut h = win_h.max(240) as f64;
 
-const GRID_TOP: i32 = 186;
-const GRID_VIEW_BOTTOM: i32 = 944;
-const GRID_ROW_STRIDE: f32 = 374.0;
-const RIGHT_RAIL_X: f32 = 1858.0;
+    if w > f64::from(CLOUD_UI_W) || h > f64::from(CLOUD_UI_H) {
+        let down = (f64::from(CLOUD_UI_W) / w).min(f64::from(CLOUD_UI_H) / h);
+        w *= down;
+        h *= down;
+    }
+
+    const MIN_W: f64 = 720.0;
+    const MIN_H: f64 = 540.0;
+    if w < MIN_W || h < MIN_H {
+        let up = (MIN_W / w).max(MIN_H / h);
+        let max_up = (f64::from(CLOUD_UI_W) / w).min(f64::from(CLOUD_UI_H) / h);
+        let factor = up.min(max_up).max(1.0);
+        w *= factor;
+        h *= factor;
+    }
+
+    let ui_w = ((w.round() as u32) & !1).clamp(320, CLOUD_UI_W);
+    let ui_h = ((h.round() as u32) & !1).clamp(240, CLOUD_UI_H);
+    (ui_w, ui_h)
+}
+
+/// Dynamic responsive layout metrics derived from the live UI canvas `(w, h)`.
+#[derive(Debug, Clone, Copy)]
+struct UiLayout {
+    /// Unified chrome & typography scale factor (`0.68..=1.0`, `1.0` at 1080p height).
+    s: f32,
+    margin_x: i32,
+    right_rail_x: f32,
+    content_right: i32,
+    nav_h: i32,
+    nav_cy: f32,
+    hero_h: u32,
+    home_view_top: i32,
+    home_view_bottom: i32,
+    home_heading_gap: i32,
+    home_row_stride: f32,
+    search_y: f32,
+    search_h: f32,
+    grid_top: i32,
+    grid_view_bottom: i32,
+    grid_cols: usize,
+    home_visible_cols: usize,
+    card_w: u32,
+    card_h: u32,
+    card_gap: i32,
+    grid_row_stride: f32,
+    toolbar_y: i32,
+    toolbar_h: i32,
+    footer_h: i32,
+}
+
+impl UiLayout {
+    fn compute(w: u32, h: u32) -> Self {
+        let s = (h as f32 / 1080.0).clamp(0.68, 1.0);
+        let margin_x = (w as f32 * 0.044).round().clamp(32.0, 88.0) as i32;
+        let right_pad = (margin_x as f32).clamp(48.0, 92.0) as i32;
+        let content_right = (w as i32 - right_pad).max(margin_x + 280);
+        let right_rail_x = w as f32 - (right_pad as f32 * 0.5).clamp(24.0, 46.0);
+
+        let footer_h = (54.0 * s).round().clamp(38.0, 54.0) as i32;
+        let toolbar_h = (46.0 * s).round().clamp(34.0, 46.0) as i32;
+        let toolbar_gap = (12.0 * s).round().clamp(8.0, 14.0) as i32;
+        let toolbar_y = (h as i32 - footer_h - toolbar_gap - toolbar_h).max(200);
+        let view_bottom = (toolbar_y - (14.0 * s).round().clamp(8.0, 16.0) as i32).max(180);
+
+        let nav_h = (96.0 * s).round().clamp(66.0, 98.0) as i32;
+        let nav_cy = (44.0 * s).clamp(30.0, 44.0);
+
+        let search_y = (104.0 * s).round().clamp(72.0, 106.0);
+        let search_h = (52.0 * s).round().clamp(38.0, 52.0);
+        let grid_top = (search_y + search_h + (28.0 * s).round().clamp(16.0, 30.0)).round() as i32;
+        let grid_view_bottom = view_bottom;
+
+        // Compute responsive CSS-Grid-like column count and flush card width
+        let avail_w = (content_right - margin_x).max(280) as f32;
+        let card_gap = (24.0 * s).round().clamp(14.0, 26.0) as i32;
+        let vis_grid_h = (grid_view_bottom - grid_top).max(240) as f32;
+        let max_card_h = ((vis_grid_h - card_gap as f32 * 1.15) / 2.0).clamp(182.0, 356.0);
+        let max_card_w = (max_card_h / (348.0 / 260.0)).clamp(148.0, 272.0);
+        let grid_cols = ((avail_w + card_gap as f32) / (max_card_w + card_gap as f32))
+            .ceil()
+            .clamp(2.0, 8.0) as usize;
+        let card_w = (((avail_w - (grid_cols.saturating_sub(1) as f32) * card_gap as f32)
+            / grid_cols as f32)
+            .floor() as u32)
+            .clamp(124, 276);
+        let card_h = ((card_w as f32 * (348.0 / 260.0)).round() as u32).clamp(166, 368);
+        let grid_row_stride = (card_h as i32 + card_gap) as f32;
+
+        // Hero & Home carousel geometry
+        let hero_h = ((h as f32 * 0.51).round() as u32).clamp(240, h.saturating_sub(180).max(240));
+        let home_heading_gap = (48.0 * s).round().clamp(34.0, 50.0) as i32;
+        let home_view_top = ((h as f32 * 0.43).round() as i32)
+            .min(view_bottom.saturating_sub(card_h as i32 + home_heading_gap + 12))
+            .max(nav_h + 10);
+        let home_view_bottom = view_bottom;
+        let home_row_stride =
+            (card_h as i32 + home_heading_gap + (36.0 * s).round().clamp(22.0, 40.0) as i32) as f32;
+
+        Self {
+            s,
+            margin_x,
+            right_rail_x,
+            content_right,
+            nav_h,
+            nav_cy,
+            hero_h,
+            home_view_top,
+            home_view_bottom,
+            home_heading_gap,
+            home_row_stride,
+            search_y,
+            search_h,
+            grid_top,
+            grid_view_bottom,
+            grid_cols,
+            home_visible_cols: grid_cols,
+            card_w,
+            card_h,
+            card_gap,
+            grid_row_stride,
+            toolbar_y,
+            toolbar_h,
+            footer_h,
+        }
+    }
+
+    #[inline]
+    fn px(&self, base_1080: f32) -> f32 {
+        base_1080 * self.s
+    }
+
+    #[inline]
+    fn font_px(&self, base_1080: u16) -> u16 {
+        (f32::from(base_1080) * self.s).round().max(11.0) as u16
+    }
+
+    fn visible_grid_rows(&self) -> usize {
+        let vis_h = (self.grid_view_bottom - self.grid_top).max(1) as f32;
+        (vis_h / self.grid_row_stride.max(1.0)).floor().max(1.0) as usize
+    }
+}
 
 const ALPHA_LABELS: [&str; 27] = [
     "#", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
@@ -131,12 +277,60 @@ enum CloudTab {
     AllGames,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GridSortOrder {
+    #[default]
+    AZ,
+    ZA,
+    Newest,
+    Oldest,
+}
+
+impl GridSortOrder {
+    const ALL: [Self; 4] = [Self::AZ, Self::ZA, Self::Newest, Self::Oldest];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::AZ => "A to Z",
+            Self::ZA => "Z to A",
+            Self::Newest => "Newest to Oldest",
+            Self::Oldest => "Oldest to Newest",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GridAccessFilter {
+    #[default]
+    All,
+    Owned,
+    Free,
+    GamePass,
+}
+
+impl GridAccessFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Owned, Self::Free, Self::GamePass];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Owned => "Owned",
+            Self::Free => "Free",
+            Self::GamePass => "Game Pass",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusArea {
     /// 0=Home, 1=Your Games, 2=All Games, 3=Remote Play icon
     TopBar(usize),
     /// Centered Search input capsule on Your Games & All Games (selectable with Up/Down!)
     SearchBar,
+    /// Filter & Sort pill button right next to the Search input capsule
+    FilterButton,
+    /// Inside the open Filter & Sort popover (`section`: 0=Sort, 1=Access, 2=Category, 3=Reset/Done)
+    FilterMenu { section: usize, item: usize },
     Content,
 }
 
@@ -150,6 +344,13 @@ enum HitTarget {
     Tab(CloudTab),
     RemotePlay,
     SearchBar,
+    FilterButton,
+    FilterBackdrop,
+    FilterSort(GridSortOrder),
+    FilterAccess(GridAccessFilter),
+    FilterCategory(usize),
+    FilterReset,
+    FilterDone,
     AlphaLetter(usize),
     ActionPlay,
     ActionBack,
@@ -808,15 +1009,15 @@ fn decode_embedded_app_icon(size: u32) -> Option<DecodedArt> {
     })
 }
 
-fn bake_ambient_background() -> Vec<u8> {
-    let mut bg = vec![0u8; (CLOUD_UI_W * CLOUD_UI_H * 4) as usize];
-    for y in 0..CLOUD_UI_H {
-        let t = y as f32 / CLOUD_UI_H as f32;
+fn bake_ambient_background(w: u32, h: u32) -> Vec<u8> {
+    let mut bg = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let t = y as f32 / h.max(1) as f32;
         let r = (20.0 - 7.0 * t).round() as u8;
         let g = (24.0 - 9.0 * t).round() as u8;
         let b = (30.0 - 11.0 * t).round() as u8;
-        let row = (y * CLOUD_UI_W) as usize;
-        for x in 0..CLOUD_UI_W as usize {
+        let row = (y * w) as usize;
+        for x in 0..w as usize {
             let idx = (row + x) * 4;
             bg[idx] = r;
             bg[idx + 1] = g;
@@ -824,13 +1025,17 @@ fn bake_ambient_background() -> Vec<u8> {
             bg[idx + 3] = 255;
         }
     }
-    draw_radial_glow(&mut bg, CLOUD_UI_W, CLOUD_UI_H, 960.0, -80.0, 780.0, [20, 128, 42, 34]);
+    let glow_r = (w.max(h) as f32 * 0.42).clamp(360.0, 820.0);
+    draw_radial_glow(&mut bg, w, h, w as f32 * 0.5, -glow_r * 0.1, glow_r, [20, 128, 42, 34]);
     bg
 }
 
-/// Interactive native Xbox Cloud Gaming storefront state + 1920x1080 vector-AA RGBA renderer.
+/// Interactive native Xbox Cloud Gaming storefront state + fluid vector-AA RGBA renderer.
 pub struct CloudUi {
     pub rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    layout: UiLayout,
     bg_cache: Vec<u8>,
     hero_cache_key: String,
     hero_cache: Vec<u8>,
@@ -853,6 +1058,10 @@ pub struct CloudUi {
     search_query: String,
     search_active: bool,
     pending_keyboard_req: Option<bool>,
+    sort_order: GridSortOrder,
+    access_filter: GridAccessFilter,
+    category_filter: Option<String>,
+    filter_menu_open: bool,
     toast_msg: Option<(String, Instant)>,
     hit_rects: Vec<HitRect>,
     hover_target: Option<HitTarget>,
@@ -881,6 +1090,7 @@ impl CloudUi {
         xbox_label: Option<String>,
         can_back_to_boot: bool,
         controller: ControllerFamily,
+        initial_win_size: (u32, u32),
         wake_fn: Option<fn()>,
     ) -> Self {
         let mut rows = Vec::new();
@@ -936,9 +1146,14 @@ impl CloudUi {
         let mut all_games_alpha = catalog.all_games.clone();
         all_games_alpha.sort_by(|a, b| sort_key_title(&a.title).cmp(&sort_key_title(&b.title)));
 
-        let bg_cache = bake_ambient_background();
+        let (ui_w, ui_h) = compute_responsive_ui_size(initial_win_size.0, initial_win_size.1);
+        let layout = UiLayout::compute(ui_w, ui_h);
+        let bg_cache = bake_ambient_background(ui_w, ui_h);
         let mut ui = Self {
-            rgba: vec![0u8; (CLOUD_UI_W * CLOUD_UI_H * 4) as usize],
+            rgba: vec![0u8; (ui_w * ui_h * 4) as usize],
+            width: ui_w,
+            height: ui_h,
+            layout,
             bg_cache,
             hero_cache_key: String::new(),
             hero_cache: Vec::new(),
@@ -960,11 +1175,15 @@ impl CloudUi {
             search_query: String::new(),
             search_active: false,
             pending_keyboard_req: None,
+            sort_order: GridSortOrder::AZ,
+            access_filter: GridAccessFilter::All,
+            category_filter: None,
+            filter_menu_open: false,
             toast_msg: None,
             hit_rects: Vec::with_capacity(64),
             hover_target: None,
             font: UiFont::load_system(),
-            app_icon: decode_embedded_app_icon(42),
+            app_icon: decode_embedded_app_icon(64),
             art,
             dirty: true,
             last_hero_pid: String::new(),
@@ -980,6 +1199,55 @@ impl CloudUi {
         };
         ui.prefetch_visible_art();
         ui
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Dynamically adapts the UI canvas & responsive layout to any live window/drawable resize.
+    /// Returns `true` if dimensions changed and a fresh render is needed.
+    pub fn resize(&mut self, win_w: u32, win_h: u32) -> bool {
+        let (new_w, new_h) = compute_responsive_ui_size(win_w, win_h);
+        if new_w == self.width && new_h == self.height {
+            return false;
+        }
+        self.width = new_w;
+        self.height = new_h;
+        self.layout = UiLayout::compute(new_w, new_h);
+        self.rgba.resize((new_w * new_h * 4) as usize, 0);
+        self.bg_cache = bake_ambient_background(new_w, new_h);
+        self.hero_cache_key.clear();
+        self.tab_pill_initialized = false;
+
+        // Keep glyph cache bounded across continuous live-resize drags
+        if self.font.cache.len() > 4096 {
+            self.font.cache.clear();
+        }
+
+        // Re-sync smooth scroll positions so the active selection stays framed after column reflow
+        self.clamp_home_scroll();
+        self.home_row_scroll_y = (self.sel_row as f32) * self.layout.home_row_stride;
+        let step_x = (self.layout.card_w as i32 + self.layout.card_gap) as f32;
+        for (i, cur_x) in self.home_col_scroll_x.iter_mut().enumerate() {
+            *cur_x = self.scroll_col_per_row.get(i).copied().unwrap_or(0) as f32 * step_x;
+        }
+        let cols = self.layout.grid_cols.max(1);
+        let vis_rows = self.layout.visible_grid_rows();
+        let sel_row = self.grid_sel / cols;
+        if sel_row < self.grid_scroll_row {
+            self.grid_scroll_row = sel_row;
+        } else if sel_row >= self.grid_scroll_row + vis_rows {
+            self.grid_scroll_row = sel_row + 1 - vis_rows;
+        }
+        self.grid_scroll_y = (self.grid_scroll_row as f32) * self.layout.grid_row_stride;
+
+        self.dirty = true;
+        true
     }
 
     pub fn set_controller_family(&mut self, family: ControllerFamily) {
@@ -1017,16 +1285,20 @@ impl CloudUi {
             (CloudTab::YourGames, "Your Games"),
             (CloudTab::AllGames, "All Games"),
         ];
+        let font_sz = self.layout.font_px(19);
+        let pad_x = self.layout.px(44.0).round() as i32;
+        let min_w = self.layout.px(110.0).round() as i32;
+        let inner_pad = self.layout.px(6.0).round().max(4.0) as i32;
+        let tab_gap = self.layout.px(4.0).round().max(2.0) as i32;
         let mut widths = [0i32; 3];
-        let mut total_w = 12;
+        let mut total_w = inner_pad * 2 + tab_gap * 2;
         for (i, &(_, lbl)) in LABELS.iter().enumerate() {
-            let w = (self.font.measure(lbl, 19, FontWeight::SemiBold) + 44).max(112);
+            let w = (self.font.measure(lbl, font_sz, FontWeight::SemiBold) + pad_x).max(min_w);
             widths[i] = w;
             total_w += w;
         }
-        total_w += 8;
-        let track_x = (CLOUD_UI_W as i32 - total_w) / 2;
-        let mut cx = track_x + 6;
+        let track_x = (self.width as i32 - total_w) / 2;
+        let mut cx = track_x + inner_pad;
         let mut out = [
             (CloudTab::Home, "Home", 0, 0),
             (CloudTab::YourGames, "Your Games", 0, 0),
@@ -1034,7 +1306,7 @@ impl CloudUi {
         ];
         for i in 0..3 {
             out[i] = (LABELS[i].0, LABELS[i].1, cx, widths[i]);
-            cx += widths[i] + 4;
+            cx += widths[i] + tab_gap;
         }
         (track_x, total_w, out)
     }
@@ -1059,6 +1331,7 @@ impl CloudUi {
                         g.publisher = meta.publisher.clone();
                         g.description = meta.description.clone();
                         g.categories = meta.categories.clone();
+                        g.release_date = meta.release_date.clone();
                         g.poster_url = meta.poster_url.clone();
                         g.hero_url = meta.hero_url.clone();
                     }
@@ -1116,7 +1389,7 @@ impl CloudUi {
         }
 
         // 3. Smooth vertical row sliding on Home
-        let target_home_y = (self.sel_row as f32) * HOME_ROW_STRIDE;
+        let target_home_y = (self.sel_row as f32) * self.layout.home_row_stride;
         if (self.home_row_scroll_y - target_home_y).abs() > 0.5 {
             self.home_row_scroll_y += (target_home_y - self.home_row_scroll_y) * smooth;
             self.dirty = true;
@@ -1126,7 +1399,7 @@ impl CloudUi {
         }
 
         // 4. Smooth horizontal carousel gliding on Home
-        let step_x = (CARD_W as i32 + CARD_GAP) as f32;
+        let step_x = (self.layout.card_w as i32 + self.layout.card_gap) as f32;
         for (i, cur_x) in self.home_col_scroll_x.iter_mut().enumerate() {
             let target_x = self.scroll_col_per_row.get(i).copied().unwrap_or(0) as f32 * step_x;
             if (*cur_x - target_x).abs() > 0.5 {
@@ -1138,8 +1411,8 @@ impl CloudUi {
             }
         }
 
-        // 5. Smooth vertical grid scrolling on All Games & Search
-        let target_grid_y = (self.grid_scroll_row as f32) * GRID_ROW_STRIDE;
+        // 5. Smooth vertical grid scrolling on Your Games & All Games
+        let target_grid_y = (self.grid_scroll_row as f32) * self.layout.grid_row_stride;
         if (self.grid_scroll_y - target_grid_y).abs() > 0.5 {
             self.grid_scroll_y += (target_grid_y - self.grid_scroll_y) * smooth;
             self.dirty = true;
@@ -1164,6 +1437,65 @@ impl CloudUi {
             return CloudUiAction::None;
         }
         self.dirty = true;
+
+        // Handle navigation inside the open Filter & Sort popover first
+        if self.filter_menu_open {
+            if nav.back {
+                self.close_filter_menu();
+                return CloudUiAction::None;
+            }
+            let (mut section, mut item) = match self.focus {
+                FocusArea::FilterMenu { section, item } => (section, item),
+                _ => (0, 0),
+            };
+            let cat_count = self.available_categories().len() + 1; // +1 for "All"
+            let row_len = |sec: usize| -> usize {
+                match sec {
+                    0 => GridSortOrder::ALL.len(),
+                    1 => GridAccessFilter::ALL.len(),
+                    2 => cat_count,
+                    _ => 2, // Reset Filters, Done
+                }
+            };
+            if nav.up && section > 0 {
+                section -= 1;
+                item = item.min(row_len(section).saturating_sub(1));
+            } else if nav.down && section < 3 {
+                section += 1;
+                item = item.min(row_len(section).saturating_sub(1));
+            } else if nav.left && item > 0 {
+                item -= 1;
+            } else if nav.right && item + 1 < row_len(section) {
+                item += 1;
+            } else if nav.confirm {
+                match section {
+                    0 => {
+                        if let Some(&ord) = GridSortOrder::ALL.get(item) {
+                            self.set_sort_order(ord);
+                        }
+                    }
+                    1 => {
+                        if let Some(&acc) = GridAccessFilter::ALL.get(item) {
+                            self.set_access_filter(acc);
+                        }
+                    }
+                    2 => {
+                        self.set_category_index(item);
+                    }
+                    _ => {
+                        if item == 0 {
+                            self.reset_filters();
+                        } else {
+                            self.close_filter_menu();
+                            return CloudUiAction::None;
+                        }
+                    }
+                }
+            }
+            self.focus = FocusArea::FilterMenu { section, item };
+            self.prefetch_visible_art();
+            return CloudUiAction::None;
+        }
 
         if nav.lb {
             self.switch_tab(match self.tab {
@@ -1226,6 +1558,8 @@ impl CloudUi {
                 } else if nav.down {
                     self.set_search_active(false);
                     self.focus = FocusArea::Content;
+                } else if nav.right && !self.search_active {
+                    self.focus = FocusArea::FilterButton;
                 } else if nav.confirm {
                     if self.search_active {
                         self.set_search_active(false);
@@ -1235,6 +1569,18 @@ impl CloudUi {
                     }
                 }
             }
+            FocusArea::FilterButton => {
+                if nav.up {
+                    self.focus = FocusArea::TopBar(self.tab_index());
+                } else if nav.down {
+                    self.focus = FocusArea::Content;
+                } else if nav.left {
+                    self.focus = FocusArea::SearchBar;
+                } else if nav.confirm {
+                    self.open_filter_menu();
+                }
+            }
+            FocusArea::FilterMenu { .. } => {}
             FocusArea::Content => match self.tab {
                 CloudTab::Home => {
                     if self.rows.is_empty() {
@@ -1265,7 +1611,7 @@ impl CloudUi {
                     self.clamp_home_scroll();
                 }
                 CloudTab::YourGames | CloudTab::AllGames => {
-                    const COLS: usize = 6;
+                    let cols = self.layout.grid_cols.max(1);
                     let total = self.filtered_grid_games().len();
                     if total == 0 {
                         if nav.up {
@@ -1276,30 +1622,31 @@ impl CloudUi {
                     if self.grid_sel >= total {
                         self.grid_sel = total - 1;
                     }
-                    if nav.left && self.grid_sel % COLS > 0 {
+                    if nav.left && self.grid_sel % cols > 0 {
                         self.grid_sel -= 1;
-                    } else if nav.right && self.grid_sel + 1 < total && self.grid_sel % COLS < COLS - 1 {
+                    } else if nav.right && self.grid_sel + 1 < total && self.grid_sel % cols < cols - 1 {
                         self.grid_sel += 1;
                     } else if nav.up {
-                        if self.grid_sel >= COLS {
-                            self.grid_sel -= COLS;
+                        if self.grid_sel >= cols {
+                            self.grid_sel -= cols;
                         } else {
                             self.focus = FocusArea::SearchBar;
                         }
                     } else if nav.down {
-                        if self.grid_sel + COLS < total {
-                            self.grid_sel += COLS;
-                        } else if self.grid_sel / COLS < (total - 1) / COLS {
+                        if self.grid_sel + cols < total {
+                            self.grid_sel += cols;
+                        } else if self.grid_sel / cols < (total - 1) / cols {
                             self.grid_sel = total - 1;
                         }
                     } else if nav.confirm {
                         return self.activate_selected_game();
                     }
-                    let sel_row = self.grid_sel / COLS;
+                    let sel_row = self.grid_sel / cols;
+                    let vis_rows = self.layout.visible_grid_rows();
                     if sel_row < self.grid_scroll_row {
                         self.grid_scroll_row = sel_row;
-                    } else if sel_row >= self.grid_scroll_row + 2 {
-                        self.grid_scroll_row = sel_row - 1;
+                    } else if sel_row >= self.grid_scroll_row + vis_rows {
+                        self.grid_scroll_row = sel_row + 1 - vis_rows;
                     }
                 }
             },
@@ -1309,7 +1656,124 @@ impl CloudUi {
         CloudUiAction::None
     }
 
+    fn open_filter_menu(&mut self) {
+        self.set_search_active(false);
+        self.filter_menu_open = true;
+        self.focus = FocusArea::FilterMenu { section: 0, item: 0 };
+        self.dirty = true;
+    }
+
+    fn close_filter_menu(&mut self) {
+        self.filter_menu_open = false;
+        self.focus = FocusArea::FilterButton;
+        self.dirty = true;
+    }
+
+    fn set_sort_order(&mut self, order: GridSortOrder) {
+        if self.sort_order != order {
+            self.sort_order = order;
+            self.grid_sel = 0;
+            self.grid_scroll_row = 0;
+            self.grid_scroll_y = 0.0;
+            self.dirty = true;
+            self.prefetch_visible_art();
+        }
+    }
+
+    fn set_access_filter(&mut self, filter: GridAccessFilter) {
+        if self.access_filter != filter {
+            self.access_filter = filter;
+            self.grid_sel = 0;
+            self.grid_scroll_row = 0;
+            self.grid_scroll_y = 0.0;
+            self.dirty = true;
+            self.prefetch_visible_art();
+        }
+    }
+
+    fn set_category_index(&mut self, idx: usize) {
+        let cats = self.available_categories();
+        let next = if idx == 0 {
+            None
+        } else {
+            cats.get(idx - 1).cloned()
+        };
+        if self.category_filter != next {
+            self.category_filter = next;
+            self.grid_sel = 0;
+            self.grid_scroll_row = 0;
+            self.grid_scroll_y = 0.0;
+            self.dirty = true;
+            self.prefetch_visible_art();
+        }
+    }
+
+    fn reset_filters(&mut self) {
+        self.sort_order = GridSortOrder::AZ;
+        self.access_filter = GridAccessFilter::All;
+        self.category_filter = None;
+        self.grid_sel = 0;
+        self.grid_scroll_row = 0;
+        self.grid_scroll_y = 0.0;
+        self.dirty = true;
+        self.prefetch_visible_art();
+    }
+
+    fn active_filter_count(&self) -> usize {
+        let mut n = 0;
+        if self.sort_order != GridSortOrder::AZ {
+            n += 1;
+        }
+        if self.access_filter != GridAccessFilter::All {
+            n += 1;
+        }
+        if self.category_filter.is_some() {
+            n += 1;
+        }
+        n
+    }
+
+    /// Collects real Microsoft Store categories present in the active grid tab (with preferred
+    /// popular Xbox genres surfaced cleanly first).
+    fn available_categories(&self) -> Vec<String> {
+        let base: &[CloudGame] = match self.tab {
+            CloudTab::YourGames => &self.your_games_alpha,
+            CloudTab::AllGames | CloudTab::Home => &self.all_games_alpha,
+        };
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for g in base {
+            for cat in &g.categories {
+                let c = cat.trim();
+                if !c.is_empty() && !c.eq_ignore_ascii_case("Games") {
+                    *counts.entry(c.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut out: Vec<String> = list.into_iter().take(11).map(|(c, _)| c).collect();
+        // Ensure core Xbox categories are visible even before full catalog hydration
+        if out.is_empty() {
+            for fallback in [
+                "Action & adventure",
+                "Racing & flying",
+                "Role playing",
+                "Shooter",
+                "Sports",
+                "Strategy",
+                "Simulation",
+            ] {
+                out.push(fallback.to_string());
+            }
+        }
+        out
+    }
+
     fn handle_back_action(&mut self) -> CloudUiAction {
+        if self.filter_menu_open {
+            self.close_filter_menu();
+            return CloudUiAction::None;
+        }
         if self.search_active {
             self.set_search_active(false);
             return CloudUiAction::None;
@@ -1363,8 +1827,8 @@ impl CloudUi {
     }
 
     pub fn handle_mouse_move(&mut self, ui_x: u32, ui_y: u32) {
-        let px = ui_x.min(CLOUD_UI_W) as i32;
-        let py = ui_y.min(CLOUD_UI_H) as i32;
+        let px = ui_x.min(self.width) as i32;
+        let py = ui_y.min(self.height) as i32;
         let mut hit = None;
         for rect in self.hit_rects.iter().rev() {
             if rect.contains(px, py) {
@@ -1406,8 +1870,8 @@ impl CloudUi {
     }
 
     pub fn handle_mouse_click(&mut self, ui_x: u32, ui_y: u32) -> CloudUiAction {
-        let px = ui_x.min(CLOUD_UI_W) as i32;
-        let py = ui_y.min(CLOUD_UI_H) as i32;
+        let px = ui_x.min(self.width) as i32;
+        let py = ui_y.min(self.height) as i32;
         for rect in self.hit_rects.iter().rev() {
             if rect.contains(px, py) {
                 return match rect.target {
@@ -1420,8 +1884,37 @@ impl CloudUi {
                         CloudUiAction::LaunchRemotePlay
                     }
                     HitTarget::SearchBar => {
+                        self.filter_menu_open = false;
                         self.focus = FocusArea::SearchBar;
                         self.set_search_active(true);
+                        CloudUiAction::None
+                    }
+                    HitTarget::FilterButton => {
+                        if self.filter_menu_open {
+                            self.close_filter_menu();
+                        } else {
+                            self.open_filter_menu();
+                        }
+                        CloudUiAction::None
+                    }
+                    HitTarget::FilterBackdrop | HitTarget::FilterDone => {
+                        self.close_filter_menu();
+                        CloudUiAction::None
+                    }
+                    HitTarget::FilterSort(ord) => {
+                        self.set_sort_order(ord);
+                        CloudUiAction::None
+                    }
+                    HitTarget::FilterAccess(acc) => {
+                        self.set_access_filter(acc);
+                        CloudUiAction::None
+                    }
+                    HitTarget::FilterCategory(idx) => {
+                        self.set_category_index(idx);
+                        CloudUiAction::None
+                    }
+                    HitTarget::FilterReset => {
+                        self.reset_filters();
                         CloudUiAction::None
                     }
                     HitTarget::AlphaLetter(alpha_idx) => {
@@ -1429,7 +1922,13 @@ impl CloudUi {
                         CloudUiAction::None
                     }
                     HitTarget::ActionPlay => {
-                        if self.focus == FocusArea::SearchBar {
+                        if self.filter_menu_open {
+                            self.close_filter_menu();
+                            CloudUiAction::None
+                        } else if self.focus == FocusArea::FilterButton {
+                            self.open_filter_menu();
+                            CloudUiAction::None
+                        } else if self.focus == FocusArea::SearchBar {
                             let next = !self.search_active;
                             self.set_search_active(next);
                             if !next {
@@ -1479,10 +1978,11 @@ impl CloudUi {
                 }
             }
             CloudTab::YourGames | CloudTab::AllGames => {
-                const COLS: usize = 6;
+                let cols = self.layout.grid_cols.max(1);
                 let total = self.filtered_grid_games().len();
-                let max_row = total.saturating_sub(1) / COLS;
-                if delta_y < 0 && self.grid_scroll_row + 1 < max_row {
+                let max_row = total.saturating_sub(1) / cols;
+                let max_scroll = max_row.saturating_sub(self.layout.visible_grid_rows().saturating_sub(1));
+                if delta_y < 0 && self.grid_scroll_row < max_scroll {
                     self.grid_scroll_row += 1;
                     self.dirty = true;
                 } else if delta_y > 0 && self.grid_scroll_row > 0 {
@@ -1502,10 +2002,11 @@ impl CloudUi {
                 .position(|g| title_alpha_index(&g.title) == alpha_idx)
         };
         if let Some(idx) = target_idx {
+            let cols = self.layout.grid_cols.max(1);
             self.set_search_active(false);
             self.focus = FocusArea::Content;
             self.grid_sel = idx;
-            self.grid_scroll_row = idx / 6;
+            self.grid_scroll_row = idx / cols;
             self.dirty = true;
             self.prefetch_visible_art();
         }
@@ -1522,7 +2023,11 @@ impl CloudUi {
     fn switch_tab(&mut self, tab: CloudTab) {
         if self.tab != tab {
             self.set_search_active(false);
+            self.filter_menu_open = false;
             self.search_query.clear();
+            self.sort_order = GridSortOrder::AZ;
+            self.access_filter = GridAccessFilter::All;
+            self.category_filter = None;
             self.grid_sel = 0;
             self.grid_scroll_row = 0;
             self.grid_scroll_y = 0.0;
@@ -1537,13 +2042,13 @@ impl CloudUi {
         if self.sel_row >= self.rows.len() {
             return;
         }
-        const VISIBLE_COLS: usize = 6;
+        let visible_cols = self.layout.home_visible_cols.max(1);
         let col = self.sel_col_per_row[self.sel_row];
         let scroll = &mut self.scroll_col_per_row[self.sel_row];
         if col < *scroll {
             *scroll = col;
-        } else if col >= *scroll + VISIBLE_COLS {
-            *scroll = col + 1 - VISIBLE_COLS;
+        } else if col >= *scroll + visible_cols {
+            *scroll = col + 1 - visible_cols;
         }
     }
 
@@ -1553,19 +2058,67 @@ impl CloudUi {
             CloudTab::AllGames | CloudTab::Home => &self.all_games_alpha,
         };
         let q = self.search_query.trim().to_ascii_lowercase();
-        if !q.is_empty() {
-            base.iter()
-                .filter(|g| {
-                    g.title.to_ascii_lowercase().contains(&q)
-                        || g.publisher.to_ascii_lowercase().contains(&q)
-                        || g.categories
-                            .iter()
-                            .any(|c| c.to_ascii_lowercase().contains(&q))
-                })
-                .collect()
-        } else {
-            base.iter().collect()
+        let cat_filter = self.category_filter.as_deref();
+        let mut out: Vec<&CloudGame> = base
+            .iter()
+            .filter(|g| {
+                if !q.is_empty()
+                    && !g.title.to_ascii_lowercase().contains(&q)
+                    && !g.publisher.to_ascii_lowercase().contains(&q)
+                    && !g.categories.iter().any(|c| c.to_ascii_lowercase().contains(&q))
+                {
+                    return false;
+                }
+                match self.access_filter {
+                    GridAccessFilter::All => {}
+                    GridAccessFilter::Owned => {
+                        if !g.is_owned {
+                            return false;
+                        }
+                    }
+                    GridAccessFilter::Free => {
+                        if !g.is_free_to_play {
+                            return false;
+                        }
+                    }
+                    GridAccessFilter::GamePass => {
+                        if !g.is_gamepass {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(target_cat) = cat_filter
+                    && !g.categories.iter().any(|c| c.eq_ignore_ascii_case(target_cat))
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        match self.sort_order {
+            GridSortOrder::AZ => {} // base slices are already sorted A->Z
+            GridSortOrder::ZA => {
+                out.reverse();
+            }
+            GridSortOrder::Newest => {
+                out.sort_by(|a, b| match (&b.release_date, &a.release_date) {
+                    (Some(db), Some(da)) => db.cmp(da).then_with(|| sort_key_title(&a.title).cmp(&sort_key_title(&b.title))),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => sort_key_title(&a.title).cmp(&sort_key_title(&b.title)),
+                });
+            }
+            GridSortOrder::Oldest => {
+                out.sort_by(|a, b| match (&a.release_date, &b.release_date) {
+                    (Some(da), Some(db)) => da.cmp(db).then_with(|| sort_key_title(&a.title).cmp(&sort_key_title(&b.title))),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => sort_key_title(&a.title).cmp(&sort_key_title(&b.title)),
+                });
+            }
         }
+        out
     }
 
     fn selected_game(&self) -> Option<CloudGame> {
@@ -1619,7 +2172,7 @@ impl CloudUi {
         if let Some(sel) = self.selected_game() {
             if let Some(url) = &sel.hero_url {
                 let key = format!("hero_{}", sel.product_id);
-                self.art.request(key, url.clone(), HERO_W, HERO_H);
+                self.art.request(key, url.clone(), HERO_SRC_W, HERO_SRC_H);
             }
             self.last_hero_pid = sel.product_id.clone();
         }
@@ -1628,13 +2181,14 @@ impl CloudUi {
                 let mut missing_meta = Vec::new();
                 let r_start = self.sel_row.saturating_sub(1);
                 let r_end = (self.sel_row + 2).min(self.rows.len());
+                let fetch_cols = self.layout.home_visible_cols + 3;
                 for r_idx in r_start..r_end {
                     let start = self.scroll_col_per_row.get(r_idx).copied().unwrap_or(0);
-                    let end = (start + 8).min(self.rows[r_idx].games.len());
+                    let end = (start + fetch_cols).min(self.rows[r_idx].games.len());
                     for g in &self.rows[r_idx].games[start..end] {
                         if let Some(url) = &g.poster_url {
                             let key = format!("poster_{}", g.product_id);
-                            self.art.request(key, url.clone(), CARD_W, CARD_H);
+                            self.art.request(key, url.clone(), POSTER_SRC_W, POSTER_SRC_H);
                         } else if !g.product_id.is_empty() {
                             missing_meta.push(g.product_id.clone());
                         }
@@ -1649,19 +2203,20 @@ impl CloudUi {
                 }
             }
             CloudTab::YourGames | CloudTab::AllGames => {
+                let cols = self.layout.grid_cols.max(1);
                 let start_row = self.grid_scroll_row.saturating_sub(1);
                 let visible: Vec<(String, Option<String>)> = self
                     .filtered_grid_games()
                     .into_iter()
-                    .skip(start_row * 6)
-                    .take(30)
+                    .skip(start_row * cols)
+                    .take(cols * 5)
                     .map(|g| (g.product_id.clone(), g.poster_url.clone()))
                     .collect();
                 let mut missing_meta = Vec::new();
                 for (pid, url) in visible {
                     if let Some(u) = url {
                         let key = format!("poster_{pid}");
-                        self.art.request(key, u, CARD_W, CARD_H);
+                        self.art.request(key, u, POSTER_SRC_W, POSTER_SRC_H);
                     } else if !pid.is_empty() {
                         missing_meta.push(pid);
                     }
@@ -1677,7 +2232,7 @@ impl CloudUi {
         }
     }
 
-    /// Renders the complete 1920x1080 vector-AA Xbox Cloud Gaming dashboard into `self.rgba`.
+    /// Renders the complete fluid vector-AA Xbox Cloud Gaming dashboard into `self.rgba`.
     pub fn render(&mut self) {
         // Fast 0.2ms memcpy from pre-baked gradient background cache
         self.rgba.copy_from_slice(&self.bg_cache);
@@ -1699,6 +2254,9 @@ impl CloudUi {
         self.render_top_navbar();
         self.render_bottom_action_toolbar();
         self.render_footer_bar();
+        if self.filter_menu_open {
+            self.render_filter_popover();
+        }
         self.render_toast();
         self.dirty = false;
     }
@@ -1709,96 +2267,130 @@ impl CloudUi {
         const XBOX_GREEN: [u8; 4] = [16, 124, 16, 255];
         const GREEN_BRIGHT: [u8; 4] = [34, 178, 66, 255];
 
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
+
         // Soft top vignette behind navbar so it blends over full-bleed hero art
-        for y in 0..98i32 {
-            let t = 1.0 - (y as f32 / 98.0);
+        for y in 0..l.nav_h {
+            let t = 1.0 - (y as f32 / l.nav_h.max(1) as f32);
             let a = (t * t * 195.0).round() as u8;
-            blend_rect(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, 0, y, CLOUD_UI_W as i32, 1, [10, 12, 16, a]);
+            blend_rect(&mut self.rgba, bw, bh, 0, y, bw as i32, 1, [10, 12, 16, a]);
         }
 
-        let nav_cy = 44.0f32;
+        let nav_cy = l.nav_cy;
+        let (track_x, track_w, tabs) = self.compute_centered_tab_geometry();
+        let track_h = l.px(48.0).round().clamp(34.0, 48.0) as i32;
+        let track_y = (nav_cy - track_h as f32 * 0.5).round() as i32;
+        let track_r = track_h as f32 * 0.5;
+
+        let bump_w = l.px(46.0).round().clamp(34.0, 46.0) as i32;
+        let bump_h = l.px(28.0).round().clamp(22.0, 28.0) as i32;
+        let bump_gap = l.px(14.0).round().clamp(8.0, 14.0) as i32;
 
         // --- LEFT: Official xStream App Icon + optically vertically centered wordmark ---
-        let icon_x = MARGIN_X;
-        let icon_y = (nav_cy - 21.0).round() as i32;
+        let icon_sz = l.px(42.0).round().clamp(30.0, 42.0) as i32;
+        let icon_x = l.margin_x;
+        let icon_y = (nav_cy - icon_sz as f32 * 0.5).round() as i32;
+        let icon_r = l.px(10.0).clamp(7.0, 10.0);
         if let Some(icon) = &self.app_icon {
             draw_soft_shadow_rounded_rect(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 icon_x as f32,
                 (icon_y + 3) as f32,
-                icon.width as f32,
-                icon.height as f32,
-                10.0,
-                10.0,
+                icon_sz as f32,
+                icon_sz as f32,
+                icon_r,
+                l.px(10.0).max(6.0),
                 110,
             );
-            blit_rounded_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, icon_x, icon_y, icon, 10.0);
+            blit_rounded_aa_scaled_clipped(
+                &mut self.rgba,
+                bw,
+                bh,
+                icon_x,
+                icon_y,
+                icon_sz,
+                icon_sz,
+                icon,
+                icon_r,
+                0,
+                bh as i32,
+            );
         } else {
-            fill_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, (icon_x + 21) as f32, nav_cy, 20.0, XBOX_GREEN);
+            fill_circle_aa(&mut self.rgba, bw, bh, icon_x as f32 + icon_sz as f32 * 0.5, nav_cy, icon_sz as f32 * 0.48, XBOX_GREEN);
         }
-        self.font.draw_vcenter(
-            &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            icon_x + 56,
-            nav_cy,
-            "xStream",
-            25,
-            FontWeight::Bold,
-            WHITE,
-        );
+
+        let brand_font = l.font_px(25);
+        let brand_x = icon_x + icon_sz + l.px(14.0).round() as i32;
+        let brand_w = self.font.measure("xStream", brand_font, FontWeight::Bold);
+        let show_bumpers = (track_x - bump_w - bump_gap) > (icon_x + icon_sz + 14);
+        let left_limit = if show_bumpers {
+            track_x - bump_w - bump_gap - 14
+        } else {
+            track_x - 14
+        };
+        if brand_x + brand_w <= left_limit {
+            self.font.draw_vcenter(
+                &mut self.rgba,
+                bw,
+                bh,
+                brand_x,
+                nav_cy,
+                "xStream",
+                brand_font,
+                FontWeight::Bold,
+                WHITE,
+            );
+        }
 
         // --- CENTER: Always horizontally centered sleek glass tab switcher + LB/RB bumpers ---
-        let (track_x, track_w, tabs) = self.compute_centered_tab_geometry();
-        let track_h = 48i32;
-        let track_y = (nav_cy - track_h as f32 * 0.5).round() as i32;
-
         draw_soft_shadow_rounded_rect(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             track_x as f32,
             (track_y + 4) as f32,
             track_w as f32,
             track_h as f32,
-            24.0,
-            14.0,
+            track_r,
+            l.px(14.0).max(8.0),
             120,
         );
         fill_rounded_rect_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             track_x as f32,
             track_y as f32,
             track_w as f32,
             track_h as f32,
-            24.0,
+            track_r,
             [22, 26, 33, 218],
         );
         stroke_rounded_rect_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             track_x as f32,
             track_y as f32,
             track_w as f32,
             track_h as f32,
-            24.0,
+            track_r,
             1.2,
             [255, 255, 255, 32],
         );
 
         // LB/RB (or L1/R1) bumper badges optically centered vertically with the tab bar
-        let lb_lbl = self.controller.lb_label();
-        let rb_lbl = self.controller.rb_label();
-        let bump_w = 46i32;
-        let bump_h = 28i32;
-        let bump_y = (nav_cy - bump_h as f32 * 0.5).round() as i32;
-        self.draw_bumper_badge(track_x - bump_w - 14, bump_y, bump_w, bump_h, lb_lbl);
-        self.draw_bumper_badge(track_x + track_w + 14, bump_y, bump_w, bump_h, rb_lbl);
+        if show_bumpers {
+            let lb_lbl = self.controller.lb_label();
+            let rb_lbl = self.controller.rb_label();
+            let bump_y = (nav_cy - bump_h as f32 * 0.5).round() as i32;
+            self.draw_bumper_badge(track_x - bump_w - bump_gap, bump_y, bump_w, bump_h, lb_lbl);
+            self.draw_bumper_badge(track_x + track_w + bump_gap, bump_y, bump_w, bump_h, rb_lbl);
+        }
 
         // Smoothly sliding active tab pill
         let pill_x = if self.tab_pill_initialized {
@@ -1811,13 +2403,14 @@ impl CloudUi {
         } else {
             tabs[self.tab_index()].3 as f32
         };
-        let pill_y = (track_y + 5) as f32;
-        let pill_h = (track_h - 10) as f32;
+        let pill_inset = l.px(5.0).round().max(3.0);
+        let pill_y = track_y as f32 + pill_inset;
+        let pill_h = (track_h as f32 - pill_inset * 2.0).max(20.0);
         let topbar_on_tabs = matches!(self.focus, FocusArea::TopBar(0..=2));
         fill_pill_gradient_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             pill_x,
             pill_y,
             pill_w,
@@ -1828,8 +2421,8 @@ impl CloudUi {
         );
         stroke_rounded_rect_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             pill_x,
             pill_y,
             pill_w,
@@ -1839,6 +2432,7 @@ impl CloudUi {
             if topbar_on_tabs { [255, 255, 255, 210] } else { [255, 255, 255, 48] },
         );
 
+        let tab_font = l.font_px(19);
         for (idx, &(tab, label, tx, tw)) in tabs.iter().enumerate() {
             let active = self.tab == tab;
             let focused = self.focus == FocusArea::TopBar(idx);
@@ -1847,8 +2441,8 @@ impl CloudUi {
             if (focused || hovered) && !active {
                 fill_rounded_rect_aa(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
+                    bw,
+                    bh,
                     tx as f32,
                     pill_y,
                     tw as f32,
@@ -1859,8 +2453,8 @@ impl CloudUi {
                 if focused {
                     stroke_rounded_rect_aa(
                         &mut self.rgba,
-                        CLOUD_UI_W,
-                        CLOUD_UI_H,
+                        bw,
+                        bh,
                         tx as f32,
                         pill_y,
                         tw as f32,
@@ -1880,12 +2474,12 @@ impl CloudUi {
             let col = if active || focused || hovered { WHITE } else { MUTED };
             self.font.draw_center_xy(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 tx as f32 + tw as f32 * 0.5,
                 nav_cy,
                 label,
-                19,
+                tab_font,
                 weight,
                 col,
             );
@@ -1900,37 +2494,30 @@ impl CloudUi {
         }
 
         // --- RIGHT: Circular Xbox Gamerpic ONLY + Remote Play Icon Button ---
-        let avatar_d = 46i32;
-        let avatar_x = CLOUD_UI_W as i32 - MARGIN_X - avatar_d;
+        let avatar_d = l.px(46.0).round().clamp(34.0, 46.0) as i32;
+        let avatar_x = bw as i32 - l.margin_x - avatar_d;
         let avatar_y = (nav_cy - avatar_d as f32 * 0.5).round() as i32;
         let avatar_cx = avatar_x as f32 + avatar_d as f32 * 0.5;
         let avatar_cy = nav_cy;
+        let avatar_r = avatar_d as f32 * 0.5;
 
         draw_soft_shadow_rounded_rect(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             avatar_x as f32,
             (avatar_y + 3) as f32,
             avatar_d as f32,
             avatar_d as f32,
-            avatar_d as f32 * 0.5,
-            10.0,
+            avatar_r,
+            l.px(10.0).max(6.0),
             115,
         );
 
         if let Some(pic) = self.art.get("user_gamerpic") {
-            blit_circle_aa(
-                &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
-                avatar_cx,
-                avatar_cy,
-                avatar_d as f32 * 0.5,
-                pic,
-            );
+            blit_circle_aa(&mut self.rgba, bw, bh, avatar_cx, avatar_cy, avatar_r, pic);
         } else {
-            fill_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, avatar_cx, avatar_cy, avatar_d as f32 * 0.5, XBOX_GREEN);
+            fill_circle_aa(&mut self.rgba, bw, bh, avatar_cx, avatar_cy, avatar_r, XBOX_GREEN);
             let initial = self
                 .catalog
                 .gamertag
@@ -1941,119 +2528,120 @@ impl CloudUi {
                 .to_string();
             self.font.draw_center_xy(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 avatar_cx,
                 avatar_cy,
                 &initial,
-                20,
+                l.font_px(20),
                 FontWeight::Bold,
                 WHITE,
             );
         }
-        stroke_circle_aa(
-            &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            avatar_cx,
-            avatar_cy,
-            avatar_d as f32 * 0.5,
-            1.5,
-            [255, 255, 255, 75],
-        );
-        let dot_x = avatar_cx + 15.0;
-        let dot_y = avatar_cy + 15.0;
-        fill_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, dot_x, dot_y, 7.2, [14, 17, 22, 255]);
-        fill_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, dot_x, dot_y, 5.0, [46, 213, 95, 255]);
+        stroke_circle_aa(&mut self.rgba, bw, bh, avatar_cx, avatar_cy, avatar_r, 1.5, [255, 255, 255, 75]);
+        let dot_off = avatar_r * 0.65;
+        let dot_x = avatar_cx + dot_off;
+        let dot_y = avatar_cy + dot_off;
+        fill_circle_aa(&mut self.rgba, bw, bh, dot_x, dot_y, l.px(7.2).max(5.2), [14, 17, 22, 255]);
+        fill_circle_aa(&mut self.rgba, bw, bh, dot_x, dot_y, l.px(5.0).max(3.6), [46, 213, 95, 255]);
 
         if self.has_xbox {
             let rp_label = "Remote Play";
-            let label_w = self.font.measure(rp_label, 17, FontWeight::SemiBold);
-            let collapsed_w = 46.0f32;
-            let expanded_w = collapsed_w + label_w as f32 + 22.0;
+            let rp_font = l.font_px(17);
+            let label_w = self.font.measure(rp_label, rp_font, FontWeight::SemiBold);
+            let collapsed_w = avatar_d as f32;
+            let right_barrier = if show_bumpers {
+                (track_x + track_w + bump_gap + bump_w + 14) as f32
+            } else {
+                (track_x + track_w + 14) as f32
+            };
+            let rp_gap = l.px(16.0).clamp(10.0, 16.0);
+            let max_rp_w = ((avatar_x as f32 - rp_gap) - right_barrier).max(collapsed_w);
+            let expanded_w = (collapsed_w + label_w as f32 + l.px(22.0)).min(max_rp_w);
             let t = self.remote_expand_t.clamp(0.0, 1.0);
             let rp_w = collapsed_w + (expanded_w - collapsed_w) * t;
-            let rp_h = 46.0f32;
-            let rp_x = (avatar_x - 16) as f32 - rp_w;
+            let rp_h = collapsed_w;
+            let rp_r = rp_h * 0.5;
+            let rp_x = (avatar_x as f32 - rp_gap) - rp_w;
             let rp_y = nav_cy - rp_h * 0.5;
             let focused = self.focus == FocusArea::TopBar(3);
             let hovered = self.hover_target == Some(HitTarget::RemotePlay);
 
             draw_soft_shadow_rounded_rect(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 rp_x,
                 rp_y + 3.0,
                 rp_w,
                 rp_h,
-                23.0,
-                10.0,
+                rp_r,
+                l.px(10.0).max(6.0),
                 110,
             );
             if focused || hovered {
                 fill_pill_gradient_aa(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
+                    bw,
+                    bh,
                     rp_x,
                     rp_y,
                     rp_w,
                     rp_h,
-                    23.0,
+                    rp_r,
                     GREEN_BRIGHT,
                     XBOX_GREEN,
                 );
                 stroke_rounded_rect_aa(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
+                    bw,
+                    bh,
                     rp_x,
                     rp_y,
                     rp_w,
                     rp_h,
-                    23.0,
+                    rp_r,
                     if focused { 2.0 } else { 1.3 },
                     [255, 255, 255, if focused { 235 } else { 140 }],
                 );
             } else {
                 fill_rounded_rect_aa(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
+                    bw,
+                    bh,
                     rp_x,
                     rp_y,
                     rp_w,
                     rp_h,
-                    23.0,
+                    rp_r,
                     [26, 31, 40, 215],
                 );
                 stroke_rounded_rect_aa(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
+                    bw,
+                    bh,
                     rp_x,
                     rp_y,
                     rp_w,
                     rp_h,
-                    23.0,
+                    rp_r,
                     1.2,
                     [255, 255, 255, 38],
                 );
             }
 
-            draw_remote_play_icon_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, rp_x + 23.0, nav_cy, WHITE);
+            draw_remote_play_icon_aa(&mut self.rgba, bw, bh, rp_x + rp_r, nav_cy, WHITE);
 
-            if t > 0.15 {
+            if t > 0.15 && (expanded_w - collapsed_w) > (label_w as f32 * 0.85) {
                 let text_alpha = (((t - 0.15) / 0.85).clamp(0.0, 1.0) * 255.0).round() as u8;
                 self.font.draw_vcenter(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
-                    (rp_x + 48.0).round() as i32,
+                    bw,
+                    bh,
+                    (rp_x + collapsed_w + 2.0).round() as i32,
                     nav_cy,
                     rp_label,
-                    17,
+                    rp_font,
                     FontWeight::SemiBold,
                     [255, 255, 255, text_alpha],
                 );
@@ -2070,58 +2658,73 @@ impl CloudUi {
     }
 
     fn draw_bumper_badge(&mut self, x: i32, y: i32, w: i32, h: i32, label: &str) {
+        let bw = self.width;
+        let bh = self.height;
+        let r = self.layout.px(9.0).clamp(6.0, 9.0);
         fill_rounded_rect_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             x as f32,
             y as f32,
             w as f32,
             h as f32,
-            9.0,
+            r,
             [30, 35, 44, 208],
         );
         stroke_rounded_rect_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             x as f32,
             y as f32,
             w as f32,
             h as f32,
-            9.0,
+            r,
             1.2,
             [255, 255, 255, 58],
         );
         self.font.draw_center_xy(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             x as f32 + w as f32 * 0.5,
             y as f32 + h as f32 * 0.5,
             label,
-            14,
+            self.layout.font_px(14),
             FontWeight::Bold,
             [222, 230, 240, 240],
         );
     }
 
     fn ensure_hero_backdrop_cache(&mut self, pid_key: &str) {
-        if self.hero_cache_key == pid_key && self.hero_cache.len() == (HERO_W * HERO_H * 4) as usize {
+        let hw = self.width;
+        let hh = self.layout.hero_h;
+        let expected_len = (hw * hh * 4) as usize;
+        if self.hero_cache_key == pid_key && self.hero_cache.len() == expected_len {
             return;
         }
-        let mut buf = self.bg_cache[..(HERO_W * HERO_H * 4) as usize].to_vec();
+        let mut buf = self.bg_cache[..expected_len].to_vec();
         if let Some(art) = self.art.get(&format!("hero_{pid_key}")) {
-            blit_rect(&mut buf, HERO_W, HERO_H, 0, 0, art);
+            blit_cover_rect(&mut buf, hw, hh, art);
         } else {
-            draw_radial_glow(&mut buf, HERO_W, HERO_H, 1420.0, 200.0, 760.0, [24, 132, 48, 72]);
+            draw_radial_glow(
+                &mut buf,
+                hw,
+                hh,
+                hw as f32 * 0.74,
+                hh as f32 * 0.36,
+                (hw.max(hh) as f32 * 0.42).clamp(320.0, 760.0),
+                [24, 132, 48, 72],
+            );
         }
 
-        // Cinematic left-to-right cubic-ease vignette
-        for y in 0..HERO_H as i32 {
-            let row_off = (y as u32 * HERO_W) as usize;
-            for x in 0..1240i32 {
-                let u = 1.0 - (x as f32 / 1240.0);
+        // Cinematic left-to-right cubic-ease vignette scaled to live width
+        let vig_w = ((hw as f32) * 0.65).round() as i32;
+        for y in 0..hh as i32 {
+            let row_off = (y as u32 * hw) as usize;
+            for x in 0..vig_w.min(hw as i32) {
+                let u = 1.0 - (x as f32 / vig_w.max(1) as f32);
                 let ease = u * u * (3.0 - 2.0 * u);
                 let a = (ease * 238.0).round() as u8;
                 let idx = (row_off + x as usize) * 4;
@@ -2129,12 +2732,13 @@ impl CloudUi {
             }
         }
         // Smooth bottom-to-top merge into the main obsidian canvas
-        let fade_start = 260i32;
-        for y in fade_start..HERO_H as i32 {
-            let v = (y - fade_start) as f32 / (HERO_H as i32 - fade_start) as f32;
+        let fade_start = ((hh as f32) * 0.47).round() as i32;
+        let fade_span = (hh as i32 - fade_start).max(1) as f32;
+        for y in fade_start..hh as i32 {
+            let v = (y - fade_start) as f32 / fade_span;
             let ease = v * v;
             let a = (ease * 255.0).round() as u8;
-            blend_rect(&mut buf, HERO_W, HERO_H, 0, y, HERO_W as i32, 1, [16, 19, 24, a]);
+            blend_rect(&mut buf, hw, hh, 0, y, hw as i32, 1, [16, 19, 24, a]);
         }
 
         self.hero_cache = buf;
@@ -2145,6 +2749,10 @@ impl CloudUi {
         const WHITE: [u8; 4] = [255, 255, 255, 255];
         const MUTED: [u8; 4] = [194, 204, 216, 255];
 
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
+
         let sel = self.selected_game();
         let pid_key = sel
             .as_ref()
@@ -2153,18 +2761,18 @@ impl CloudUi {
         self.ensure_hero_backdrop_cache(pid_key);
 
         // Single fast memcpy for composited hero art + vignettes!
-        let copy_bytes = (HERO_W * HERO_H * 4) as usize;
+        let copy_bytes = (bw * l.hero_h * 4) as usize;
         self.rgba[..copy_bytes].copy_from_slice(&self.hero_cache);
 
         let Some(game) = sel else {
             self.font.draw(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
-                MARGIN_X,
-                210,
+                bw,
+                bh,
+                l.margin_x,
+                l.px(210.0).round() as i32,
                 "Xbox Cloud Gaming",
-                54,
+                l.font_px(54),
                 FontWeight::Bold,
                 WHITE,
             );
@@ -2198,66 +2806,70 @@ impl CloudUi {
                 ("GAME PASS OR OWNERSHIP REQUIRED".into(), [34, 40, 50, 215], [255, 255, 255, 48])
             };
 
-        let bw = self.font.measure(&badge_txt, 14, FontWeight::Bold) + 28;
-        let pill_y = 148.0f32;
-        let pill_h = 30.0f32;
+        let badge_font = l.font_px(14);
+        let badge_pad = l.px(14.0).round() as i32;
+        let pill_w = self.font.measure(&badge_txt, badge_font, FontWeight::Bold) + badge_pad * 2;
+        let pill_y = l.px(142.0).clamp(l.nav_h as f32 + 12.0, 148.0);
+        let pill_h = l.px(30.0).clamp(24.0, 30.0);
         fill_rounded_rect_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            MARGIN_X as f32,
+            bw,
+            bh,
+            l.margin_x as f32,
             pill_y,
-            bw as f32,
+            pill_w as f32,
             pill_h,
-            15.0,
+            pill_h * 0.5,
             badge_bg,
         );
         stroke_rounded_rect_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            MARGIN_X as f32,
+            bw,
+            bh,
+            l.margin_x as f32,
             pill_y,
-            bw as f32,
+            pill_w as f32,
             pill_h,
-            15.0,
+            pill_h * 0.5,
             1.1,
             badge_border,
         );
         self.font.draw_vcenter(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            MARGIN_X + 14,
+            bw,
+            bh,
+            l.margin_x + badge_pad,
             pill_y + pill_h * 0.5,
             &badge_txt,
-            14,
+            badge_font,
             FontWeight::Bold,
             WHITE,
         );
 
-        // Large bold title with soft shadow
+        let title_font = l.font_px(54);
+        let title_y = (pill_y + pill_h + l.px(16.0)).round() as i32;
+        let max_title_w = ((l.content_right - l.margin_x) as f32 * 0.62).clamp(320.0, 920.0) as i32;
         self.font.draw_ellipsized(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            MARGIN_X + 2,
-            198,
-            920,
+            bw,
+            bh,
+            l.margin_x + 2,
+            title_y + 2,
+            max_title_w,
             &game.title,
-            56,
+            title_font,
             FontWeight::Bold,
             [0, 0, 0, 140],
         );
         self.font.draw_ellipsized(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            MARGIN_X,
-            196,
-            920,
+            bw,
+            bh,
+            l.margin_x,
+            title_y,
+            max_title_w,
             &game.title,
-            56,
+            title_font,
             FontWeight::Bold,
             WHITE,
         );
@@ -2276,33 +2888,44 @@ impl CloudUi {
         }
         meta_parts.push(format!("Azure {}", self.catalog.region_name));
         let subtitle = meta_parts.join("   •   ");
+        let sub_font = l.font_px(19);
+        let sub_y = title_y + l.px(66.0).round() as i32;
+        let max_sub_w = ((l.content_right - l.margin_x) as f32 * 0.60).clamp(300.0, 880.0) as i32;
         self.font.draw_ellipsized(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            MARGIN_X,
-            266,
-            880,
+            bw,
+            bh,
+            l.margin_x,
+            sub_y,
+            max_sub_w,
             &subtitle,
-            19,
+            sub_font,
             FontWeight::SemiBold,
             MUTED,
         );
 
         if !game.description.is_empty() {
-            self.font.draw_wrapped(
-                &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
-                MARGIN_X,
-                308,
-                760,
-                3,
-                &game.description,
-                19,
-                FontWeight::Regular,
-                [178, 188, 200, 245],
-            );
+            let desc_y = sub_y + l.px(38.0).round() as i32;
+            let desc_font = l.font_px(19);
+            let line_h = (f32::from(desc_font) * 1.42).round() as i32;
+            let avail_desc_h = l.home_view_top - desc_y - 10;
+            let max_lines = (avail_desc_h / line_h.max(1)).clamp(0, 3) as usize;
+            if max_lines > 0 {
+                let max_desc_w = ((l.content_right - l.margin_x) as f32 * 0.54).clamp(280.0, 760.0) as i32;
+                self.font.draw_wrapped(
+                    &mut self.rgba,
+                    bw,
+                    bh,
+                    l.margin_x,
+                    desc_y,
+                    max_desc_w,
+                    max_lines,
+                    &game.description,
+                    desc_font,
+                    FontWeight::Regular,
+                    [178, 188, 200, 245],
+                );
+            }
         }
     }
 
@@ -2312,20 +2935,25 @@ impl CloudUi {
         if self.rows.is_empty() {
             return;
         }
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
         let row_count = self.rows.len();
         let scroll_y = self.home_row_scroll_y;
-        let step_x = (CARD_W as i32 + CARD_GAP) as f32;
+        let step_x = (l.card_w as i32 + l.card_gap) as f32;
+        let heading_font = l.font_px(25);
+        let row_pad_top = l.px(12.0);
 
         // Render all rows intersecting the carousel viewport so vertical transitions glide smoothly!
         for r_idx in 0..row_count {
-            let row_top = HOME_VIEW_TOP as f32 + 12.0 + (r_idx as f32) * HOME_ROW_STRIDE - scroll_y;
-            let row_bottom = row_top + HOME_ROW_STRIDE;
-            if row_bottom < HOME_VIEW_TOP as f32 - 20.0 || row_top > HOME_VIEW_BOTTOM as f32 + 20.0 {
+            let row_top = l.home_view_top as f32 + row_pad_top + (r_idx as f32) * l.home_row_stride - scroll_y;
+            let row_bottom = row_top + l.home_row_stride;
+            if row_bottom < l.home_view_top as f32 - 20.0 || row_top > l.home_view_bottom as f32 + 20.0 {
                 continue;
             }
 
             let heading_y = row_top.round() as i32;
-            let cards_y = heading_y + 50;
+            let cards_y = heading_y + l.home_heading_gap;
             let heading = self.rows[r_idx].heading.clone();
             let games = self.rows[r_idx].games.clone();
             let sel_col = self.sel_col_per_row.get(r_idx).copied().unwrap_or(0);
@@ -2333,33 +2961,33 @@ impl CloudUi {
 
             self.font.draw_clipped(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
-                MARGIN_X,
+                bw,
+                bh,
+                l.margin_x,
                 heading_y,
                 &heading,
-                25,
+                heading_font,
                 FontWeight::Bold,
                 WHITE,
-                HOME_VIEW_TOP,
-                HOME_VIEW_BOTTOM,
+                l.home_view_top,
+                l.home_view_bottom,
             );
 
             for (col, game) in games.iter().enumerate() {
-                let cx = (MARGIN_X as f32 + (col as f32) * step_x - col_scroll_px).round() as i32;
-                if cx + (CARD_W as i32) < MARGIN_X - 20 || cx > (RIGHT_RAIL_X as i32 - 44) {
+                let cx = (l.margin_x as f32 + (col as f32) * step_x - col_scroll_px).round() as i32;
+                if cx + (l.card_w as i32) < l.margin_x - 20 || cx > l.content_right + 12 {
                     continue;
                 }
                 let focused = self.focus == FocusArea::Content && r_idx == self.sel_row && col == sel_col;
                 let hovered = self.hover_target == Some(HitTarget::HomeCard { row: r_idx, col });
-                self.draw_game_card(cx, cards_y, game, focused, hovered, HOME_VIEW_TOP, HOME_VIEW_BOTTOM);
+                self.draw_game_card(cx, cards_y, game, focused, hovered, l.home_view_top, l.home_view_bottom);
 
-                if cards_y < HOME_VIEW_BOTTOM && (cards_y + CARD_H as i32) > HOME_VIEW_TOP {
+                if cards_y < l.home_view_bottom && (cards_y + l.card_h as i32) > l.home_view_top {
                     self.hit_rects.push(HitRect {
                         x: cx,
-                        y: (cards_y - 10).max(HOME_VIEW_TOP),
-                        w: CARD_W as i32,
-                        h: (cards_y + CARD_H as i32).min(HOME_VIEW_BOTTOM) - (cards_y - 10).max(HOME_VIEW_TOP),
+                        y: (cards_y - 10).max(l.home_view_top),
+                        w: l.card_w as i32,
+                        h: (cards_y + l.card_h as i32).min(l.home_view_bottom) - (cards_y - 10).max(l.home_view_top),
                         target: HitTarget::HomeCard { row: r_idx, col },
                     });
                 }
@@ -2368,31 +2996,31 @@ impl CloudUi {
 
         // Clean vertical row indicator dots on the right gutter (no `1 / 4` text!)
         if row_count > 1 {
-            let active_h = 26.0f32;
-            let dot_d = 8.0f32;
-            let gap = 14.0f32;
+            let active_h = l.px(26.0).clamp(18.0, 26.0);
+            let dot_d = l.px(8.0).clamp(6.0, 8.0);
+            let gap = l.px(14.0).clamp(10.0, 14.0);
             let total_h = active_h + (row_count as f32 - 1.0) * dot_d + (row_count as f32 - 1.0) * gap;
-            let mut y = ((HOME_VIEW_TOP + HOME_VIEW_BOTTOM) as f32 - total_h) * 0.5;
+            let mut y = ((l.home_view_top + l.home_view_bottom) as f32 - total_h) * 0.5;
             for i in 0..row_count {
                 if i == self.sel_row {
                     fill_rounded_rect_aa(
                         &mut self.rgba,
-                        CLOUD_UI_W,
-                        CLOUD_UI_H,
-                        RIGHT_RAIL_X - 4.0,
+                        bw,
+                        bh,
+                        l.right_rail_x - dot_d * 0.5,
                         y,
-                        8.0,
+                        dot_d,
                         active_h,
-                        4.0,
+                        dot_d * 0.5,
                         [46, 213, 95, 255],
                     );
                     y += active_h + gap;
                 } else {
                     fill_circle_aa(
                         &mut self.rgba,
-                        CLOUD_UI_W,
-                        CLOUD_UI_H,
-                        RIGHT_RAIL_X,
+                        bw,
+                        bh,
+                        l.right_rail_x,
                         y + dot_d * 0.5,
                         dot_d * 0.5,
                         [255, 255, 255, 82],
@@ -2408,54 +3036,72 @@ impl CloudUi {
         const MUTED: [u8; 4] = [152, 162, 176, 255];
         const GREEN_BRIGHT: [u8; 4] = [46, 213, 95, 255];
 
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
         let games: Vec<CloudGame> = self.filtered_grid_games().into_iter().cloned().collect();
 
-        // Horizontally centered selectable Search input field (present on BOTH Your Games & All Games!)
-        let sw = 720.0f32;
-        let sh = 52.0f32;
-        let sx = (CLOUD_UI_W as f32 - sw) * 0.5;
-        let sy = 104.0f32;
+        // Horizontally centered unified Search + Filter toolbar pair (scales cleanly on any width!)
+        let active_filters = self.active_filter_count();
+        let filter_label = if active_filters > 0 {
+            format!("Filter  •  {active_filters}")
+        } else {
+            "Filter".into()
+        };
+        let bar_font = l.font_px(18);
+        let fw = (self.font.measure(&filter_label, bar_font, FontWeight::SemiBold)
+            + l.px(64.0).round() as i32)
+            .max(l.px(130.0).round() as i32) as f32;
+        let gap = l.px(14.0).clamp(8.0, 14.0);
+        let max_bar_w = (l.content_right - l.margin_x).max(320) as f32;
+        let sw = (l.px(656.0)).clamp(220.0, (max_bar_w - fw - gap).max(180.0));
+        let total_bar_w = sw + gap + fw;
+        let sh = l.search_h;
+        let sr = sh * 0.5;
+        let sx = (bw as f32 - total_bar_w) * 0.5;
+        let fx = sx + sw + gap;
+        let sy = l.search_y;
         let scy = sy + sh * 0.5;
         let search_focused = self.focus == FocusArea::SearchBar;
         let search_hovered = self.hover_target == Some(HitTarget::SearchBar);
 
         draw_soft_shadow_rounded_rect(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             sx,
             sy + 4.0,
             sw,
             sh,
-            26.0,
-            14.0,
+            sr,
+            l.px(14.0).max(8.0),
             115,
         );
         if self.search_active {
             draw_glow_rounded_rect_clipped(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 sx,
                 sy,
                 sw,
                 sh,
-                26.0,
-                12.0,
+                sr,
+                l.px(12.0).max(8.0),
                 [46, 213, 95, 72],
                 0,
-                CLOUD_UI_H as i32,
+                bh as i32,
             );
         }
         fill_rounded_rect_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             sx,
             sy,
             sw,
             sh,
-            26.0,
+            sr,
             if self.search_active || search_focused {
                 [28, 34, 44, 246]
             } else if search_hovered {
@@ -2466,13 +3112,13 @@ impl CloudUi {
         );
         stroke_rounded_rect_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             sx,
             sy,
             sw,
             sh,
-            26.0,
+            sr,
             if self.search_active || search_focused { 2.0 } else { 1.2 },
             if self.search_active {
                 GREEN_BRIGHT
@@ -2486,9 +3132,9 @@ impl CloudUi {
         );
         draw_search_icon_aa(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            sx + 28.0,
+            bw,
+            bh,
+            sx + l.px(26.0).clamp(20.0, 28.0),
             scy,
             if self.search_active { GREEN_BRIGHT } else { [168, 178, 192, 255] },
         );
@@ -2498,28 +3144,41 @@ impl CloudUi {
         } else {
             format!("Search all {} cloud games...", self.all_games_alpha.len())
         };
-        let text_x = sx.round() as i32 + 54;
+        let text_x = sx.round() as i32 + l.px(52.0).round().clamp(40.0, 54.0) as i32;
+        let show_hint = !self.search_active && search_focused && sw >= 420.0;
+        let hint = "Press A / Enter to type";
+        let hint_font = l.font_px(13);
+        let hint_w = if show_hint {
+            self.font.measure(hint, hint_font, FontWeight::SemiBold) + 20
+        } else {
+            0
+        };
+        let max_text_w = ((sx + sw) as i32 - text_x - 20 - if show_hint { hint_w + 12 } else { 0 }).max(80);
+        let search_font = l.font_px(19);
+        let query_font = l.font_px(20);
         if self.search_query.is_empty() {
-            self.font.draw_vcenter(
+            self.font.draw_ellipsized_vcenter(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 text_x,
                 scy,
+                max_text_w,
                 &placeholder,
-                19,
+                search_font,
                 FontWeight::Regular,
                 MUTED,
             );
         } else {
-            self.font.draw_vcenter(
+            self.font.draw_ellipsized_vcenter(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 text_x,
                 scy,
+                max_text_w,
                 &self.search_query,
-                20,
+                query_font,
                 FontWeight::SemiBold,
                 WHITE,
             );
@@ -2528,42 +3187,42 @@ impl CloudUi {
             let qw = if self.search_query.is_empty() {
                 0
             } else {
-                self.font.measure(&self.search_query, 20, FontWeight::SemiBold) + 4
+                (self.font.measure(&self.search_query, query_font, FontWeight::SemiBold) + 4).min(max_text_w)
             };
+            let caret_h = l.px(24.0).clamp(16.0, 24.0);
             fill_rounded_rect_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 (text_x + qw) as f32,
-                scy - 12.0,
+                scy - caret_h * 0.5,
                 2.5,
-                24.0,
+                caret_h,
                 1.2,
                 GREEN_BRIGHT,
             );
-        } else if search_focused {
-            let hint = "Press A / Enter to type";
-            let hw = self.font.measure(hint, 13, FontWeight::SemiBold) + 20;
-            let hx = (sx + sw - hw as f32 - 12.0).round();
+        } else if show_hint {
+            let hx = (sx + sw - hint_w as f32 - 12.0).round();
+            let hh = l.px(26.0).clamp(20.0, 26.0);
             fill_rounded_rect_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 hx,
-                scy - 13.0,
-                hw as f32,
-                26.0,
-                13.0,
+                scy - hh * 0.5,
+                hint_w as f32,
+                hh,
+                hh * 0.5,
                 [42, 50, 64, 230],
             );
             self.font.draw_center_xy(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
-                hx + hw as f32 * 0.5,
+                bw,
+                bh,
+                hx + hint_w as f32 * 0.5,
                 scy,
                 hint,
-                13,
+                hint_font,
                 FontWeight::SemiBold,
                 [216, 224, 236, 255],
             );
@@ -2577,16 +3236,134 @@ impl CloudUi {
             target: HitTarget::SearchBar,
         });
 
-        // Draw vertical A-Z index rail on the right side!
-        let mut present_letters = [false; 27];
-        for g in &games {
-            present_letters[title_alpha_index(&g.title)] = true;
+        // Filter & Sort pill button right next to Search input
+        let filter_focused = self.focus == FocusArea::FilterButton || self.filter_menu_open;
+        let filter_hovered = self.hover_target == Some(HitTarget::FilterButton);
+        draw_soft_shadow_rounded_rect(
+            &mut self.rgba,
+            bw,
+            bh,
+            fx,
+            sy + 4.0,
+            fw,
+            sh,
+            sr,
+            l.px(14.0).max(8.0),
+            115,
+        );
+        if active_filters > 0 || self.filter_menu_open {
+            fill_pill_gradient_aa(
+                &mut self.rgba,
+                bw,
+                bh,
+                fx,
+                sy,
+                fw,
+                sh,
+                sr,
+                [30, 168, 60, 245],
+                [16, 122, 26, 245],
+            );
+        } else {
+            fill_rounded_rect_aa(
+                &mut self.rgba,
+                bw,
+                bh,
+                fx,
+                sy,
+                fw,
+                sh,
+                sr,
+                if filter_focused || filter_hovered {
+                    [34, 41, 52, 244]
+                } else {
+                    [21, 25, 33, 224]
+                },
+            );
         }
-        let active_letter = games
-            .get(self.grid_sel)
-            .or_else(|| games.first())
-            .map(|g| title_alpha_index(&g.title));
-        self.render_alpha_rail(&present_letters, active_letter);
+        stroke_rounded_rect_aa(
+            &mut self.rgba,
+            bw,
+            bh,
+            fx,
+            sy,
+            fw,
+            sh,
+            sr,
+            if filter_focused { 2.0 } else { 1.2 },
+            if filter_focused {
+                WHITE
+            } else if active_filters > 0 {
+                [134, 239, 172, 165]
+            } else if filter_hovered {
+                [255, 255, 255, 95]
+            } else {
+                [255, 255, 255, 38]
+            },
+        );
+        draw_filter_icon_aa(&mut self.rgba, bw, bh, fx + l.px(26.0).clamp(20.0, 28.0), scy, WHITE);
+        self.font.draw_vcenter(
+            &mut self.rgba,
+            bw,
+            bh,
+            (fx + l.px(44.0).clamp(34.0, 46.0)).round() as i32,
+            scy,
+            &filter_label,
+            bar_font,
+            FontWeight::SemiBold,
+            WHITE,
+        );
+        self.hit_rects.push(HitRect {
+            x: fx.floor() as i32,
+            y: sy.floor() as i32,
+            w: fw.ceil() as i32,
+            h: sh.ceil() as i32,
+            target: HitTarget::FilterButton,
+        });
+
+        // Draw vertical right-side rail (# A-Z for A->Z, Z-A # for Z->A, or active release year for date sort)
+        match self.sort_order {
+            GridSortOrder::AZ | GridSortOrder::ZA => {
+                let mut present_letters = [false; 27];
+                for g in &games {
+                    present_letters[title_alpha_index(&g.title)] = true;
+                }
+                let active_letter = games
+                    .get(self.grid_sel)
+                    .or_else(|| games.first())
+                    .map(|g| title_alpha_index(&g.title));
+                self.render_alpha_rail(
+                    &present_letters,
+                    active_letter,
+                    self.sort_order == GridSortOrder::ZA,
+                );
+            }
+            GridSortOrder::Newest | GridSortOrder::Oldest => {
+                if let Some(year) = games
+                    .get(self.grid_sel)
+                    .or_else(|| games.first())
+                    .and_then(|g| g.release_date.as_deref())
+                    .and_then(|d| d.get(..4))
+                {
+                    let pw = l.px(54.0).clamp(42.0, 56.0);
+                    let ph = l.px(28.0).clamp(22.0, 30.0);
+                    let px = (l.right_rail_x - pw * 0.5).min(bw as f32 - pw - 4.0);
+                    let py = ((l.grid_top + l.grid_view_bottom) as f32 - ph) * 0.5;
+                    fill_rounded_rect_aa(&mut self.rgba, bw, bh, px, py, pw, ph, ph * 0.5, [46, 213, 95, 240]);
+                    self.font.draw_center_xy(
+                        &mut self.rgba,
+                        bw,
+                        bh,
+                        px + pw * 0.5,
+                        py + ph * 0.5,
+                        year,
+                        l.font_px(14),
+                        FontWeight::Bold,
+                        [12, 16, 20, 255],
+                    );
+                }
+            }
+        }
 
         if games.is_empty() {
             let empty_msg = if !self.search_query.is_empty() {
@@ -2598,50 +3375,54 @@ impl CloudUi {
             };
             self.font.draw_center_xy(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
-                CLOUD_UI_W as f32 * 0.5,
-                (GRID_TOP + 160) as f32,
+                bw,
+                bh,
+                bw as f32 * 0.5,
+                (l.grid_top as f32 + (l.grid_view_bottom - l.grid_top) as f32 * 0.32).round(),
                 empty_msg,
-                22,
+                l.font_px(22),
                 FontWeight::Regular,
                 MUTED,
             );
             return;
         }
 
-        const COLS: usize = 6;
-        let step_x = CARD_W as i32 + CARD_GAP;
+        let cols = l.grid_cols.max(1);
+        let step_x = l.card_w as i32 + l.card_gap;
         let scroll_y = self.grid_scroll_y;
-        let clip_top = GRID_TOP - 14;
-        let total_rows = games.len().div_ceil(COLS);
+        let clip_top = l.grid_top - l.px(14.0).round() as i32;
+        let total_rows = games.len().div_ceil(cols);
 
-        let first_vis_row = ((scroll_y - GRID_ROW_STRIDE) / GRID_ROW_STRIDE).floor().max(0.0) as usize;
-        let last_vis_row =
-            (((scroll_y + (GRID_VIEW_BOTTOM - GRID_TOP) as f32) / GRID_ROW_STRIDE).ceil() as usize + 1)
-                .min(total_rows);
+        let first_vis_row = ((scroll_y - l.grid_row_stride) / l.grid_row_stride.max(1.0))
+            .floor()
+            .max(0.0) as usize;
+        let last_vis_row = (((scroll_y + (l.grid_view_bottom - l.grid_top) as f32)
+            / l.grid_row_stride.max(1.0))
+        .ceil() as usize
+            + 1)
+            .min(total_rows);
 
         for r in first_vis_row..last_vis_row {
-            let cy = (GRID_TOP as f32 + (r as f32) * GRID_ROW_STRIDE - scroll_y).round() as i32;
-            if (cy + CARD_H as i32) < clip_top || cy > GRID_VIEW_BOTTOM + 16 {
+            let cy = (l.grid_top as f32 + (r as f32) * l.grid_row_stride - scroll_y).round() as i32;
+            if (cy + l.card_h as i32) < clip_top || cy > l.grid_view_bottom + 16 {
                 continue;
             }
-            for c in 0..COLS {
-                let idx = r * COLS + c;
+            for c in 0..cols {
+                let idx = r * cols + c;
                 let Some(game) = games.get(idx) else {
                     break;
                 };
-                let cx = MARGIN_X + (c as i32) * step_x;
+                let cx = l.margin_x + (c as i32) * step_x;
                 let focused = self.focus == FocusArea::Content && idx == self.grid_sel;
                 let hovered = self.hover_target == Some(HitTarget::GridCard { index: idx });
-                self.draw_game_card(cx, cy, game, focused, hovered, clip_top, GRID_VIEW_BOTTOM);
+                self.draw_game_card(cx, cy, game, focused, hovered, clip_top, l.grid_view_bottom);
 
-                if cy < GRID_VIEW_BOTTOM && (cy + CARD_H as i32) > clip_top {
+                if cy < l.grid_view_bottom && (cy + l.card_h as i32) > clip_top {
                     self.hit_rects.push(HitRect {
                         x: cx,
                         y: (cy - 10).max(clip_top),
-                        w: CARD_W as i32,
-                        h: (cy + CARD_H as i32).min(GRID_VIEW_BOTTOM) - (cy - 10).max(clip_top),
+                        w: l.card_w as i32,
+                        h: (cy + l.card_h as i32).min(l.grid_view_bottom) - (cy - 10).max(clip_top),
                         target: HitTarget::GridCard { index: idx },
                     });
                 }
@@ -2649,50 +3430,43 @@ impl CloudUi {
         }
     }
 
-    /// Renders the vertical `# A..Z` index rail on the right edge of Your Games & All Games.
-    fn render_alpha_rail(&mut self, present: &[bool; 27], active: Option<usize>) {
-        let rail_top = 188.0f32;
-        let rail_bottom = 924.0f32;
+    /// Renders the vertical `# A..Z` (or `Z..A #`) index rail on the right edge of Your Games & All Games.
+    fn render_alpha_rail(&mut self, present: &[bool; 27], active: Option<usize>, reversed: bool) {
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
+        let rail_top = l.grid_top as f32 + 4.0;
+        let rail_bottom = (l.grid_view_bottom as f32 - 14.0).max(rail_top + 260.0);
         let step = (rail_bottom - rail_top) / 26.0;
+        let active_r = (step * 0.44).clamp(8.5, 12.5);
+        let hover_r = (step * 0.40).clamp(8.0, 11.5);
+        let font_active = ((step * 0.52).round() as u16).clamp(10, 14);
+        let font_idle = ((step * 0.48).round() as u16).clamp(10, 13);
 
-        for (idx, &lbl) in ALPHA_LABELS.iter().enumerate() {
-            let cy = rail_top + (idx as f32) * step;
+        for slot in 0..27 {
+            let idx = if reversed { 26 - slot } else { slot };
+            let lbl = ALPHA_LABELS[idx];
+            let cy = rail_top + (slot as f32) * step;
             let is_active = active == Some(idx);
             let is_hovered = self.hover_target == Some(HitTarget::AlphaLetter(idx));
             let has_games = present[idx];
 
             if is_active {
-                fill_circle_aa(
-                    &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
-                    RIGHT_RAIL_X,
-                    cy,
-                    12.5,
-                    [46, 213, 95, 255],
-                );
+                fill_circle_aa(&mut self.rgba, bw, bh, l.right_rail_x, cy, active_r, [46, 213, 95, 255]);
                 self.font.draw_center_xy(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
-                    RIGHT_RAIL_X,
+                    bw,
+                    bh,
+                    l.right_rail_x,
                     cy,
                     lbl,
-                    14,
+                    font_active,
                     FontWeight::Bold,
                     [12, 16, 20, 255],
                 );
             } else {
                 if is_hovered && has_games {
-                    fill_circle_aa(
-                        &mut self.rgba,
-                        CLOUD_UI_W,
-                        CLOUD_UI_H,
-                        RIGHT_RAIL_X,
-                        cy,
-                        11.5,
-                        [255, 255, 255, 34],
-                    );
+                    fill_circle_aa(&mut self.rgba, bw, bh, l.right_rail_x, cy, hover_r, [255, 255, 255, 34]);
                 }
                 let col = if is_hovered && has_games {
                     [255, 255, 255, 255]
@@ -2703,12 +3477,12 @@ impl CloudUi {
                 };
                 self.font.draw_center_xy(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
-                    RIGHT_RAIL_X,
+                    bw,
+                    bh,
+                    l.right_rail_x,
                     cy,
                     lbl,
-                    13,
+                    font_idle,
                     if has_games { FontWeight::SemiBold } else { FontWeight::Regular },
                     col,
                 );
@@ -2716,14 +3490,380 @@ impl CloudUi {
 
             if has_games {
                 self.hit_rects.push(HitRect {
-                    x: (RIGHT_RAIL_X - 18.0) as i32,
+                    x: (l.right_rail_x - 18.0) as i32,
                     y: (cy - step * 0.5).floor() as i32,
                     w: 36,
-                    h: step.ceil() as i32,
+                    h: step.ceil().max(12.0) as i32,
                     target: HitTarget::AlphaLetter(idx),
                 });
             }
         }
+    }
+
+    /// Renders the modern frosted-glass Sort & Filter popover overlay (mouse + controller, fluid!).
+    fn render_filter_popover(&mut self) {
+        const WHITE: [u8; 4] = [255, 255, 255, 255];
+        const MUTED: [u8; 4] = [148, 158, 174, 255];
+
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
+
+        // Subtle dark backdrop scrim (clicking outside closes the popover)
+        blend_rect(&mut self.rgba, bw, bh, 0, 0, bw as i32, bh as i32, [6, 8, 12, 148]);
+        self.hit_rects.clear();
+        self.hit_rects.push(HitRect {
+            x: 0,
+            y: 0,
+            w: bw as i32,
+            h: bh as i32,
+            target: HitTarget::FilterBackdrop,
+        });
+
+        let cats = self.available_categories();
+        let panel_w = l.px(940.0).clamp(520.0, (bw as f32 - 48.0).max(360.0));
+        let panel_h = l.px(540.0).clamp(390.0, (bh as f32 - 80.0).max(320.0));
+        let px = (bw as f32 - panel_w) * 0.5;
+        let py = ((bh as f32 - panel_h) * 0.44).max(l.nav_h as f32 * 0.65);
+        let pr = l.px(24.0).clamp(16.0, 24.0);
+
+        draw_soft_shadow_rounded_rect(&mut self.rgba, bw, bh, px, py + 10.0, panel_w, panel_h, pr, l.px(26.0).max(16.0), 210);
+        fill_rounded_rect_aa(&mut self.rgba, bw, bh, px, py, panel_w, panel_h, pr, [20, 24, 32, 248]);
+        stroke_rounded_rect_aa(&mut self.rgba, bw, bh, px, py, panel_w, panel_h, pr, 1.4, [255, 255, 255, 44]);
+
+        let pad = l.px(36.0).clamp(20.0, 36.0);
+        let inner_x = px + pad;
+        let inner_max_x = px + panel_w - pad;
+
+        // Popover header
+        self.font.draw_vcenter(
+            &mut self.rgba,
+            bw,
+            bh,
+            inner_x as i32,
+            py + l.px(36.0).clamp(26.0, 38.0),
+            "Sort & Filter",
+            l.font_px(24),
+            FontWeight::Bold,
+            WHITE,
+        );
+        fill_rect(
+            &mut self.rgba,
+            bw,
+            bh,
+            inner_x as i32,
+            (py + l.px(64.0).clamp(48.0, 66.0)) as i32,
+            (panel_w - pad * 2.0) as i32,
+            1,
+            [255, 255, 255, 20],
+        );
+
+        let focus_pos = match self.focus {
+            FocusArea::FilterMenu { section, item } => Some((section, item)),
+            _ => None,
+        };
+
+        let sec_font = l.font_px(13);
+        let chip_font = l.font_px(16);
+        let cat_font = l.font_px(15);
+        let chip_h = l.px(38.0).clamp(30.0, 38.0);
+        let cat_h = l.px(36.0).clamp(28.0, 36.0);
+        let chip_gap = l.px(10.0).clamp(7.0, 12.0);
+        let row_advance = chip_h + l.px(10.0).clamp(6.0, 10.0);
+        let sec_label_gap = l.px(32.0).clamp(24.0, 34.0);
+        let sec_gap = l.px(52.0).clamp(36.0, 56.0);
+        let foot_h = l.px(42.0).clamp(34.0, 42.0);
+        let foot_y = py + panel_h - foot_h - l.px(24.0).clamp(16.0, 26.0);
+
+        // --- Section 0: SORT BY ---
+        let mut cy = py + l.px(90.0).clamp(68.0, 94.0);
+        self.font.draw_vcenter(&mut self.rgba, bw, bh, inner_x as i32, cy, "SORT BY", sec_font, FontWeight::Bold, MUTED);
+        cy += sec_label_gap;
+        let mut cx = inner_x;
+        for (i, &ord) in GridSortOrder::ALL.iter().enumerate() {
+            let lbl = ord.label();
+            let cw = (self.font.measure(lbl, chip_font, FontWeight::SemiBold) + l.px(32.0).round() as i32) as f32;
+            if cx + cw > inner_max_x && cx > inner_x {
+                cx = inner_x;
+                cy += row_advance;
+            }
+            let selected = self.sort_order == ord;
+            let focused = focus_pos == Some((0, i));
+            let hovered = self.hover_target == Some(HitTarget::FilterSort(ord));
+            self.draw_filter_chip(cx, cy - chip_h * 0.5, cw, chip_h, lbl, selected, focused, hovered);
+            self.hit_rects.push(HitRect {
+                x: cx.floor() as i32,
+                y: (cy - chip_h * 0.5).floor() as i32,
+                w: cw.ceil() as i32,
+                h: chip_h.ceil() as i32,
+                target: HitTarget::FilterSort(ord),
+            });
+            cx += cw + chip_gap;
+        }
+
+        // --- Section 1: ACCESS / AVAILABILITY ---
+        cy += sec_gap;
+        self.font.draw_vcenter(&mut self.rgba, bw, bh, inner_x as i32, cy, "ACCESS", sec_font, FontWeight::Bold, MUTED);
+        cy += sec_label_gap;
+        cx = inner_x;
+        for (i, &acc) in GridAccessFilter::ALL.iter().enumerate() {
+            let lbl = acc.label();
+            let cw = (self.font.measure(lbl, chip_font, FontWeight::SemiBold) + l.px(34.0).round() as i32)
+                .max(l.px(92.0).round() as i32) as f32;
+            if cx + cw > inner_max_x && cx > inner_x {
+                cx = inner_x;
+                cy += row_advance;
+            }
+            let selected = self.access_filter == acc;
+            let focused = focus_pos == Some((1, i));
+            let hovered = self.hover_target == Some(HitTarget::FilterAccess(acc));
+            self.draw_filter_chip(cx, cy - chip_h * 0.5, cw, chip_h, lbl, selected, focused, hovered);
+            self.hit_rects.push(HitRect {
+                x: cx.floor() as i32,
+                y: (cy - chip_h * 0.5).floor() as i32,
+                w: cw.ceil() as i32,
+                h: chip_h.ceil() as i32,
+                target: HitTarget::FilterAccess(acc),
+            });
+            cx += cw + chip_gap;
+        }
+
+        // --- Section 2: CATEGORY (Microsoft Store Genres, auto-wrapping cleanly!) ---
+        cy += sec_gap;
+        self.font.draw_vcenter(&mut self.rgba, bw, bh, inner_x as i32, cy, "CATEGORY", sec_font, FontWeight::Bold, MUTED);
+        cy += sec_label_gap;
+        cx = inner_x;
+        let all_cat_items: Vec<(usize, String)> = std::iter::once((0usize, "All Categories".to_string()))
+            .chain(cats.iter().enumerate().map(|(i, c)| (i + 1, c.clone())))
+            .collect();
+        let cat_row_advance = cat_h + l.px(9.0).clamp(6.0, 10.0);
+        for (idx, lbl) in &all_cat_items {
+            let cw = (self.font.measure(lbl, cat_font, FontWeight::SemiBold) + l.px(28.0).round() as i32) as f32;
+            if cx + cw > inner_max_x && cx > inner_x {
+                cx = inner_x;
+                cy += cat_row_advance;
+            }
+            if cy + cat_h * 0.5 > foot_y - 22.0 {
+                break;
+            }
+            let selected = if *idx == 0 {
+                self.category_filter.is_none()
+            } else {
+                self.category_filter.as_deref() == Some(lbl.as_str())
+            };
+            let focused = focus_pos == Some((2, *idx));
+            let hovered = self.hover_target == Some(HitTarget::FilterCategory(*idx));
+            self.draw_filter_chip(cx, cy - cat_h * 0.5, cw, cat_h, lbl, selected, focused, hovered);
+            self.hit_rects.push(HitRect {
+                x: cx.floor() as i32,
+                y: (cy - cat_h * 0.5).floor() as i32,
+                w: cw.ceil() as i32,
+                h: cat_h.ceil() as i32,
+                target: HitTarget::FilterCategory(*idx),
+            });
+            cx += cw + chip_gap;
+        }
+
+        // --- Section 3: Footer buttons (Reset Filters + Done) ---
+        fill_rect(
+            &mut self.rgba,
+            bw,
+            bh,
+            inner_x as i32,
+            (foot_y - 14.0) as i32,
+            (panel_w - pad * 2.0) as i32,
+            1,
+            [255, 255, 255, 20],
+        );
+
+        let reset_w = l.px(164.0).clamp(126.0, 166.0);
+        let done_w = l.px(132.0).clamp(100.0, 136.0);
+        let btn_r = foot_h * 0.5;
+        let done_x = inner_max_x - done_w;
+        let reset_x = done_x - reset_w - l.px(14.0).clamp(8.0, 14.0);
+        let reset_focused = focus_pos == Some((3, 0));
+        let reset_hovered = self.hover_target == Some(HitTarget::FilterReset);
+        let done_focused = focus_pos == Some((3, 1));
+        let done_hovered = self.hover_target == Some(HitTarget::FilterDone);
+
+        // Reset button
+        fill_rounded_rect_aa(
+            &mut self.rgba,
+            bw,
+            bh,
+            reset_x,
+            foot_y,
+            reset_w,
+            foot_h,
+            btn_r,
+            if reset_focused || reset_hovered { [46, 54, 68, 245] } else { [32, 38, 48, 235] },
+        );
+        stroke_rounded_rect_aa(
+            &mut self.rgba,
+            bw,
+            bh,
+            reset_x,
+            foot_y,
+            reset_w,
+            foot_h,
+            btn_r,
+            if reset_focused { 2.0 } else { 1.2 },
+            if reset_focused { WHITE } else { [255, 255, 255, 48] },
+        );
+        self.font.draw_center_xy(
+            &mut self.rgba,
+            bw,
+            bh,
+            reset_x + reset_w * 0.5,
+            foot_y + foot_h * 0.5,
+            "Reset Filters",
+            l.font_px(16),
+            FontWeight::SemiBold,
+            [225, 232, 242, 255],
+        );
+        self.hit_rects.push(HitRect {
+            x: reset_x.floor() as i32,
+            y: foot_y.floor() as i32,
+            w: reset_w.ceil() as i32,
+            h: foot_h.ceil() as i32,
+            target: HitTarget::FilterReset,
+        });
+
+        // Done button
+        fill_pill_gradient_aa(
+            &mut self.rgba,
+            bw,
+            bh,
+            done_x,
+            foot_y,
+            done_w,
+            foot_h,
+            btn_r,
+            if done_focused || done_hovered { [40, 192, 74, 255] } else { [24, 154, 46, 255] },
+            if done_focused || done_hovered { [20, 146, 40, 255] } else { [16, 118, 24, 255] },
+        );
+        stroke_rounded_rect_aa(
+            &mut self.rgba,
+            bw,
+            bh,
+            done_x,
+            foot_y,
+            done_w,
+            foot_h,
+            btn_r,
+            if done_focused { 2.0 } else { 1.2 },
+            if done_focused { WHITE } else { [134, 239, 172, 130] },
+        );
+        self.font.draw_center_xy(
+            &mut self.rgba,
+            bw,
+            bh,
+            done_x + done_w * 0.5,
+            foot_y + foot_h * 0.5,
+            "Done",
+            l.font_px(17),
+            FontWeight::Bold,
+            WHITE,
+        );
+        self.hit_rects.push(HitRect {
+            x: done_x.floor() as i32,
+            y: foot_y.floor() as i32,
+            w: done_w.ceil() as i32,
+            h: foot_h.ceil() as i32,
+            target: HitTarget::FilterDone,
+        });
+
+        // Hint text on bottom-left of popover if room permits
+        let hint_txt = "D-Pad to choose  •  A to apply  •  B / Esc to close";
+        let hint_max_w = (reset_x - inner_x - 16.0) as i32;
+        if hint_max_w >= 140 {
+            self.font.draw_ellipsized_vcenter(
+                &mut self.rgba,
+                bw,
+                bh,
+                inner_x as i32,
+                foot_y + foot_h * 0.5,
+                hint_max_w,
+                hint_txt,
+                l.font_px(14),
+                FontWeight::Regular,
+                MUTED,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_filter_chip(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        selected: bool,
+        focused: bool,
+        hovered: bool,
+    ) {
+        let bw = self.width;
+        let bh = self.height;
+        let r = h * 0.5;
+        if selected {
+            fill_pill_gradient_aa(
+                &mut self.rgba,
+                bw,
+                bh,
+                x,
+                y,
+                w,
+                h,
+                r,
+                [32, 174, 64, 255],
+                [16, 124, 26, 255],
+            );
+        } else {
+            fill_rounded_rect_aa(
+                &mut self.rgba,
+                bw,
+                bh,
+                x,
+                y,
+                w,
+                h,
+                r,
+                if focused || hovered { [44, 52, 66, 242] } else { [30, 36, 46, 232] },
+            );
+        }
+        stroke_rounded_rect_aa(
+            &mut self.rgba,
+            bw,
+            bh,
+            x,
+            y,
+            w,
+            h,
+            r,
+            if focused { 2.0 } else { 1.1 },
+            if focused {
+                [255, 255, 255, 245]
+            } else if selected {
+                [134, 239, 172, 155]
+            } else if hovered {
+                [255, 255, 255, 95]
+            } else {
+                [255, 255, 255, 34]
+            },
+        );
+        self.font.draw_center_xy(
+            &mut self.rgba,
+            bw,
+            bh,
+            x + w * 0.5,
+            y + h * 0.5,
+            label,
+            self.layout.font_px(15),
+            if selected || focused { FontWeight::Bold } else { FontWeight::SemiBold },
+            if selected || focused || hovered { [255, 255, 255, 255] } else { [196, 206, 220, 255] },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2740,29 +3880,33 @@ impl CloudUi {
         const WHITE: [u8; 4] = [255, 255, 255, 255];
         const GREEN_BRIGHT: [u8; 4] = [46, 213, 95, 255];
 
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
+
         let lift = if focused {
-            10
+            l.px(10.0).round().max(6.0) as i32
         } else if hovered {
-            4
+            l.px(4.0).round().max(3.0) as i32
         } else {
             0
         };
         let cy = y - lift;
-        let w = CARD_W as i32;
-        let h = CARD_H as i32;
-        let radius = 14.0f32;
+        let w = l.card_w as i32;
+        let h = l.card_h as i32;
+        let radius = l.px(14.0).clamp(10.0, 14.0);
 
         // Soft Gaussian drop shadow (clipped cleanly to viewport)
         draw_soft_shadow_rounded_rect_clipped(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             x as f32,
-            (cy + if focused { 13 } else { 7 }) as f32,
+            (cy + if focused { l.px(13.0).round() as i32 } else { l.px(7.0).round() as i32 }) as f32,
             w as f32,
             h as f32,
             radius,
-            if focused { 20.0 } else { 13.0 },
+            if focused { l.px(20.0).max(12.0) } else { l.px(13.0).max(8.0) },
             if focused { 165 } else { 112 },
             clip_y0,
             clip_y1,
@@ -2771,29 +3915,41 @@ impl CloudUi {
         if focused {
             draw_glow_rounded_rect_clipped(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 x as f32,
                 cy as f32,
                 w as f32,
                 h as f32,
                 radius,
-                14.0,
+                l.px(14.0).max(9.0),
                 [42, 206, 86, 82],
                 clip_y0,
                 clip_y1,
             );
         }
 
-        // Cover art with true SDF sub-pixel AA corners, clipped to viewport
+        // Cover art with true SDF sub-pixel AA corners & smooth bilinear scaling, clipped to viewport
         let key = format!("poster_{}", game.product_id);
         if let Some(art) = self.art.get(&key) {
-            blit_rounded_aa_clipped(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, x, cy, art, radius, clip_y0, clip_y1);
+            blit_rounded_aa_scaled_clipped(
+                &mut self.rgba,
+                bw,
+                bh,
+                x,
+                cy,
+                w,
+                h,
+                art,
+                radius,
+                clip_y0,
+                clip_y1,
+            );
         } else {
             fill_pill_gradient_aa_clipped(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 x as f32,
                 cy as f32,
                 w as f32,
@@ -2806,33 +3962,34 @@ impl CloudUi {
             );
             let ecx = x as f32 + w as f32 * 0.5;
             let ecy = cy as f32 + h as f32 * 0.45;
-            if ecy - 32.0 >= clip_y0 as f32 && ecy + 32.0 <= clip_y1 as f32 {
-                fill_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, ecx, ecy, 30.0, [40, 48, 60, 255]);
-                fill_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, ecx, ecy, 19.0, [24, 112, 44, 185]);
+            let r_outer = (w as f32 * 0.115).clamp(18.0, 30.0);
+            if ecy - r_outer >= clip_y0 as f32 && ecy + r_outer <= clip_y1 as f32 {
+                fill_circle_aa(&mut self.rgba, bw, bh, ecx, ecy, r_outer, [40, 48, 60, 255]);
+                fill_circle_aa(&mut self.rgba, bw, bh, ecx, ecy, r_outer * 0.63, [24, 112, 44, 185]);
             }
         }
 
         // Smooth bottom gradient scrim masked cleanly inside the AA rounded card shape
-        let scrim_h = 98i32;
+        let scrim_h = ((h as f32) * 0.28).round().clamp(58.0, 102.0) as i32;
         let scrim_top = cy + h - scrim_h;
         let half_w = w as f32 * 0.5;
         let half_h = h as f32 * 0.5;
         let cx_f = x as f32 + half_w;
         let cy_f = cy as f32 + half_h;
         let y_min = clip_y0.max(0);
-        let y_max = clip_y1.min(CLOUD_UI_H as i32);
+        let y_max = clip_y1.min(bh as i32);
         for dy in 0..scrim_h {
             let py = scrim_top + dy;
             if py < y_min || py >= y_max {
                 continue;
             }
-            let t = dy as f32 / scrim_h as f32;
+            let t = dy as f32 / scrim_h.max(1) as f32;
             let base_a = t * t * 232.0;
-            let row_off = (py as u32 * CLOUD_UI_W) as usize;
+            let row_off = (py as u32 * bw) as usize;
             let in_round_zone = py >= cy + h - (radius.ceil() as i32) - 2;
             for dx in 0..w {
                 let px = x + dx;
-                if px < 0 || px >= CLOUD_UI_W as i32 {
+                if px < 0 || px >= bw as i32 {
                     continue;
                 }
                 let a = if in_round_zone {
@@ -2871,22 +4028,25 @@ impl CloudUi {
         } else {
             ("GAME PASS".into(), [20, 24, 32, 195])
         };
-        let bw = self.font.measure(&badge, 12, FontWeight::Bold) + 18;
-        let bx = (x + 12) as f32;
-        let by = (cy + 12) as f32;
-        let bh = 24.0f32;
-        if by + bh > clip_y0 as f32 && by < clip_y1 as f32 {
-            fill_rounded_rect_aa_clipped(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, bx, by, bw as f32, bh, 12.0, badge_bg, clip_y0, clip_y1);
-            let cap = self.font.cap_height(12, FontWeight::Bold);
-            let b_base = (by + bh * 0.5 + cap * 0.5).round() as i32;
+        let badge_font = l.font_px(12).clamp(10, 12);
+        let b_pad = l.px(9.0).round().clamp(6.0, 9.0) as i32;
+        let b_inset = l.px(12.0).round().clamp(8.0, 12.0) as i32;
+        let badge_w = (self.font.measure(&badge, badge_font, FontWeight::Bold) + b_pad * 2).min(w - b_inset * 2);
+        let bx = (x + b_inset) as f32;
+        let by = (cy + b_inset) as f32;
+        let badge_h = l.px(24.0).clamp(19.0, 24.0);
+        if by + badge_h > clip_y0 as f32 && by < clip_y1 as f32 && badge_w > 16 {
+            fill_rounded_rect_aa_clipped(&mut self.rgba, bw, bh, bx, by, badge_w as f32, badge_h, badge_h * 0.5, badge_bg, clip_y0, clip_y1);
+            let cap = self.font.cap_height(badge_font, FontWeight::Bold);
+            let b_base = (by + badge_h * 0.5 + cap * 0.5).round() as i32;
             self.font.draw_at_baseline_clipped(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
-                x + 21,
+                bw,
+                bh,
+                x + b_inset + b_pad,
                 b_base,
                 &badge,
-                12,
+                badge_font,
                 FontWeight::Bold,
                 WHITE,
                 clip_y0,
@@ -2895,15 +4055,18 @@ impl CloudUi {
         }
 
         // Single clean title caption at bottom of card
+        let title_font = ((f32::from(w as u16) / 260.0) * 18.0).round().clamp(13.0, 18.0) as u16;
+        let title_pad = l.px(15.0).round().clamp(10.0, 16.0) as i32;
+        let title_bottom = l.px(32.0).round().clamp(22.0, 34.0) as i32;
         self.font.draw_ellipsized_clipped(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            x + 16,
-            cy + h - 34,
-            w - 32,
+            bw,
+            bh,
+            x + title_pad,
+            cy + h - title_bottom,
+            (w - title_pad * 2).max(40),
             &game.title,
-            18,
+            title_font,
             if focused { FontWeight::Bold } else { FontWeight::SemiBold },
             WHITE,
             clip_y0,
@@ -2914,8 +4077,8 @@ impl CloudUi {
         if focused {
             stroke_rounded_rect_aa_clipped(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 x as f32 - 3.0,
                 cy as f32 - 3.0,
                 w as f32 + 6.0,
@@ -2928,8 +4091,8 @@ impl CloudUi {
             );
             stroke_rounded_rect_aa_clipped(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 x as f32 - 0.5,
                 cy as f32 - 0.5,
                 w as f32 + 1.0,
@@ -2943,8 +4106,8 @@ impl CloudUi {
         } else {
             stroke_rounded_rect_aa_clipped(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 x as f32,
                 cy as f32,
                 w as f32,
@@ -2960,18 +4123,27 @@ impl CloudUi {
 
     /// Native controller-aware bottom action toolbar with exact optical vertical centering!
     fn render_bottom_action_toolbar(&mut self) {
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
+
         let on_search = self.focus == FocusArea::SearchBar;
+        let on_filter = self.focus == FocusArea::FilterButton;
         let sel = self.selected_game();
         let can_play = on_search
+            || on_filter
             || sel
                 .as_ref()
                 .is_some_and(|g| g.playable && !g.title_id.is_empty());
         let is_unclaimed_f2p = !on_search
+            && !on_filter
             && sel
                 .as_ref()
                 .is_some_and(|g| !g.playable && g.is_free_to_play);
 
-        let play_label = if on_search {
+        let play_label = if on_filter {
+            "Open Filter"
+        } else if on_search {
             if self.search_active {
                 "Done Typing"
             } else {
@@ -2995,76 +4167,81 @@ impl CloudUi {
             None
         };
 
-        let bar_y = 958i32;
-        let btn_h = 46i32;
+        let bar_y = l.toolbar_y;
+        let btn_h = l.toolbar_h;
+        let btn_r = btn_h as f32 * 0.5;
         let btn_cy = bar_y as f32 + btn_h as f32 * 0.5;
-        let right_edge = CLOUD_UI_W as i32 - MARGIN_X;
+        let right_edge = l.content_right;
+        let btn_font = l.font_px(18);
+        let face_x_off = l.px(24.0).clamp(18.0, 25.0);
+        let text_x_off = l.px(46.0).round().clamp(36.0, 47.0) as i32;
+        let right_pad = l.px(20.0).round().clamp(14.0, 20.0) as i32;
 
-        let play_tw = self.font.measure(play_label, 18, FontWeight::SemiBold);
-        let play_w = play_tw + 66;
-        let back_w = back_label.map(|l| self.font.measure(l, 18, FontWeight::SemiBold) + 66);
+        let play_tw = self.font.measure(play_label, btn_font, FontWeight::SemiBold);
+        let play_w = play_tw + text_x_off + right_pad;
+        let back_w = back_label.map(|lbl| self.font.measure(lbl, btn_font, FontWeight::SemiBold) + text_x_off + right_pad);
 
         let mut cursor_right = right_edge;
 
         // Secondary action: (B) / (○) Back to Home / Back to Boot Menu
-        if let (Some(blabel), Some(bw)) = (back_label, back_w) {
-            let bx = cursor_right - bw;
+        if let (Some(blabel), Some(back_btn_w)) = (back_label, back_w) {
+            let bx = cursor_right - back_btn_w;
             let hovered = self.hover_target == Some(HitTarget::ActionBack);
             draw_soft_shadow_rounded_rect(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 bx as f32,
                 (bar_y + 3) as f32,
-                bw as f32,
+                back_btn_w as f32,
                 btn_h as f32,
-                23.0,
-                10.0,
+                btn_r,
+                l.px(10.0).max(6.0),
                 105,
             );
             fill_rounded_rect_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 bx as f32,
                 bar_y as f32,
-                bw as f32,
+                back_btn_w as f32,
                 btn_h as f32,
-                23.0,
+                btn_r,
                 if hovered { [44, 52, 66, 238] } else { [26, 31, 40, 224] },
             );
             stroke_rounded_rect_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 bx as f32,
                 bar_y as f32,
-                bw as f32,
+                back_btn_w as f32,
                 btn_h as f32,
-                23.0,
+                btn_r,
                 1.2,
                 [255, 255, 255, if hovered { 95 } else { 42 }],
             );
-            self.draw_controller_face_button(bx as f32 + 25.0, btn_cy, false);
+            self.draw_controller_face_button(bx as f32 + face_x_off, btn_cy, false);
             self.font.draw_vcenter(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
-                bx + 47,
+                bw,
+                bh,
+                bx + text_x_off,
                 btn_cy,
                 blabel,
-                18,
+                btn_font,
                 FontWeight::SemiBold,
                 [235, 240, 246, 255],
             );
             self.hit_rects.push(HitRect {
                 x: bx,
                 y: bar_y,
-                w: bw,
+                w: back_btn_w,
                 h: btn_h,
                 target: HitTarget::ActionBack,
             });
-            cursor_right = bx - 16;
+            cursor_right = bx - l.px(16.0).round().clamp(10.0, 16.0) as i32;
         }
 
         // Primary action: (A) / (✕) Play
@@ -3072,75 +4249,75 @@ impl CloudUi {
         let play_hovered = self.hover_target == Some(HitTarget::ActionPlay);
         draw_soft_shadow_rounded_rect(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             px as f32,
             (bar_y + 3) as f32,
             play_w as f32,
             btn_h as f32,
-            23.0,
-            12.0,
+            btn_r,
+            l.px(12.0).max(7.0),
             if can_play { 135 } else { 90 },
         );
         if can_play {
             fill_pill_gradient_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 px as f32,
                 bar_y as f32,
                 play_w as f32,
                 btn_h as f32,
-                23.0,
+                btn_r,
                 if play_hovered { [40, 192, 74, 255] } else { [24, 154, 46, 255] },
                 if play_hovered { [20, 146, 40, 255] } else { [16, 118, 24, 255] },
             );
             stroke_rounded_rect_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 px as f32,
                 bar_y as f32,
                 play_w as f32,
                 btn_h as f32,
-                23.0,
+                btn_r,
                 1.3,
                 [255, 255, 255, if play_hovered { 215 } else { 95 }],
             );
         } else {
             fill_rounded_rect_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 px as f32,
                 bar_y as f32,
                 play_w as f32,
                 btn_h as f32,
-                23.0,
+                btn_r,
                 [30, 35, 44, 215],
             );
             stroke_rounded_rect_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 px as f32,
                 bar_y as f32,
                 play_w as f32,
                 btn_h as f32,
-                23.0,
+                btn_r,
                 1.2,
                 [255, 255, 255, 36],
             );
         }
-        self.draw_controller_face_button(px as f32 + 25.0, btn_cy, true);
+        self.draw_controller_face_button(px as f32 + face_x_off, btn_cy, true);
         self.font.draw_vcenter(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
-            px + 47,
+            bw,
+            bh,
+            px + text_x_off,
             btn_cy,
             play_label,
-            18,
+            btn_font,
             FontWeight::SemiBold,
             if can_play { [255, 255, 255, 255] } else { [180, 190, 204, 255] },
         );
@@ -3154,7 +4331,10 @@ impl CloudUi {
     }
 
     fn draw_controller_face_button(&mut self, cxf: f32, cyf: f32, is_confirm: bool) {
-        let r = 13.0f32;
+        let bw = self.width;
+        let bh = self.height;
+        let r = self.layout.px(13.0).clamp(10.0, 13.0);
+        let lbl_font = self.layout.font_px(14);
         match self.controller {
             ControllerFamily::Xbox => {
                 let (bg, lbl) = if is_confirm {
@@ -3162,42 +4342,43 @@ impl CloudUi {
                 } else {
                     ([224, 62, 62, 255], "B")
                 };
-                fill_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, cxf, cyf, r, bg);
-                stroke_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, cxf, cyf, r, 1.1, [255, 255, 255, 110]);
+                fill_circle_aa(&mut self.rgba, bw, bh, cxf, cyf, r, bg);
+                stroke_circle_aa(&mut self.rgba, bw, bh, cxf, cyf, r, 1.1, [255, 255, 255, 110]);
                 self.font.draw_center_xy(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
+                    bw,
+                    bh,
                     cxf,
                     cyf,
                     lbl,
-                    14,
+                    lbl_font,
                     FontWeight::Bold,
                     [255, 255, 255, 255],
                 );
             }
             ControllerFamily::PlayStation => {
-                fill_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, cxf, cyf, r, [26, 30, 38, 245]);
-                stroke_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, cxf, cyf, r, 1.2, [255, 255, 255, 72]);
+                fill_circle_aa(&mut self.rgba, bw, bh, cxf, cyf, r, [26, 30, 38, 245]);
+                stroke_circle_aa(&mut self.rgba, bw, bh, cxf, cyf, r, 1.2, [255, 255, 255, 72]);
+                let arm = r * 0.38;
                 if is_confirm {
                     let col = [110, 178, 255, 255];
-                    draw_aa_line(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, cxf - 5.0, cyf - 5.0, cxf + 5.0, cyf + 5.0, 2.2, col);
-                    draw_aa_line(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, cxf + 5.0, cyf - 5.0, cxf - 5.0, cyf + 5.0, 2.2, col);
+                    draw_aa_line(&mut self.rgba, bw, bh, cxf - arm, cyf - arm, cxf + arm, cyf + arm, 2.0, col);
+                    draw_aa_line(&mut self.rgba, bw, bh, cxf + arm, cyf - arm, cxf - arm, cyf + arm, 2.0, col);
                 } else {
-                    stroke_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, cxf, cyf, 6.0, 2.1, [255, 108, 108, 255]);
+                    stroke_circle_aa(&mut self.rgba, bw, bh, cxf, cyf, r * 0.46, 2.0, [255, 108, 108, 255]);
                 }
             }
             ControllerFamily::Nintendo => {
                 let lbl = if is_confirm { "A" } else { "B" };
-                fill_circle_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, cxf, cyf, r, [238, 242, 248, 240]);
+                fill_circle_aa(&mut self.rgba, bw, bh, cxf, cyf, r, [238, 242, 248, 240]);
                 self.font.draw_center_xy(
                     &mut self.rgba,
-                    CLOUD_UI_W,
-                    CLOUD_UI_H,
+                    bw,
+                    bh,
                     cxf,
                     cyf,
                     lbl,
-                    14,
+                    lbl_font,
                     FontWeight::Bold,
                     [18, 22, 28, 255],
                 );
@@ -3206,10 +4387,13 @@ impl CloudUi {
     }
 
     fn render_footer_bar(&mut self) {
-        let fy = CLOUD_UI_H as i32 - 54;
-        let fcy = fy as f32 + 27.0;
-        fill_rect(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, 0, fy, CLOUD_UI_W as i32, 54, [11, 13, 17, 248]);
-        fill_rect(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, 0, fy, CLOUD_UI_W as i32, 1, [255, 255, 255, 20]);
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
+        let fy = bh as i32 - l.footer_h;
+        let fcy = fy as f32 + l.footer_h as f32 * 0.5;
+        fill_rect(&mut self.rgba, bw, bh, 0, fy, bw as i32, l.footer_h, [11, 13, 17, 248]);
+        fill_rect(&mut self.rgba, bw, bh, 0, fy, bw as i32, 1, [255, 255, 255, 20]);
 
         let mut items: Vec<(&str, &str)> = vec![
             ("D-Pad", "Navigate"),
@@ -3221,57 +4405,67 @@ impl CloudUi {
         items.push(("F11", "Fullscreen"));
         items.push((if cfg!(target_os = "macos") { "Cmd+Q" } else { "Ctrl+Q" }, "Quit"));
 
-        let mut cx = MARGIN_X;
-        let kh = 24.0f32;
+        let mut cx = l.margin_x;
+        let max_x = bw as i32 - l.margin_x;
+        let kh = l.px(24.0).clamp(18.0, 24.0);
+        let key_font = l.font_px(13);
+        let desc_font = l.font_px(15);
+        let key_pad = l.px(16.0).round().clamp(12.0, 18.0) as i32;
+        let gap_inner = l.px(10.0).round().clamp(6.0, 10.0) as i32;
+        let gap_outer = l.px(26.0).round().clamp(14.0, 28.0) as i32;
         for (key, desc) in items {
-            let kw = self.font.measure(key, 13, FontWeight::Bold) + 18;
+            let kw = self.font.measure(key, key_font, FontWeight::Bold) + key_pad;
+            let dw = self.font.measure(desc, desc_font, FontWeight::Regular);
+            if cx + kw + gap_inner + dw > max_x {
+                break;
+            }
             fill_rounded_rect_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 cx as f32,
                 fcy - kh * 0.5,
                 kw as f32,
                 kh,
-                7.0,
+                l.px(7.0).clamp(5.0, 7.0),
                 [28, 33, 42, 235],
             );
             stroke_rounded_rect_aa(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 cx as f32,
                 fcy - kh * 0.5,
                 kw as f32,
                 kh,
-                7.0,
+                l.px(7.0).clamp(5.0, 7.0),
                 1.0,
                 [255, 255, 255, 42],
             );
             self.font.draw_center_xy(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 cx as f32 + kw as f32 * 0.5,
                 fcy,
                 key,
-                13,
+                key_font,
                 FontWeight::Bold,
                 [214, 222, 234, 240],
             );
-            cx += kw + 10;
+            cx += kw + gap_inner;
             self.font.draw_vcenter(
                 &mut self.rgba,
-                CLOUD_UI_W,
-                CLOUD_UI_H,
+                bw,
+                bh,
                 cx,
                 fcy,
                 desc,
-                15,
+                desc_font,
                 FontWeight::Regular,
                 [142, 152, 166, 255],
             );
-            cx += self.font.measure(desc, 15, FontWeight::Regular) + 28;
+            cx += dw + gap_outer;
         }
     }
 
@@ -3279,23 +4473,27 @@ impl CloudUi {
         let Some((ref msg, _)) = self.toast_msg else {
             return;
         };
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
         let msg = msg.clone();
-        let tw = (self.font.measure(&msg, 18, FontWeight::SemiBold) + 56).min(CLOUD_UI_W as i32 - 160);
-        let tx = (CLOUD_UI_W as i32 - tw) / 2;
-        let ty = 886.0f32;
-        let th = 48.0f32;
-        draw_soft_shadow_rounded_rect(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, tx as f32, ty + 5.0, tw as f32, th, 24.0, 16.0, 165);
-        fill_rounded_rect_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, tx as f32, ty, tw as f32, th, 24.0, [22, 27, 36, 246]);
-        stroke_rounded_rect_aa(&mut self.rgba, CLOUD_UI_W, CLOUD_UI_H, tx as f32, ty, tw as f32, th, 24.0, 1.5, [46, 213, 95, 210]);
+        let toast_font = l.font_px(18);
+        let tw = (self.font.measure(&msg, toast_font, FontWeight::SemiBold) + 56).min(bw as i32 - l.margin_x * 2);
+        let tx = (bw as i32 - tw) / 2;
+        let th = l.px(48.0).clamp(36.0, 48.0);
+        let ty = (l.toolbar_y as f32 - th - l.px(18.0).clamp(10.0, 18.0)).max(l.nav_h as f32);
+        draw_soft_shadow_rounded_rect(&mut self.rgba, bw, bh, tx as f32, ty + 5.0, tw as f32, th, th * 0.5, l.px(16.0).max(10.0), 165);
+        fill_rounded_rect_aa(&mut self.rgba, bw, bh, tx as f32, ty, tw as f32, th, th * 0.5, [22, 27, 36, 246]);
+        stroke_rounded_rect_aa(&mut self.rgba, bw, bh, tx as f32, ty, tw as f32, th, th * 0.5, 1.5, [46, 213, 95, 210]);
         self.font.draw_ellipsized_vcenter(
             &mut self.rgba,
-            CLOUD_UI_W,
-            CLOUD_UI_H,
+            bw,
+            bh,
             tx + 28,
             ty + th * 0.5,
-            tw - 56,
+            (tw - 56).max(60),
             &msg,
-            18,
+            toast_font,
             FontWeight::SemiBold,
             [245, 248, 252, 255],
         );
@@ -3836,74 +5034,164 @@ fn draw_search_icon_aa(rgba: &mut [u8], bw: u32, bh: u32, cx: f32, cy: f32, colo
     draw_aa_line(rgba, bw, bh, cx + 3.6, cy + 3.6, cx + 9.2, cy + 9.2, 2.2, color);
 }
 
-fn blit_rect(dst: &mut [u8], bw: u32, bh: u32, x: i32, y: i32, src: &DecodedArt) {
-    let sw = src.width as i32;
-    let sh = src.height as i32;
-    for sy in 0..sh {
-        let dy = y + sy;
-        if dy < 0 || dy >= bh as i32 {
-            continue;
-        }
-        let dst_row = (dy as u32 * bw) as usize;
-        let src_row = (sy as u32 * src.width) as usize;
-        for sx in 0..sw {
-            let dx = x + sx;
-            if dx < 0 || dx >= bw as i32 {
-                continue;
-            }
-            let si = (src_row + sx as usize) * 4;
-            let di = (dst_row + dx as usize) * 4;
-            dst[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+/// Crisp vector-AA 3-bar filter/sliders icon for the Filter pill button.
+fn draw_filter_icon_aa(rgba: &mut [u8], bw: u32, bh: u32, cx: f32, cy: f32, color: [u8; 4]) {
+    draw_aa_line(rgba, bw, bh, cx - 8.5, cy - 5.5, cx + 8.5, cy - 5.5, 2.0, color);
+    draw_aa_line(rgba, bw, bh, cx - 5.5, cy, cx + 5.5, cy, 2.0, color);
+    draw_aa_line(rgba, bw, bh, cx - 2.5, cy + 5.5, cx + 2.5, cy + 5.5, 2.0, color);
+}
+
+/// Fast bilinear sample of a `DecodedArt` image at 16.16 fixed-point coordinates `(fx, fy)`.
+#[inline]
+fn sample_bilinear_rgba(src: &DecodedArt, fx: u32, fy: u32) -> [u8; 4] {
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let x0 = ((fx >> 16) as usize).min(sw - 1);
+    let y0 = ((fy >> 16) as usize).min(sh - 1);
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let wx = (fx & 0xFFFF) >> 8; // 0..255
+    let wy = (fy & 0xFFFF) >> 8; // 0..255
+    let iwx = 256 - wx;
+    let iwy = 256 - wy;
+
+    let w00 = iwx * iwy;
+    let w10 = wx * iwy;
+    let w01 = iwx * wy;
+    let w11 = wx * wy;
+
+    let p00 = (y0 * sw + x0) * 4;
+    let p10 = (y0 * sw + x1) * 4;
+    let p01 = (y1 * sw + x0) * 4;
+    let p11 = (y1 * sw + x1) * 4;
+    let s = &src.rgba;
+
+    let r = (u32::from(s[p00]) * w00
+        + u32::from(s[p10]) * w10
+        + u32::from(s[p01]) * w01
+        + u32::from(s[p11]) * w11)
+        >> 16;
+    let g = (u32::from(s[p00 + 1]) * w00
+        + u32::from(s[p10 + 1]) * w10
+        + u32::from(s[p01 + 1]) * w01
+        + u32::from(s[p11 + 1]) * w11)
+        >> 16;
+    let b = (u32::from(s[p00 + 2]) * w00
+        + u32::from(s[p10 + 2]) * w10
+        + u32::from(s[p01 + 2]) * w01
+        + u32::from(s[p11 + 2]) * w11)
+        >> 16;
+    let a = (u32::from(s[p00 + 3]) * w00
+        + u32::from(s[p10 + 3]) * w10
+        + u32::from(s[p01 + 3]) * w01
+        + u32::from(s[p11 + 3]) * w11)
+        >> 16;
+    [r as u8, g as u8, b as u8, a as u8]
+}
+
+/// Aspect-preserving `object-fit: cover` bilinear blit for full-bleed hero art at any window aspect.
+fn blit_cover_rect(dst: &mut [u8], dst_w: u32, dst_h: u32, src: &DecodedArt) {
+    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    if src.width == dst_w && src.height == dst_h {
+        dst[..(dst_w * dst_h * 4) as usize].copy_from_slice(&src.rgba[..(dst_w * dst_h * 4) as usize]);
+        return;
+    }
+    let src_aspect = src.width as f64 / src.height as f64;
+    let dst_aspect = dst_w as f64 / dst_h as f64;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+        let cw = (src.height as f64 * dst_aspect).min(src.width as f64);
+        ((src.width as f64 - cw) * 0.5, 0.0, cw, src.height as f64)
+    } else {
+        let ch = (src.width as f64 / dst_aspect).min(src.height as f64);
+        (0.0, (src.height as f64 - ch) * 0.32, src.width as f64, ch)
+    };
+    let step_x = ((crop_w / dst_w as f64) * 65536.0) as u32;
+    let step_y = ((crop_h / dst_h as f64) * 65536.0) as u32;
+    let base_fx = (crop_x * 65536.0) as u32;
+    let base_fy = (crop_y * 65536.0) as u32;
+
+    for dy in 0..dst_h {
+        let fy = base_fy + dy * step_y;
+        let dst_row = (dy * dst_w) as usize;
+        let mut fx = base_fx;
+        for dx in 0..dst_w as usize {
+            let px = sample_bilinear_rgba(src, fx, fy);
+            let di = (dst_row + dx) * 4;
+            dst[di..di + 4].copy_from_slice(&px);
+            fx += step_x;
         }
     }
 }
 
-fn blit_rounded_aa(dst: &mut [u8], bw: u32, bh: u32, x: i32, y: i32, src: &DecodedArt, r: f32) {
-    blit_rounded_aa_clipped(dst, bw, bh, x, y, src, r, 0, bh as i32);
-}
-
+/// Fast bilinear-scaled + SDF sub-pixel AA rounded-rect blit (1:1 fast path when sizes match).
 #[allow(clippy::too_many_arguments)]
-fn blit_rounded_aa_clipped(
+fn blit_rounded_aa_scaled_clipped(
     dst: &mut [u8],
     bw: u32,
     bh: u32,
     x: i32,
     y: i32,
+    dst_w: i32,
+    dst_h: i32,
     src: &DecodedArt,
     r: f32,
     clip_y0: i32,
     clip_y1: i32,
 ) {
-    let sw = src.width as i32;
-    let sh = src.height as i32;
-    let hw = sw as f32 * 0.5;
-    let hh = sh as f32 * 0.5;
+    if dst_w <= 0 || dst_h <= 0 || src.width == 0 || src.height == 0 {
+        return;
+    }
+    let exact = dst_w as u32 == src.width && dst_h as u32 == src.height;
+    let hw = dst_w as f32 * 0.5;
+    let hh = dst_h as f32 * 0.5;
     let cx = x as f32 + hw;
     let cy = y as f32 + hh;
     let y_min = clip_y0.max(0);
     let y_max = clip_y1.min(bh as i32);
-    for sy in 0..sh {
+    let step_x = if exact {
+        65536u32
+    } else {
+        (((src.width as f64) / (dst_w as f64)) * 65536.0) as u32
+    };
+    let step_y = if exact {
+        65536u32
+    } else {
+        (((src.height as f64) / (dst_h as f64)) * 65536.0) as u32
+    };
+
+    for sy in 0..dst_h {
         let dy = y + sy;
         if dy < y_min || dy >= y_max {
             continue;
         }
         let dst_row = (dy as u32 * bw) as usize;
-        let src_row = (sy as u32 * src.width) as usize;
         let pyf = dy as f32 + 0.5;
-        let in_mid_y = (sy as f32) >= r + 1.0 && (sy as f32) <= (sh as f32 - r - 1.0);
-        for sx in 0..sw {
+        let in_mid_y = (sy as f32) >= r + 1.0 && (sy as f32) <= (dst_h as f32 - r - 1.0);
+        let fy = (sy as u32) * step_y;
+        let exact_src_row = if exact { (sy as u32 * src.width) as usize } else { 0 };
+        let mut fx = 0u32;
+        for sx in 0..dst_w {
             let dx = x + sx;
             if dx < 0 || dx >= bw as i32 {
+                fx += step_x;
                 continue;
             }
-            let si = (src_row + sx as usize) * 4;
-            let di = (dst_row + dx as usize) * 4;
-            let sa = src.rgba[si + 3];
+            let px_rgba = if exact {
+                let si = (exact_src_row + sx as usize) * 4;
+                [src.rgba[si], src.rgba[si + 1], src.rgba[si + 2], src.rgba[si + 3]]
+            } else {
+                sample_bilinear_rgba(src, fx, fy)
+            };
+            fx += step_x;
+            let sa = px_rgba[3];
             if sa == 0 {
                 continue;
             }
+            let di = (dst_row + dx as usize) * 4;
             if in_mid_y && sa == 255 {
-                dst[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+                dst[di..di + 4].copy_from_slice(&px_rgba);
                 continue;
             }
             let d = sdf_rounded_rect(dx as f32 + 0.5, pyf, cx, cy, hw, hh, r);
@@ -3912,7 +5200,7 @@ fn blit_rounded_aa_clipped(
                 continue;
             }
             let a = (f32::from(sa) * cov).round() as u8;
-            blend_pixel(&mut dst[di..di + 4], src.rgba[si], src.rgba[si + 1], src.rgba[si + 2], a);
+            blend_pixel(&mut dst[di..di + 4], px_rgba[0], px_rgba[1], px_rgba[2], a);
         }
     }
 }
@@ -3992,4 +5280,88 @@ fn title_alpha_index(title: &str) -> usize {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responsive_ui_size_matches_steam_deck_1_to_1() {
+        assert_eq!(compute_responsive_ui_size(1280, 800), (1280, 800));
+    }
+
+    #[test]
+    fn responsive_ui_size_matches_macbook_16_10_aspect_without_black_bars() {
+        let (w, h) = compute_responsive_ui_size(2880, 1800);
+        assert_eq!((w, h), (1728, 1080));
+        let (w14, h14) = compute_responsive_ui_size(3024, 1964);
+        assert_eq!(h14, 1080);
+        assert!((w14 as f64 / h14 as f64 - 3024.0 / 1964.0).abs() < 0.005);
+    }
+
+    #[test]
+    fn responsive_ui_size_handles_16_9_and_ultrawide_and_narrow_windows() {
+        assert_eq!(compute_responsive_ui_size(3840, 2160), (1920, 1080));
+        let (uw, uh) = compute_responsive_ui_size(3440, 1440);
+        assert_eq!(uw, 1920);
+        assert!((uw as f64 / uh as f64 - 3440.0 / 1440.0).abs() < 0.01);
+
+        let (nw, nh) = compute_responsive_ui_size(900, 700);
+        assert_eq!((nw, nh), (900, 700));
+        let layout_narrow = UiLayout::compute(nw, nh);
+        let layout_wide = UiLayout::compute(uw, uh);
+        assert!(layout_narrow.grid_cols < layout_wide.grid_cols);
+        assert!(layout_narrow.grid_cols >= 3);
+        assert!(layout_wide.grid_cols >= 7);
+    }
+
+    #[test]
+    fn cloud_ui_renders_cleanly_across_live_resizes_and_tabs() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let catalog = CloudCatalog {
+            tier: XCloudTier::FreeToPlay,
+            region_name: "WESTEUROPE".into(),
+            gamertag: None,
+            gamerpic_url: None,
+            market: "US".into(),
+            locale: "en-US".into(),
+            has_gamepass_sub: false,
+            playable_now: vec![CloudGame {
+                product_id: "9P1234567890".into(),
+                title_id: "12345678".into(),
+                title: "Test Racing Game".into(),
+                publisher: "Xbox Game Studios".into(),
+                description: "Fluid responsive layout verification.".into(),
+                categories: vec!["Racing & flying".into()],
+                release_date: Some("2025-05-01".into()),
+                poster_url: None,
+                hero_url: None,
+                is_free_to_play: true,
+                is_owned: false,
+                is_gamepass: true,
+                is_recent: false,
+                use_f2p_offering: false,
+                playable: true,
+                max_session_minutes: Some(30),
+            }],
+            jump_back_in: Vec::new(),
+            recently_added: Vec::new(),
+            popular_gamepass: Vec::new(),
+            all_games: Vec::new(),
+        };
+        let mut ui = CloudUi::new(catalog, true, Some("Xbox".into()), true, ControllerFamily::Xbox, (1280, 800), None);
+        for &(w, h) in &[(1280, 800), (3024, 1964), (820, 640), (3440, 1440), (1920, 1080)] {
+            ui.resize(w, h);
+            ui.tab = CloudTab::Home;
+            ui.render();
+            ui.tab = CloudTab::YourGames;
+            ui.filter_menu_open = true;
+            ui.render();
+            ui.filter_menu_open = false;
+            ui.tab = CloudTab::AllGames;
+            ui.render();
+            assert_eq!(ui.rgba.len(), (ui.width() * ui.height() * 4) as usize);
+        }
+    }
 }
