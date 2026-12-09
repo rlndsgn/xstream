@@ -10,7 +10,7 @@ use anyhow::anyhow;
 use rtrb::{Consumer, RingBuffer};
 #[cfg(not(target_os = "macos"))]
 use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -23,8 +23,25 @@ pub struct OpusAudioPacket {
     pub payload: Arc<[u8]>,
 }
 
+/// Procedural Xbox Series X / `xbox.com/play`-inspired UI navigation & action sounds (0ms prime).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiSound {
+    /// Crisp soft woody-glassy micro-blip as focus jumps between cards or menu items.
+    Move,
+    /// Airy subtle upward chime when switching tabs or opening filters.
+    Tab,
+    /// Warm two-note Xbox confirmation chime when launching or selecting.
+    Confirm,
+    /// Soft descending velvet tone when backing out or closing a menu.
+    Back,
+    /// Gentle low muted double-knock when clicking a locked/unentitled title.
+    Blocked,
+}
+
 /// Lock-free SPSC ring capacity (~340 ms @ 48 kHz stereo f32).
 const RING_CAPACITY_FLOATS: usize = 32_768;
+/// Lock-free SPSC ring capacity for zero-latency procedural UI sounds (~340 ms @ 48 kHz stereo).
+const UI_SFX_RING_FLOATS: usize = 32_768;
 /// Default Direct-LAN initial prime cushion (~38 ms — keeps a ~24 ms floor beneath Xbox's 20 ms
 /// Opus packet sawtooth so minor Wi-Fi/IDR bursts never trigger LAN underruns).
 const LAN_PRIME_MS: usize = 38;
@@ -124,6 +141,7 @@ impl Default for AudioCounters {
 /// Shared lock-free pull state owned exclusively by the real-time audio callback thread.
 struct RtAudioPuller {
     consumer: Consumer<f32>,
+    ui_consumer: Consumer<f32>,
     counters: Arc<AudioCounters>,
     primed: bool,
     callbacks_since_first_prime: u64,
@@ -143,6 +161,7 @@ impl RtAudioPuller {
         if !self.primed {
             if available < prime_threshold {
                 out.fill(0.0);
+                self.mix_ui_sfx_into(out);
                 return;
             }
             self.primed = true;
@@ -200,6 +219,34 @@ impl RtAudioPuller {
             }
             if written == 0 {
                 self.primed = false;
+            }
+        }
+        self.mix_ui_sfx_into(out);
+    }
+
+    /// Mixes zero-latency procedural UI navigation sounds directly into the RT output buffer.
+    fn mix_ui_sfx_into(&mut self, out: &mut [f32]) {
+        let mut mixed = 0usize;
+        while mixed < out.len() {
+            let avail = self.ui_consumer.slots();
+            if avail == 0 {
+                break;
+            }
+            let take = (out.len() - mixed).min(avail);
+            match self.ui_consumer.read_chunk(take) {
+                Ok(chunk) => {
+                    let (a, b) = chunk.as_slices();
+                    for &s in a {
+                        out[mixed] = (out[mixed] + s).clamp(-0.98, 0.98);
+                        mixed += 1;
+                    }
+                    for &s in b {
+                        out[mixed] = (out[mixed] + s).clamp(-0.98, 0.98);
+                        mixed += 1;
+                    }
+                    chunk.commit_all();
+                }
+                Err(_) => break,
             }
         }
     }
@@ -412,6 +459,7 @@ enum AudioOutputBackend {
 /// Complete low-latency audio engine: `libopus` decode thread → lock-free SPSC ring → RT playback.
 pub struct AudioEngine {
     tx: Option<SyncSender<OpusAudioPacket>>,
+    ui_producer: Mutex<rtrb::Producer<f32>>,
     stop_flag: Arc<AtomicBool>,
     decode_thread: Option<JoinHandle<()>>,
     _output: AudioOutputBackend,
@@ -452,9 +500,11 @@ impl AudioEngine {
     {
         let gain = audio_gain.clamp(0.0, 3.0);
         let (mut producer, consumer) = RingBuffer::<f32>::new(RING_CAPACITY_FLOATS);
+        let (ui_producer, ui_consumer) = RingBuffer::<f32>::new(UI_SFX_RING_FLOATS);
         let counters = Arc::new(AudioCounters::default());
         let puller = RtAudioPuller {
             consumer,
+            ui_consumer,
             counters: Arc::clone(&counters),
             primed: false,
             callbacks_since_first_prime: 0,
@@ -541,6 +591,7 @@ impl AudioEngine {
 
         Ok(Self {
             tx: Some(tx),
+            ui_producer: Mutex::new(ui_producer),
             stop_flag,
             decode_thread: Some(decode_thread),
             _output: output,
@@ -599,6 +650,21 @@ impl AudioEngine {
 
     pub fn backend_name(&self) -> &'static str {
         self.backend_name
+    }
+
+    /// Plays a crisp Xbox Series X / `xbox.com/play`-style UI navigation or action sound
+    /// immediately (<3ms) through the active real-time audio backend.
+    pub fn play_ui_sound(&self, sound: UiSound) {
+        let Ok(mut prod) = self.ui_producer.lock() else {
+            return;
+        };
+        // During rapid held D-Pad scrolling, avoid queuing a long backlog of Move blips
+        let queued = UI_SFX_RING_FLOATS.saturating_sub(prod.slots());
+        if sound == UiSound::Move && queued > ms_to_stereo_floats(65) {
+            return;
+        }
+        let samples = synthesize_ui_sound(sound);
+        push_ring_samples(&mut prod, &samples);
     }
 
     /// Returns a non-blocking sender for the `str0m` network thread.
@@ -697,6 +763,122 @@ fn push_ring_samples(producer: &mut rtrb::Producer<f32>, samples: &[f32]) {
     }
 }
 
+/// Synthesizes tasteful, zero-click Xbox Series X / `xbox.com/play`-inspired UI sound effects
+/// at 48 kHz interleaved stereo f32.
+pub fn synthesize_ui_sound(sound: UiSound) -> Vec<f32> {
+    use std::f32::consts::TAU;
+    let sr = OPUS_SAMPLE_RATE as f32;
+    let dur_ms: usize = match sound {
+        UiSound::Move => 38,
+        UiSound::Tab => 68,
+        UiSound::Confirm => 165,
+        UiSound::Back => 72,
+        UiSound::Blocked => 105,
+    };
+    let frames = ((OPUS_SAMPLE_RATE as usize) * dur_ms) / 1000;
+    let mut out = Vec::with_capacity(frames * OPUS_CHANNELS);
+
+    let mut phase1 = 0.0f32;
+    let mut phase2 = 0.0f32;
+    let mut phase3 = 0.0f32;
+
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let frac = i as f32 / frames.max(1) as f32;
+        // Smooth cosine fade-out over the final 4 ms so there is never an end click
+        let tail_fade = if frac > 0.88 {
+            let u = (1.0 - frac) / 0.12;
+            0.5 - 0.5 * (u * std::f32::consts::PI).cos()
+        } else {
+            1.0
+        };
+
+        let sample = match sound {
+            UiSound::Move => {
+                // Iconic Xbox woody-glassy micro-blip: smooth pitch glide 540->350 Hz + soft 2nd harmonic
+                let attack = (t / 0.0018).min(1.0);
+                let env = (0.5 - 0.5 * (attack * std::f32::consts::PI).cos()) * (-t / 0.0095).exp();
+                let glide = (-t / 0.014).exp();
+                let f1 = 350.0 + 190.0 * glide;
+                let f2 = f1 * 2.0;
+                let f3 = f1 * 0.5;
+                phase1 += TAU * f1 / sr;
+                phase2 += TAU * f2 / sr;
+                phase3 += TAU * f3 / sr;
+                let s = phase1.sin() * 0.68 + phase2.sin() * 0.20 * glide + phase3.sin() * 0.18;
+                s * env * 0.17
+            }
+            UiSound::Tab => {
+                // Crisp airy upward Xbox bumper chime (B4 -> E5)
+                let attack = (t / 0.0025).min(1.0);
+                let env = (0.5 - 0.5 * (attack * std::f32::consts::PI).cos()) * (-t / 0.020).exp();
+                let rise = 1.0 - (-t / 0.018).exp();
+                let f1 = 493.88 + (659.25 - 493.88) * rise;
+                let f2 = f1 * 1.5;
+                phase1 += TAU * f1 / sr;
+                phase2 += TAU * f2 / sr;
+                let s = phase1.sin() * 0.78 + phase2.sin() * 0.22;
+                s * env * 0.17
+            }
+            UiSound::Confirm => {
+                // Signature Xbox warm crystalline two-note chime (E5 -> B5)
+                let a1 = (t / 0.003).min(1.0);
+                let e1 = (0.5 - 0.5 * (a1 * std::f32::consts::PI).cos()) * (-t / 0.048).exp();
+                phase1 += TAU * 659.25 / sr;
+                phase3 += TAU * 1318.51 / sr;
+                let note1 = (phase1.sin() * 0.84 + phase3.sin() * 0.16) * e1;
+
+                let t2 = (t - 0.030).max(0.0);
+                let note2 = if t >= 0.030 {
+                    let a2 = (t2 / 0.003).min(1.0);
+                    let e2 = (0.5 - 0.5 * (a2 * std::f32::consts::PI).cos()) * (-t2 / 0.052).exp();
+                    phase2 += TAU * 987.77 / sr;
+                    phase2.sin() * e2 * 0.85
+                } else {
+                    0.0
+                };
+                (note1 * 0.60 + note2 * 0.65) * 0.20
+            }
+            UiSound::Back => {
+                // Classic Xbox soft descending velvet blip (A4 -> Eb4)
+                let attack = (t / 0.0025).min(1.0);
+                let env = (0.5 - 0.5 * (attack * std::f32::consts::PI).cos()) * (-t / 0.022).exp();
+                let drop = 1.0 - (-t / 0.020).exp();
+                let f1 = 440.0 - (440.0 - 311.13) * drop;
+                let f2 = f1 * 0.5;
+                phase1 += TAU * f1 / sr;
+                phase2 += TAU * f2 / sr;
+                let s = phase1.sin() * 0.78 + phase2.sin() * 0.22;
+                s * env * 0.17
+            }
+            UiSound::Blocked => {
+                // Gentle muted low double-knock
+                let p1 = {
+                    let a = (t / 0.002).min(1.0);
+                    let e = (0.5 - 0.5 * (a * std::f32::consts::PI).cos()) * (-t / 0.013).exp();
+                    phase1 += TAU * 195.0 / sr;
+                    phase1.sin() * e
+                };
+                let p2 = if t >= 0.044 {
+                    let t2 = t - 0.044;
+                    let a = (t2 / 0.002).min(1.0);
+                    let e = (0.5 - 0.5 * (a * std::f32::consts::PI).cos()) * (-t2 / 0.015).exp();
+                    phase2 += TAU * 155.0 / sr;
+                    phase2.sin() * e
+                } else {
+                    0.0
+                };
+                (p1 * 0.7 + p2 * 0.85) * 0.18
+            }
+        };
+
+        let s = (sample * tail_fade).clamp(-0.5, 0.5);
+        out.push(s);
+        out.push(s);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,9 +886,11 @@ mod tests {
     #[test]
     fn rt_puller_streams_and_trims_excess_latency() {
         let (mut prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_FLOATS);
+        let (_ui_prod, ui_cons) = RingBuffer::<f32>::new(UI_SFX_RING_FLOATS);
         let counters = Arc::new(AudioCounters::default());
         let mut puller = RtAudioPuller {
             consumer: cons,
+            ui_consumer: ui_cons,
             counters: Arc::clone(&counters),
             primed: false,
             callbacks_since_first_prime: WARMUP_CALLBACKS + 1,
@@ -721,6 +905,41 @@ mod tests {
 
         assert!(out.iter().all(|&s| (s - 0.25).abs() < 1e-6));
         assert_eq!(counters.drift_trims.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ui_sounds_synthesize_clean_click_free_stereo_and_mix_at_zero_latency() {
+        let (_prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_FLOATS);
+        let (mut ui_prod, ui_cons) = RingBuffer::<f32>::new(UI_SFX_RING_FLOATS);
+        let counters = Arc::new(AudioCounters::default());
+        let mut puller = RtAudioPuller {
+            consumer: cons,
+            ui_consumer: ui_cons,
+            counters,
+            primed: false,
+            callbacks_since_first_prime: 0,
+        };
+
+        for sound in [
+            UiSound::Move,
+            UiSound::Tab,
+            UiSound::Confirm,
+            UiSound::Back,
+            UiSound::Blocked,
+        ] {
+            let pcm = synthesize_ui_sound(sound);
+            assert!(pcm.len() >= 1000 && pcm.len() % 2 == 0);
+            assert!(pcm[0].abs() < 1e-4, "click at start of {sound:?}");
+            assert!(pcm[pcm.len() - 1].abs() < 1e-2, "click at end of {sound:?}");
+            assert!(pcm.iter().all(|s| s.is_finite() && s.abs() <= 0.5));
+        }
+
+        let move_pcm = synthesize_ui_sound(UiSound::Move);
+        push_ring_samples(&mut ui_prod, &move_pcm);
+        let mut out = vec![0.0f32; AUDIO_QUANTUM_FRAMES as usize * OPUS_CHANNELS];
+        puller.pull_interleaved_f32(&mut out);
+        // Must play immediately even when Opus stream is idle/unprimed!
+        assert!(out.iter().any(|&s| s.abs() > 0.01));
     }
 
     #[test]

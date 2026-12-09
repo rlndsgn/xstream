@@ -710,7 +710,7 @@ void xb_macos_gamepad_rumble(
         return;
     }
     double dur_sec = (double)duration_ms / 1000.0;
-    if (dur_sec < 0.04) dur_sec = 0.04;
+    if (dur_sec < 0.014) dur_sec = 0.014;
     if (dur_sec > 2.5) dur_sec = 2.5;
 
     dispatch_async(mgr->haptic_queue, ^{

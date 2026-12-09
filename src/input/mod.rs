@@ -35,6 +35,16 @@ pub enum AppAction {
     WindowResized(u32, u32),
 }
 
+/// Subtle controller haptic pulse kind for dashboard / menu feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiHaptic {
+    Move,
+    Tab,
+    Confirm,
+    Back,
+    Blocked,
+}
+
 /// Edge-triggered controller navigation events used by the BIOS selector, Cloud UI, and Quick Menu.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MenuNav {
@@ -503,6 +513,35 @@ impl InputManager {
             let _ = slot.controller.set_rumble(0, 0, 0);
             let _ = slot.controller.set_rumble_triggers(0, 0, 0);
         }
+    }
+
+    /// Fires a subtle, crisp tactile haptic pulse for UI navigation, tab switches, and presses
+    /// (intentionally faint and short, bypassing the heavy gameplay LRA boost floor).
+    pub fn pulse_ui_haptic(&mut self, kind: UiHaptic) {
+        if self.controllers.is_empty() || self.rumble_gain <= 0.0 {
+            return;
+        }
+        let target_id = self
+            .active_instance_id
+            .filter(|id| self.controllers.contains_key(id))
+            .or_else(|| self.controllers.keys().min().copied());
+        let Some(id) = target_id else {
+            return;
+        };
+        let Some(slot) = self.controllers.get_mut(&id) else {
+            return;
+        };
+        let (low_pct, high_pct, dur_ms): (f32, f32, u32) = match kind {
+            UiHaptic::Move => (0.09, 0.16, 22),
+            UiHaptic::Tab => (0.13, 0.22, 30),
+            UiHaptic::Confirm => (0.18, 0.28, 45),
+            UiHaptic::Back => (0.13, 0.12, 26),
+            UiHaptic::Blocked => (0.20, 0.14, 38),
+        };
+        let gain = self.rumble_gain.clamp(0.0, 1.5);
+        let low = ((low_pct * gain).clamp(0.0, 0.45) * 65535.0).round() as u16;
+        let high = ((high_pct * gain).clamp(0.0, 0.50) * 65535.0).round() as u16;
+        let _ = slot.controller.set_rumble(low, high, dur_ms);
     }
 
     /// Applies an inbound Xbox `VibrationReport` to the active physical controller.

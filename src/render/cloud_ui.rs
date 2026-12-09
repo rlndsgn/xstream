@@ -270,6 +270,16 @@ pub enum CloudUiAction {
     QuitApp,
 }
 
+/// Tactile audio + controller haptic feedback cues emitted by `CloudUi`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiFeedback {
+    Move,
+    Tab,
+    Confirm,
+    Back,
+    Blocked,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloudTab {
     Home,
@@ -1080,6 +1090,15 @@ pub struct CloudUi {
     home_row_scroll_y: f32,
     home_col_scroll_x: Vec<f32>,
     grid_scroll_y: f32,
+    focus_ring_x: f32,
+    focus_ring_y: f32,
+    focus_ring_w: f32,
+    focus_ring_h: f32,
+    focus_ring_alpha: f32,
+    focus_ring_scale: f32,
+    focus_ring_initialized: bool,
+    last_focus_card_key: Option<(usize, usize, usize)>,
+    pending_feedback: Vec<UiFeedback>,
     animating: bool,
 }
 
@@ -1195,6 +1214,15 @@ impl CloudUi {
             home_row_scroll_y: 0.0,
             home_col_scroll_x: vec![0.0; row_count],
             grid_scroll_y: 0.0,
+            focus_ring_x: 0.0,
+            focus_ring_y: 0.0,
+            focus_ring_w: 0.0,
+            focus_ring_h: 0.0,
+            focus_ring_alpha: 1.0,
+            focus_ring_scale: 1.0,
+            focus_ring_initialized: false,
+            last_focus_card_key: None,
+            pending_feedback: Vec::with_capacity(8),
             animating: false,
         };
         ui.prefetch_visible_art();
@@ -1223,6 +1251,7 @@ impl CloudUi {
         self.bg_cache = bake_ambient_background(new_w, new_h);
         self.hero_cache_key.clear();
         self.tab_pill_initialized = false;
+        self.focus_ring_initialized = false;
 
         // Keep glyph cache bounded across continuous live-resize drags
         if self.font.cache.len() > 4096 {
@@ -1259,6 +1288,59 @@ impl CloudUi {
 
     pub fn is_animating(&self) -> bool {
         self.animating
+    }
+
+    /// Consumes pending Xbox UI sound + faint controller haptic feedback cues.
+    pub fn drain_feedback(&mut self) -> Vec<UiFeedback> {
+        std::mem::take(&mut self.pending_feedback)
+    }
+
+    fn emit_feedback(&mut self, fb: UiFeedback) {
+        if self.pending_feedback.last().copied() != Some(fb) {
+            self.pending_feedback.push(fb);
+        }
+    }
+
+    /// Computes the live screen rectangle `(x, y, w, h)` and unique key of the focused game card.
+    fn target_card_focus_rect(&self) -> Option<((f32, f32, f32, f32), (usize, usize, usize))> {
+        if self.focus != FocusArea::Content || self.filter_menu_open {
+            return None;
+        }
+        let l = self.layout;
+        let lift = l.px(10.0).round().max(6.0);
+        let step_x = (l.card_w as i32 + l.card_gap) as f32;
+        match self.tab {
+            CloudTab::Home => {
+                if self.rows.is_empty() || self.sel_row >= self.rows.len() {
+                    return None;
+                }
+                if self.rows[self.sel_row].games.is_empty() {
+                    return None;
+                }
+                let row_top = l.home_view_top as f32
+                    + l.px(12.0)
+                    + (self.sel_row as f32) * l.home_row_stride
+                    - self.home_row_scroll_y;
+                let cards_y = row_top + l.home_heading_gap as f32 - lift;
+                let sel_col = self.sel_col_per_row.get(self.sel_row).copied().unwrap_or(0);
+                let col_scroll_px = self.home_col_scroll_x.get(self.sel_row).copied().unwrap_or(0.0);
+                let cx = l.margin_x as f32 + (sel_col as f32) * step_x - col_scroll_px;
+                Some(((cx, cards_y, l.card_w as f32, l.card_h as f32), (0, self.sel_row, sel_col)))
+            }
+            CloudTab::YourGames | CloudTab::AllGames => {
+                let total = self.filtered_grid_games().len();
+                if total == 0 {
+                    return None;
+                }
+                let idx = self.grid_sel.min(total - 1);
+                let cols = l.grid_cols.max(1);
+                let r = idx / cols;
+                let c = idx % cols;
+                let cx = (l.margin_x + (c as i32) * (l.card_w as i32 + l.card_gap)) as f32;
+                let cy = l.grid_top as f32 + (r as f32) * l.grid_row_stride - self.grid_scroll_y - lift;
+                Some(((cx, cy, l.card_w as f32, l.card_h as f32), (self.tab_index(), r, idx)))
+            }
+        }
     }
 
     /// Consumes a pending virtual keyboard open/close request (triggers Steam Deck OSK on SteamOS).
@@ -1421,6 +1503,67 @@ impl CloudUi {
             self.grid_scroll_y = target_grid_y;
         }
 
+        // 6. Xbox-style smooth jumping focus ring gliding from card to card with elastic hop!
+        let ring_smooth = 1.0 - (-dt * 24.0).exp();
+        let scale_smooth = 1.0 - (-dt * 18.0).exp();
+        if let Some(((fx, fy, fw, fh), card_key)) = self.target_card_focus_rect() {
+            if !self.focus_ring_initialized {
+                self.focus_ring_x = fx;
+                self.focus_ring_y = fy;
+                self.focus_ring_w = fw;
+                self.focus_ring_h = fh;
+                self.focus_ring_scale = 1.0;
+                self.focus_ring_alpha = 1.0;
+                self.focus_ring_initialized = true;
+                self.last_focus_card_key = Some(card_key);
+            } else {
+                if self.last_focus_card_key != Some(card_key) {
+                    // Subtle springy expansion ("hop") as the focus ring leaps onto the new card
+                    self.focus_ring_scale = 1.045;
+                    self.last_focus_card_key = Some(card_key);
+                    self.dirty = true;
+                    still_anim = true;
+                }
+                let moving = (self.focus_ring_x - fx).abs() > 0.45
+                    || (self.focus_ring_y - fy).abs() > 0.45
+                    || (self.focus_ring_w - fw).abs() > 0.45
+                    || (self.focus_ring_h - fh).abs() > 0.45;
+                if moving {
+                    self.focus_ring_x += (fx - self.focus_ring_x) * ring_smooth;
+                    self.focus_ring_y += (fy - self.focus_ring_y) * ring_smooth;
+                    self.focus_ring_w += (fw - self.focus_ring_w) * ring_smooth;
+                    self.focus_ring_h += (fh - self.focus_ring_h) * ring_smooth;
+                    self.dirty = true;
+                    still_anim = true;
+                } else {
+                    self.focus_ring_x = fx;
+                    self.focus_ring_y = fy;
+                    self.focus_ring_w = fw;
+                    self.focus_ring_h = fh;
+                }
+                if (self.focus_ring_scale - 1.0).abs() > 0.002 {
+                    self.focus_ring_scale += (1.0 - self.focus_ring_scale) * scale_smooth;
+                    self.dirty = true;
+                    still_anim = true;
+                } else {
+                    self.focus_ring_scale = 1.0;
+                }
+                if (self.focus_ring_alpha - 1.0).abs() > 0.01 {
+                    self.focus_ring_alpha += (1.0 - self.focus_ring_alpha) * ring_smooth;
+                    self.dirty = true;
+                    still_anim = true;
+                } else {
+                    self.focus_ring_alpha = 1.0;
+                }
+            }
+        } else if self.focus_ring_alpha > 0.01 {
+            self.focus_ring_alpha += (0.0 - self.focus_ring_alpha) * ring_smooth;
+            self.dirty = true;
+            still_anim = true;
+        } else {
+            self.focus_ring_alpha = 0.0;
+        }
+
         self.animating = still_anim;
 
         if let Some((_, since)) = &self.toast_msg
@@ -1448,6 +1591,7 @@ impl CloudUi {
                 FocusArea::FilterMenu { section, item } => (section, item),
                 _ => (0, 0),
             };
+            let prev = (section, item);
             let cat_count = self.available_categories().len() + 1; // +1 for "All"
             let row_len = |sec: usize| -> usize {
                 match sec {
@@ -1472,25 +1616,33 @@ impl CloudUi {
                     0 => {
                         if let Some(&ord) = GridSortOrder::ALL.get(item) {
                             self.set_sort_order(ord);
+                            self.emit_feedback(UiFeedback::Confirm);
                         }
                     }
                     1 => {
                         if let Some(&acc) = GridAccessFilter::ALL.get(item) {
                             self.set_access_filter(acc);
+                            self.emit_feedback(UiFeedback::Confirm);
                         }
                     }
                     2 => {
                         self.set_category_index(item);
+                        self.emit_feedback(UiFeedback::Confirm);
                     }
                     _ => {
                         if item == 0 {
                             self.reset_filters();
+                            self.emit_feedback(UiFeedback::Back);
                         } else {
+                            self.emit_feedback(UiFeedback::Confirm);
                             self.close_filter_menu();
                             return CloudUiAction::None;
                         }
                     }
                 }
+            }
+            if (section, item) != prev {
+                self.emit_feedback(UiFeedback::Move);
             }
             self.focus = FocusArea::FilterMenu { section, item };
             self.prefetch_visible_art();
@@ -1514,6 +1666,7 @@ impl CloudUi {
             return CloudUiAction::None;
         }
         if nav.x && self.has_xbox && !self.search_active {
+            self.emit_feedback(UiFeedback::Confirm);
             return CloudUiAction::LaunchRemotePlay;
         }
         if nav.y && !self.search_active {
@@ -1522,11 +1675,17 @@ impl CloudUi {
             }
             self.focus = FocusArea::SearchBar;
             self.set_search_active(true);
+            self.emit_feedback(UiFeedback::Tab);
             return CloudUiAction::None;
         }
         if nav.back {
             return self.handle_back_action();
         }
+
+        let prev_focus = self.focus;
+        let prev_row = self.sel_row;
+        let prev_col = self.sel_col_per_row.get(self.sel_row).copied().unwrap_or(0);
+        let prev_grid_sel = self.grid_sel;
 
         match self.focus {
             FocusArea::TopBar(idx) => {
@@ -1546,7 +1705,10 @@ impl CloudUi {
                         0 => self.switch_tab(CloudTab::Home),
                         1 => self.switch_tab(CloudTab::YourGames),
                         2 => self.switch_tab(CloudTab::AllGames),
-                        3 if self.has_xbox => return CloudUiAction::LaunchRemotePlay,
+                        3 if self.has_xbox => {
+                            self.emit_feedback(UiFeedback::Confirm);
+                            return CloudUiAction::LaunchRemotePlay;
+                        }
                         _ => {}
                     }
                 }
@@ -1564,8 +1726,10 @@ impl CloudUi {
                     if self.search_active {
                         self.set_search_active(false);
                         self.focus = FocusArea::Content;
+                        self.emit_feedback(UiFeedback::Confirm);
                     } else {
                         self.set_search_active(true);
+                        self.emit_feedback(UiFeedback::Confirm);
                     }
                 }
             }
@@ -1586,6 +1750,7 @@ impl CloudUi {
                     if self.rows.is_empty() {
                         if nav.up {
                             self.focus = FocusArea::TopBar(0);
+                            self.emit_feedback(UiFeedback::Move);
                         }
                         return CloudUiAction::None;
                     }
@@ -1616,6 +1781,7 @@ impl CloudUi {
                     if total == 0 {
                         if nav.up {
                             self.focus = FocusArea::SearchBar;
+                            self.emit_feedback(UiFeedback::Move);
                         }
                         return CloudUiAction::None;
                     }
@@ -1652,6 +1818,15 @@ impl CloudUi {
             },
         }
 
+        let new_col = self.sel_col_per_row.get(self.sel_row).copied().unwrap_or(0);
+        if self.focus != prev_focus
+            || self.sel_row != prev_row
+            || new_col != prev_col
+            || self.grid_sel != prev_grid_sel
+        {
+            self.emit_feedback(UiFeedback::Move);
+        }
+
         self.prefetch_visible_art();
         CloudUiAction::None
     }
@@ -1660,12 +1835,14 @@ impl CloudUi {
         self.set_search_active(false);
         self.filter_menu_open = true;
         self.focus = FocusArea::FilterMenu { section: 0, item: 0 };
+        self.emit_feedback(UiFeedback::Tab);
         self.dirty = true;
     }
 
     fn close_filter_menu(&mut self) {
         self.filter_menu_open = false;
         self.focus = FocusArea::FilterButton;
+        self.emit_feedback(UiFeedback::Back);
         self.dirty = true;
     }
 
@@ -1675,6 +1852,7 @@ impl CloudUi {
             self.grid_sel = 0;
             self.grid_scroll_row = 0;
             self.grid_scroll_y = 0.0;
+            self.focus_ring_initialized = false;
             self.dirty = true;
             self.prefetch_visible_art();
         }
@@ -1686,6 +1864,7 @@ impl CloudUi {
             self.grid_sel = 0;
             self.grid_scroll_row = 0;
             self.grid_scroll_y = 0.0;
+            self.focus_ring_initialized = false;
             self.dirty = true;
             self.prefetch_visible_art();
         }
@@ -1703,6 +1882,7 @@ impl CloudUi {
             self.grid_sel = 0;
             self.grid_scroll_row = 0;
             self.grid_scroll_y = 0.0;
+            self.focus_ring_initialized = false;
             self.dirty = true;
             self.prefetch_visible_art();
         }
@@ -1715,6 +1895,7 @@ impl CloudUi {
         self.grid_sel = 0;
         self.grid_scroll_row = 0;
         self.grid_scroll_y = 0.0;
+        self.focus_ring_initialized = false;
         self.dirty = true;
         self.prefetch_visible_art();
     }
@@ -1776,18 +1957,22 @@ impl CloudUi {
         }
         if self.search_active {
             self.set_search_active(false);
+            self.emit_feedback(UiFeedback::Back);
             return CloudUiAction::None;
         }
         if self.tab != CloudTab::Home {
+            self.emit_feedback(UiFeedback::Back);
             self.switch_tab(CloudTab::Home);
             return CloudUiAction::None;
         }
         if !matches!(self.focus, FocusArea::Content) {
             self.focus = FocusArea::Content;
+            self.emit_feedback(UiFeedback::Back);
             self.dirty = true;
             return CloudUiAction::None;
         }
         if self.can_back_to_boot {
+            self.emit_feedback(UiFeedback::Back);
             return CloudUiAction::BackToBootMenu;
         }
         CloudUiAction::None
@@ -1852,6 +2037,7 @@ impl CloudUi {
                             *c = col;
                         }
                         self.focus = FocusArea::Content;
+                        self.emit_feedback(UiFeedback::Move);
                         self.dirty = true;
                         self.prefetch_visible_art();
                     }
@@ -1860,6 +2046,7 @@ impl CloudUi {
                     if self.grid_sel != index || self.focus != FocusArea::Content {
                         self.grid_sel = index;
                         self.focus = FocusArea::Content;
+                        self.emit_feedback(UiFeedback::Move);
                         self.dirty = true;
                         self.prefetch_visible_art();
                     }
@@ -1881,12 +2068,14 @@ impl CloudUi {
                     }
                     HitTarget::RemotePlay => {
                         self.set_search_active(false);
+                        self.emit_feedback(UiFeedback::Confirm);
                         CloudUiAction::LaunchRemotePlay
                     }
                     HitTarget::SearchBar => {
                         self.filter_menu_open = false;
                         self.focus = FocusArea::SearchBar;
                         self.set_search_active(true);
+                        self.emit_feedback(UiFeedback::Confirm);
                         CloudUiAction::None
                     }
                     HitTarget::FilterButton => {
@@ -1903,22 +2092,27 @@ impl CloudUi {
                     }
                     HitTarget::FilterSort(ord) => {
                         self.set_sort_order(ord);
+                        self.emit_feedback(UiFeedback::Confirm);
                         CloudUiAction::None
                     }
                     HitTarget::FilterAccess(acc) => {
                         self.set_access_filter(acc);
+                        self.emit_feedback(UiFeedback::Confirm);
                         CloudUiAction::None
                     }
                     HitTarget::FilterCategory(idx) => {
                         self.set_category_index(idx);
+                        self.emit_feedback(UiFeedback::Confirm);
                         CloudUiAction::None
                     }
                     HitTarget::FilterReset => {
                         self.reset_filters();
+                        self.emit_feedback(UiFeedback::Back);
                         CloudUiAction::None
                     }
                     HitTarget::AlphaLetter(alpha_idx) => {
                         self.jump_to_alpha_letter(alpha_idx);
+                        self.emit_feedback(UiFeedback::Tab);
                         CloudUiAction::None
                     }
                     HitTarget::ActionPlay => {
@@ -1971,9 +2165,11 @@ impl CloudUi {
             CloudTab::Home => {
                 if delta_y < 0 && self.sel_row + 1 < self.rows.len() {
                     self.sel_row += 1;
+                    self.emit_feedback(UiFeedback::Move);
                     self.dirty = true;
                 } else if delta_y > 0 && self.sel_row > 0 {
                     self.sel_row -= 1;
+                    self.emit_feedback(UiFeedback::Move);
                     self.dirty = true;
                 }
             }
@@ -2031,6 +2227,8 @@ impl CloudUi {
             self.grid_sel = 0;
             self.grid_scroll_row = 0;
             self.grid_scroll_y = 0.0;
+            self.focus_ring_initialized = false;
+            self.emit_feedback(UiFeedback::Tab);
         }
         self.tab = tab;
         self.focus = FocusArea::Content;
@@ -2146,20 +2344,24 @@ impl CloudUi {
             return CloudUiAction::None;
         };
         if game.playable && !game.title_id.is_empty() {
+            self.emit_feedback(UiFeedback::Confirm);
             CloudUiAction::LaunchCloudGame(game)
         } else if game.is_free_to_play {
+            self.emit_feedback(UiFeedback::Blocked);
             self.set_toast(format!(
                 "Claim {} (Free) on xbox.com first to stream it, or launch a game from Your Playable Cloud Games.",
                 game.title
             ));
             CloudUiAction::None
         } else if !self.catalog.playable_now.is_empty() {
+            self.emit_feedback(UiFeedback::Blocked);
             self.set_toast(format!(
                 "{} requires Game Pass or ownership — choose any title in Your Playable Cloud Games.",
                 game.title
             ));
             CloudUiAction::None
         } else {
+            self.emit_feedback(UiFeedback::Blocked);
             self.set_toast(format!(
                 "{} requires Xbox Game Pass or digital ownership on this Microsoft account.",
                 game.title
@@ -2955,6 +3157,9 @@ impl CloudUi {
             }
         }
 
+        // Smoothly jumping Xbox-style glowing focus ring gliding over the active card!
+        self.render_gliding_focus_ring(l.home_view_top, bh as i32);
+
         // Clean vertical row indicator dots on the right gutter (no `1 / 4` text!)
         if row_count > 1 {
             let active_h = l.px(26.0).clamp(18.0, 26.0);
@@ -3389,6 +3594,75 @@ impl CloudUi {
                 }
             }
         }
+
+        // Smoothly jumping Xbox-style glowing focus ring gliding over the active grid card!
+        self.render_gliding_focus_ring(clip_top, bh as i32);
+    }
+
+    /// Draws the animated jumping neon-green + white focus frame gliding between game cards.
+    fn render_gliding_focus_ring(&mut self, clip_y0: i32, clip_y1: i32) {
+        if !self.focus_ring_initialized || self.focus_ring_alpha <= 0.02 || self.focus_ring_w <= 1.0 {
+            return;
+        }
+        let l = self.layout;
+        let bw = self.width;
+        let bh = self.height;
+        let alpha = self.focus_ring_alpha.clamp(0.0, 1.0);
+        let scale = self.focus_ring_scale.clamp(0.95, 1.08);
+        let cx = self.focus_ring_x + self.focus_ring_w * 0.5;
+        let cy = self.focus_ring_y + self.focus_ring_h * 0.5;
+        let w = self.focus_ring_w * scale;
+        let h = self.focus_ring_h * scale;
+        let x = cx - w * 0.5;
+        let y = cy - h * 0.5;
+        let radius = l.px(14.0).clamp(10.0, 14.0);
+
+        let glow_a = (88.0 * alpha).round() as u8;
+        let green_a = (255.0 * alpha).round() as u8;
+        let white_a = (245.0 * alpha).round() as u8;
+
+        draw_glow_rounded_rect_clipped(
+            &mut self.rgba,
+            bw,
+            bh,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            l.px(15.0).max(10.0),
+            [46, 232, 98, glow_a],
+            clip_y0,
+            clip_y1,
+        );
+        stroke_rounded_rect_aa_clipped(
+            &mut self.rgba,
+            bw,
+            bh,
+            x - 3.0,
+            y - 3.0,
+            w + 6.0,
+            h + 6.0,
+            radius + 3.0,
+            3.2,
+            [58, 255, 112, green_a],
+            clip_y0,
+            clip_y1,
+        );
+        stroke_rounded_rect_aa_clipped(
+            &mut self.rgba,
+            bw,
+            bh,
+            x - 0.5,
+            y - 0.5,
+            w + 1.0,
+            h + 1.0,
+            radius + 0.5,
+            1.8,
+            [255, 255, 255, white_a],
+            clip_y0,
+            clip_y1,
+        );
     }
 
     /// Renders the vertical `# A..Z` (or `Z..A #`) index rail on the right edge of Your Games & All Games.
@@ -3873,23 +4147,6 @@ impl CloudUi {
             clip_y1,
         );
 
-        if focused {
-            draw_glow_rounded_rect_clipped(
-                &mut self.rgba,
-                bw,
-                bh,
-                x as f32,
-                cy as f32,
-                w as f32,
-                h as f32,
-                radius,
-                l.px(14.0).max(9.0),
-                [42, 206, 86, 82],
-                clip_y0,
-                clip_y1,
-            );
-        }
-
         // Cover art with true SDF sub-pixel AA corners & smooth bilinear scaling, clipped to viewport
         let key = format!("poster_{}", game.product_id);
         if let Some(art) = self.art.get(&key) {
@@ -4034,52 +4291,22 @@ impl CloudUi {
             clip_y1,
         );
 
-        // Vector-AA dual focus ring (clipped to viewport)
-        if focused {
-            stroke_rounded_rect_aa_clipped(
-                &mut self.rgba,
-                bw,
-                bh,
-                x as f32 - 3.0,
-                cy as f32 - 3.0,
-                w as f32 + 6.0,
-                h as f32 + 6.0,
-                radius + 3.0,
-                3.0,
-                GREEN_BRIGHT,
-                clip_y0,
-                clip_y1,
-            );
-            stroke_rounded_rect_aa_clipped(
-                &mut self.rgba,
-                bw,
-                bh,
-                x as f32 - 0.5,
-                cy as f32 - 0.5,
-                w as f32 + 1.0,
-                h as f32 + 1.0,
-                radius + 0.5,
-                1.8,
-                WHITE,
-                clip_y0,
-                clip_y1,
-            );
-        } else {
-            stroke_rounded_rect_aa_clipped(
-                &mut self.rgba,
-                bw,
-                bh,
-                x as f32,
-                cy as f32,
-                w as f32,
-                h as f32,
-                radius,
-                1.2,
-                [255, 255, 255, if hovered { 92 } else { 32 }],
-                clip_y0,
-                clip_y1,
-            );
-        }
+        // Subtle glass border on all cards (the animated jumping neon focus frame renders on top!)
+        let _ = GREEN_BRIGHT;
+        stroke_rounded_rect_aa_clipped(
+            &mut self.rgba,
+            bw,
+            bh,
+            x as f32,
+            cy as f32,
+            w as f32,
+            h as f32,
+            radius,
+            1.2,
+            [255, 255, 255, if hovered { 92 } else { 32 }],
+            clip_y0,
+            clip_y1,
+        );
     }
 
     /// Smooth full-black-to-transparent bottom gradient scrim behind the action prompts and keybinds.

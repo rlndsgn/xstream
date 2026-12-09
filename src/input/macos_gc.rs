@@ -508,6 +508,27 @@ impl InputManager {
         }
     }
 
+    /// Fires a subtle, crisp CoreHaptics tactile tick for UI navigation, tab switches, and presses.
+    pub fn pulse_ui_haptic(&mut self, kind: super::UiHaptic) {
+        if self.raw.is_null() || self.cached_snaps.is_empty() || self.rumble_gain <= 0.0 {
+            return;
+        }
+        let (left_pct, right_pct, dur_ms): (f32, f32, u32) = match kind {
+            super::UiHaptic::Move => (0.0, 0.15, 18),
+            super::UiHaptic::Tab => (0.06, 0.21, 26),
+            super::UiHaptic::Confirm => (0.14, 0.25, 42),
+            super::UiHaptic::Back => (0.10, 0.10, 24),
+            super::UiHaptic::Blocked => (0.18, 0.12, 36),
+        };
+        let gain = self.rumble_gain.clamp(0.0, 1.5);
+        let left = (left_pct * gain).clamp(0.0, 0.40);
+        let right = (right_pct * gain).clamp(0.0, 0.45);
+        let target_id = self.active_slot_id.unwrap_or(0);
+        unsafe {
+            xb_macos_gamepad_rumble(self.raw, target_id, left, right, 0.0, 0.0, dur_ms);
+        }
+    }
+
     /// Routes all 4 Xbox rumble motors (Left/Right Handles + Left/Right Impulse Triggers)
     /// directly to native macOS `CoreHaptics` (`CHHapticEngine`).
     pub fn apply_vibration(&mut self, vib: VibrationReport) {

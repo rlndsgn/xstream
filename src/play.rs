@@ -1,15 +1,17 @@
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, UiSound};
 use crate::auth::{AuthClient, BootCapabilities, XCloudCredentials, XHomeCredentials};
 use crate::awdl::AwdlSuppressor;
 use crate::config::{is_always_remote_stamped, save_always_remote_stamp};
 use crate::diagnose::{
     FlightEvent, SessionDiagnostics, SessionFlightHeader, SessionFlightRecorder,
 };
-use crate::input::{AppAction, InputManager, MenuNav};
+use crate::input::{AppAction, InputManager, MenuNav, UiHaptic};
 use crate::platform::{self, StreamingActivityGuard, ThreadRole};
 use crate::power::{PowerEvent, PowerMonitor, SuspendClockDetector};
 use crate::protocol::input::GamepadInputFrame;
-use crate::render::cloud_ui::{CLOUD_UI_H, CLOUD_UI_W, CloudUi, CloudUiAction, ControllerFamily};
+use crate::render::cloud_ui::{
+    CLOUD_UI_H, CLOUD_UI_W, CloudUi, CloudUiAction, ControllerFamily, UiFeedback,
+};
 use crate::render::hud::{
     BootConsole, BootLogLevel, BootMenuOption, BootStatusEvent, HudCanvas, HudSnapshot,
     SystemPowerReading, read_system_power_status,
@@ -684,6 +686,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             &power_monitor,
             &mut focus_guards,
             &mut input_mgr,
+            initial_audio_engine.as_ref(),
             &mut boot_console,
             route_badge,
             #[cfg(target_os = "linux")]
@@ -2027,8 +2030,21 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             diagnostics.audio_underruns += a.underruns;
             diagnostics.audio_drift_trims += a.drift_trims;
         }
-        // Drop PipeWire / CoreAudio / SDL audio cleanly across sleep so resume never glitches audio
-        drop(audio_engine.take());
+        // Drop PipeWire / CoreAudio / SDL audio cleanly across sleep/quit so resume never glitches;
+        // when returning to the Cloud UI or switching sessions, preserve the open engine so UI sounds
+        // stay instant with zero device churn.
+        if matches!(
+            reason,
+            SessionLoopExit::GoingToSleep(_)
+                | SessionLoopExit::WokeFromSleep
+                | SessionLoopExit::UserQuit
+        ) {
+            drop(audio_engine.take());
+        } else if initial_audio_engine.is_none() {
+            initial_audio_engine = audio_engine.take();
+        } else {
+            drop(audio_engine.take());
+        }
         #[cfg(not(target_os = "macos"))]
         if cursor_hidden {
             sdl.mouse().show_cursor(true);
@@ -2271,6 +2287,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         &power_monitor,
                         &mut focus_guards,
                         &mut input_mgr,
+                        initial_audio_engine.as_ref(),
                         &mut boot_console,
                         route_badge,
                         #[cfg(target_os = "linux")]
@@ -2321,6 +2338,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     &power_monitor,
                     &mut focus_guards,
                     &mut input_mgr,
+                    initial_audio_engine.as_ref(),
                     &mut boot_console,
                     route_badge,
                     #[cfg(target_os = "linux")]
@@ -2913,6 +2931,24 @@ enum CloudScreenOutcome {
     QuitApp,
 }
 
+fn emit_ui_feedback(
+    fb: UiFeedback,
+    audio_engine: Option<&AudioEngine>,
+    input_mgr: &mut InputManager,
+) {
+    let (sound, haptic) = match fb {
+        UiFeedback::Move => (UiSound::Move, UiHaptic::Move),
+        UiFeedback::Tab => (UiSound::Tab, UiHaptic::Tab),
+        UiFeedback::Confirm => (UiSound::Confirm, UiHaptic::Confirm),
+        UiFeedback::Back => (UiSound::Back, UiHaptic::Back),
+        UiFeedback::Blocked => (UiSound::Blocked, UiHaptic::Blocked),
+    };
+    if let Some(audio) = audio_engine {
+        audio.play_ui_sound(sound);
+    }
+    input_mgr.pulse_ui_haptic(haptic);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_boot_and_select_session(
     mut rt: tokio::runtime::Runtime,
@@ -2922,6 +2958,7 @@ fn run_boot_and_select_session(
     power_monitor: &PowerMonitor,
     focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
+    audio_engine: Option<&AudioEngine>,
     boot_console: &mut BootConsole,
     route_badge: &str,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
@@ -3085,6 +3122,7 @@ fn run_boot_and_select_session(
                 power_monitor,
                 focus_guards,
                 input_mgr,
+                audio_engine,
                 boot_console,
                 #[cfg(target_os = "linux")]
                 vulkan_presenter,
@@ -3125,6 +3163,7 @@ fn run_boot_and_select_session(
                 power_monitor,
                 focus_guards,
                 input_mgr,
+                audio_engine,
                 boot_console,
                 route_badge,
                 #[cfg(target_os = "linux")]
@@ -3216,6 +3255,7 @@ fn run_cloud_and_select_next_session(
     power_monitor: &PowerMonitor,
     focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
+    audio_engine: Option<&AudioEngine>,
     boot_console: &mut BootConsole,
     route_badge: &str,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
@@ -3231,6 +3271,7 @@ fn run_cloud_and_select_next_session(
             power_monitor,
             focus_guards,
             input_mgr,
+            audio_engine,
             boot_console,
             route_badge,
             #[cfg(target_os = "linux")]
@@ -3309,6 +3350,7 @@ fn run_cloud_and_select_next_session(
                         power_monitor,
                         focus_guards,
                         input_mgr,
+                        audio_engine,
                         boot_console,
                         #[cfg(target_os = "linux")]
                         vulkan_presenter,
@@ -3374,6 +3416,7 @@ fn run_bios_boot_selector(
     power_monitor: &PowerMonitor,
     focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
+    audio_engine: Option<&AudioEngine>,
     boot_console: &mut BootConsole,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
     sdl_presenter: &mut Option<DesktopPresenter>,
@@ -3541,16 +3584,20 @@ fn run_bios_boot_selector(
             nav.confirm = true;
         }
         if nav.back {
+            emit_ui_feedback(UiFeedback::Back, audio_engine, input_mgr);
             return BiosSelectorChoice::Quit;
         }
         if nav.up {
             selected = if selected == 0 { 2 } else { selected - 1 };
             boot_console.set_menu_selected(selected);
+            emit_ui_feedback(UiFeedback::Move, audio_engine, input_mgr);
         } else if nav.down {
             selected = (selected + 1) % 3;
             boot_console.set_menu_selected(selected);
+            emit_ui_feedback(UiFeedback::Move, audio_engine, input_mgr);
         }
         if nav.confirm {
+            emit_ui_feedback(UiFeedback::Confirm, audio_engine, input_mgr);
             return match selected {
                 0 => BiosSelectorChoice::RemotePlay,
                 1 => BiosSelectorChoice::CloudGames,
@@ -3575,6 +3622,7 @@ fn run_cloud_ui_screen(
     power_monitor: &PowerMonitor,
     focus_guards: &mut FocusGuards,
     input_mgr: &mut InputManager,
+    audio_engine: Option<&AudioEngine>,
     boot_console: &mut BootConsole,
     route_badge: &str,
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
@@ -3714,6 +3762,7 @@ fn run_cloud_ui_screen(
                     power_monitor,
                     focus_guards,
                     input_mgr,
+                    audio_engine,
                     boot_console,
                     route_badge,
                     #[cfg(target_os = "linux")]
@@ -4049,6 +4098,9 @@ fn run_cloud_ui_screen(
 
         if matches!(action, CloudUiAction::None) && nav.any() {
             action = ui.handle_nav(nav);
+        }
+        for fb in ui.drain_feedback() {
+            emit_ui_feedback(fb, audio_engine, input_mgr);
         }
 
         if let Some(open_osk) = ui.take_keyboard_request() {
