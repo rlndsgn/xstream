@@ -46,6 +46,9 @@ pub struct SdlTextureCache<'a> {
     texture: Option<Texture<'a>>,
     hud_texture: Option<Texture<'a>>,
     boot_texture: Option<Texture<'a>>,
+    ui_texture: Option<Texture<'a>>,
+    ui_width: u32,
+    ui_height: u32,
     width: u32,
     height: u32,
     format: Option<PixelFormatEnum>,
@@ -58,15 +61,34 @@ impl<'a> SdlTextureCache<'a> {
             texture: None,
             hud_texture: None,
             boot_texture: None,
+            ui_texture: None,
+            ui_width: 0,
+            ui_height: 0,
             width: 0,
             height: 0,
             format: None,
         }
     }
 
-    /// Drops the boot console texture once the first video frame arrives (frees VRAM).
+    /// Drops the boot console & UI textures once the first video frame arrives (frees VRAM).
     pub fn release_boot_texture(&mut self) {
         self.boot_texture = None;
+        self.ui_texture = None;
+        self.ui_width = 0;
+        self.ui_height = 0;
+    }
+
+    fn ensure_ui_texture(&mut self, w: u32, h: u32) -> Result<&mut Texture<'a>> {
+        if self.ui_texture.is_none() || self.ui_width != w || self.ui_height != h {
+            let tex = self
+                .creator
+                .create_texture_streaming(PixelFormatEnum::ABGR8888, w, h)
+                .map_err(|e| anyhow!("SDL2 create UI texture ({w}x{h}) failed: {e}"))?;
+            self.ui_texture = Some(tex);
+            self.ui_width = w;
+            self.ui_height = h;
+        }
+        Ok(self.ui_texture.as_mut().expect("ui texture initialized"))
     }
 
     fn ensure_boot_texture(&mut self) -> Result<&mut Texture<'a>> {
@@ -177,6 +199,10 @@ impl SdlPresenter {
 
     pub fn set_window_title(&mut self, title: &str) {
         let _ = self.canvas.window_mut().set_title(title);
+    }
+
+    pub fn output_size(&self) -> (u32, u32) {
+        self.canvas.window().size()
     }
 
     pub fn toggle_fullscreen(&mut self) -> Result<bool> {
@@ -332,6 +358,31 @@ impl SdlPresenter {
         self.canvas
             .copy(tex, None, Some(Rect::new(dx, dy, dw, dh)))
             .map_err(|e| anyhow!("SDL2 boot copy failed: {e}"))?;
+        self.canvas.present();
+        Ok(())
+    }
+
+    /// Presents an arbitrary RGBA8888 UI frame (e.g. 1280x720 Xbox Cloud UI), aspect-fit.
+    pub fn present_rgba<'a>(
+        &mut self,
+        cache: &mut SdlTextureCache<'a>,
+        rgba: &[u8],
+        img_w: u32,
+        img_h: u32,
+    ) -> Result<()> {
+        let (out_w, out_h) = self
+            .canvas
+            .output_size()
+            .map_err(|e| anyhow!("SDL2 canvas.output_size failed: {e}"))?;
+        let tex = cache.ensure_ui_texture(img_w, img_h)?;
+        tex.update(None, rgba, (img_w * 4) as usize)
+            .map_err(|e| anyhow!("SDL2 UI texture update failed: {e}"))?;
+        self.canvas.set_draw_color(Color::RGB(16, 16, 16));
+        self.canvas.clear();
+        let (dx, dy, dw, dh) = compute_aspect_rect(out_w, out_h, img_w, img_h);
+        self.canvas
+            .copy(tex, None, Some(Rect::new(dx, dy, dw, dh)))
+            .map_err(|e| anyhow!("SDL2 UI copy failed: {e}"))?;
         self.canvas.present();
         Ok(())
     }

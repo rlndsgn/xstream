@@ -36,10 +36,18 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// Configuration for a live xHome WebRTC streaming session (headless or playable).
+/// Configuration for a live xHome or xCloud WebRTC streaming session (headless or playable).
 #[derive(Debug, Clone)]
 pub struct SessionRunConfig {
     pub server_id: String,
+    /// When `Some(title_id)`, launches an Xbox Cloud Gaming session (`POST /v5/sessions/cloud/play`)
+    /// instead of xHome Remote Play (`POST /v5/sessions/home/play`).
+    pub cloud_title_id: Option<String>,
+    /// Optional fallback Azure region names passed to `/v5/sessions/cloud/play`.
+    pub fallback_regions: Vec<String>,
+    /// Saved MSA refresh token used to mint an xCloud MSAL transfer token if the blade enters
+    /// `ReadyToConnect`.
+    pub msa_refresh_token: Option<String>,
     pub console_name: String,
     pub resolution: ResolutionProfile,
     pub max_video_bitrate_kbps: u32,
@@ -433,16 +441,27 @@ async fn run_streaming_session_guarded(
     let primary_local_ip = local_ifaces[0].ip;
     let primary_local_addr = SocketAddr::new(IpAddr::V4(primary_local_ip), local_port);
 
+    let is_cloud = cfg.cloud_title_id.is_some();
+    let mode_tag = if is_cloud { "xCloud" } else { "xHome" };
+    let target_id = cfg
+        .cloud_title_id
+        .as_deref()
+        .unwrap_or(cfg.server_id.as_str());
+
     println!();
     println!(
-        "=== Starting xHome Session: {} ({}) ===",
-        cfg.console_name, cfg.server_id
+        "=== Starting {mode_tag} Session: {} ({}) ===",
+        cfg.console_name, target_id
     );
     println!(
         "Target: {} @ 60fps | Max Bitrate: {} kbps | Strict LAN: {}",
         cfg.resolution.label(),
         cfg.max_video_bitrate_kbps,
-        if cfg.strict_lan { "ON" } else { "OFF" }
+        if cfg.strict_lan && !is_cloud {
+            "ON"
+        } else {
+            "OFF"
+        }
     );
     println!("Local UDP socket bound on port {local_port} ({socket_buf_info}); advertising real IPv4 host candidates:");
     for iface in &local_ifaces {
@@ -462,19 +481,32 @@ async fn run_streaming_session_guarded(
                 local_port,
                 granted_rcvbuf / 1024
             ),
-            next_busy: Some(format!("Starting xHome session ({})...", cfg.console_name)),
+            next_busy: Some(format!(
+                "Starting {mode_tag} session ({})...",
+                cfg.console_name
+            )),
         },
     );
 
-    // 3. Start xHome session and wait for console provisioning
-    let start = xhome.start_session(&cfg.server_id, &cfg.locale).await?;
+    // 3. Start xHome or xCloud session and wait for provisioning
+    let start = if let Some(title_id) = cfg.cloud_title_id.as_deref() {
+        xhome
+            .start_cloud_session(title_id, &cfg.locale, &cfg.fallback_regions)
+            .await?
+    } else {
+        xhome.start_session(&cfg.server_id, &cfg.locale).await?
+    };
     let session_path = start.session_path.clone();
     emit_status(
         &sinks.status_tx,
         BootStatusEvent::Step {
             level: BootLogLevel::Ok,
-            done: "xHome session created".into(),
-            next_busy: Some("Waiting for console to provision...".into()),
+            done: format!("{mode_tag} session created"),
+            next_busy: Some(if is_cloud {
+                "Waiting for Xbox Cloud blade to provision...".into()
+            } else {
+                "Waiting for console to provision...".into()
+            }),
         },
     );
 
@@ -497,7 +529,7 @@ async fn run_streaming_session_guarded(
     // Tear down cleanly via REST DELETE FIRST (bounded to 800 ms so sleep suspend stays snappy)
     // so the Xbox displays ONLY ONE "stopped playing remotely" toast. Only fall back to
     // flushing DTLS close_notify over LAN UDP if the REST DELETE fails or times out.
-    info!("Tearing down xHome session {session_path}...");
+    info!("Tearing down {mode_tag} session {session_path}...");
     let delete_res = match tokio::time::timeout(
         Duration::from_millis(800),
         xhome.stop_session(&session_path),
@@ -505,28 +537,28 @@ async fn run_streaming_session_guarded(
     .await
     {
         Ok(res) => res,
-        Err(_) => Err(anyhow!("DELETE xHome session timed out (>800ms)")),
+        Err(_) => Err(anyhow!("DELETE {mode_tag} session timed out (>800ms)")),
     };
     match (&delete_res, session_result) {
         (Ok(()), Ok(_cleanup_handles)) => {
-            println!("[SESSION] Cleanly terminated Remote Play session on Xbox.");
+            println!("[SESSION] Cleanly terminated {mode_tag} session.");
             Ok(())
         }
         (Err(del_err), Ok(Some((mut rtc, udp)))) => {
-            warn!("Failed to DELETE xHome session ({del_err}); sending DTLS close_notify fallback...");
+            warn!("Failed to DELETE {mode_tag} session ({del_err}); sending DTLS close_notify fallback...");
             flush_dtls_close(&mut rtc, &udp);
             Ok(())
         }
         (Err(del_err), Ok(None)) => {
-            warn!("Failed to cleanly DELETE xHome session: {del_err}");
+            warn!("Failed to cleanly DELETE {mode_tag} session: {del_err}");
             Ok(())
         }
         (Ok(()), Err(e)) => {
-            println!("[SESSION] Cleanly terminated Remote Play session on Xbox.");
+            println!("[SESSION] Cleanly terminated {mode_tag} session.");
             Err(e)
         }
         (Err(del_err), Err(e)) => {
-            warn!("Failed to cleanly DELETE xHome session: {del_err}");
+            warn!("Failed to cleanly DELETE {mode_tag} session: {del_err}");
             Err(e)
         }
     }
@@ -559,20 +591,93 @@ async fn run_session_inner(
     cmd_rx: &mut mpsc::UnboundedReceiver<InputCommand>,
     sinks: MediaSinks,
 ) -> Result<Option<(Rtc, UdpSocket)>> {
-    println!("[SIGNALING] Waiting for console to provision...");
-    let ready = tokio::select! {
-        res = xhome.wait_until_ready(session_path, Duration::from_secs(45)) => res?,
+    let is_cloud = cfg.cloud_title_id.is_some();
+    let provision_timeout = if is_cloud {
+        Duration::from_secs(15 * 60)
+    } else {
+        Duration::from_secs(45)
+    };
+    let status_tx_clone = sinks.status_tx.clone();
+    println!(
+        "[SIGNALING] Waiting for {} to provision...",
+        if is_cloud { "cloud blade" } else { "console" }
+    );
+    let mut ready = tokio::select! {
+        res = xhome.wait_until_ready_with_progress(session_path, provision_timeout, |st| {
+            if st.state.eq_ignore_ascii_case("WaitingForResources") {
+                let eta = st
+                    .waiting_times
+                    .as_ref()
+                    .and_then(|w| w.estimated_total_wait_s.or(w.estimated_provisioning_s));
+                let msg = match eta {
+                    Some(secs) if secs >= 60 => format!(
+                        "In xCloud queue (est. ~{}m {}s) - press B/Esc to cancel",
+                        secs / 60,
+                        secs % 60
+                    ),
+                    Some(secs) if secs > 0 => format!(
+                        "In xCloud queue (est. ~{secs}s) - press B/Esc to cancel"
+                    ),
+                    _ => "In xCloud queue (waiting for cloud blade)...".into(),
+                };
+                emit_status(&status_tx_clone, BootStatusEvent::Busy(msg));
+            }
+        }) => res?,
         _ = wait_for_cancel_cmd(cmd_rx) => {
-            println!("[SIGNALING] Cancelled before console finished provisioning.");
+            println!("[SIGNALING] Cancelled before provisioning finished.");
             return Ok(None);
         }
     };
-    println!("[SIGNALING] Console ready (state={})", ready.state);
+
+    // xCloud blades commonly pause at `ReadyToConnect` waiting for a short-lived MSAL console
+    // transfer token (`POST /{session_path}/connect`) before transitioning to `Provisioned`.
+    if is_cloud && ready.state.eq_ignore_ascii_case("ReadyToConnect") {
+        if let Some(refresh_token) = cfg.msa_refresh_token.as_deref() {
+            println!("[SIGNALING] Cloud blade ReadyToConnect -> sending MSAL transfer auth (/connect)...");
+            emit_status(
+                &sinks.status_tx,
+                BootStatusEvent::Busy("Authorizing Xbox Cloud blade (/connect)...".into()),
+            );
+            let auth_client = crate::auth::AuthClient::new()?;
+            let lpt = auth_client.fetch_cloud_transfer_token(refresh_token).await?;
+            xhome.connect_cloud_session(session_path, &lpt).await?;
+            emit_status(
+                &sinks.status_tx,
+                BootStatusEvent::Step {
+                    level: BootLogLevel::Ok,
+                    done: "Cloud blade authorized (/connect)".into(),
+                    next_busy: Some("Finalizing Xbox Cloud blade provisioning...".into()),
+                },
+            );
+            ready = tokio::select! {
+                res = xhome.wait_until_provisioned_with_progress(
+                    session_path,
+                    Duration::from_secs(90),
+                    |_| {},
+                ) => res?,
+                _ = wait_for_cancel_cmd(cmd_rx) => {
+                    println!("[SIGNALING] Cancelled after /connect.");
+                    return Ok(None);
+                }
+            };
+        } else {
+            warn!("xCloud reached ReadyToConnect without msa_refresh_token; attempting SDP directly");
+        }
+    }
+    println!(
+        "[SIGNALING] {} ready (state={})",
+        if is_cloud { "Cloud blade" } else { "Console" },
+        ready.state
+    );
     emit_status(
         &sinks.status_tx,
         BootStatusEvent::Step {
             level: BootLogLevel::Ok,
-            done: format!("Console provisioned (state={})", ready.state),
+            done: format!(
+                "{} provisioned (state={})",
+                if is_cloud { "Cloud blade" } else { "Console" },
+                ready.state
+            ),
             next_busy: Some(format!(
                 "Negotiating SDP Offer/Answer (H.264 {}kbps)...",
                 cfg.max_video_bitrate_kbps
@@ -758,7 +863,7 @@ async fn run_session_inner(
             if let (Some(ip), Some(port)) = (summary.ip, summary.port) {
                 remote_relay_addrs.insert(SocketAddr::new(ip, port));
             }
-            if cfg.strict_lan && has_same_subnet_lan {
+            if cfg.strict_lan && !is_cloud && has_same_subnet_lan {
                 skipped_relay_count += 1;
                 println!("  [BLOCKED by --strict-lan] {tag:<24} {norm}");
                 continue;

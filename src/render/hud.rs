@@ -46,6 +46,20 @@ struct BootLogEntry {
     text: String,
 }
 
+/// Interactive option rendered inside the retro BIOS boot menu selector.
+#[derive(Debug, Clone)]
+pub struct BootMenuOption {
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+struct BootMenuState {
+    heading: String,
+    options: Vec<BootMenuOption>,
+    selected: usize,
+}
+
 /// Barebones retro BIOS / kernel-style boot terminal rendered directly into an RGBA8888 bitmap
 /// during startup and sleep-wake reconnects. Vanishes with 0% CPU/GPU cost on frame #1.
 pub struct BootConsole {
@@ -60,6 +74,7 @@ pub struct BootConsole {
     footer_right: String,
     entries: Vec<BootLogEntry>,
     active_busy: Option<String>,
+    menu: Option<BootMenuState>,
     dirty: bool,
     spinner_idx: usize,
     last_spinner_tick: std::time::Instant,
@@ -85,6 +100,7 @@ impl BootConsole {
             footer_right: footer_right.into(),
             entries: Vec::with_capacity(32),
             active_busy: None,
+            menu: None,
             dirty: true,
             spinner_idx: 0,
             last_spinner_tick: now,
@@ -99,9 +115,49 @@ impl BootConsole {
         self.footer_left = "[B / ESC] CANCEL".into();
         self.entries.clear();
         self.active_busy = None;
+        self.menu = None;
         self.spinner_idx = 0;
         self.last_spinner_tick = now;
         self.dirty = true;
+    }
+
+    /// Shows an interactive BIOS selector box inside the boot screen (e.g. Remote Play vs xCloud).
+    pub fn set_menu(&mut self, heading: impl Into<String>, options: Vec<BootMenuOption>, selected: usize) {
+        let clamped = if options.is_empty() {
+            0
+        } else {
+            selected.min(options.len() - 1)
+        };
+        self.menu = Some(BootMenuState {
+            heading: heading.into(),
+            options,
+            selected: clamped,
+        });
+        self.active_busy = None;
+        self.footer_left = "[UP/DN] SELECT  [A/ENTER] BOOT  [B/ESC] QUIT".into();
+        self.dirty = true;
+    }
+
+    pub fn set_menu_selected(&mut self, selected: usize) {
+        if let Some(ref mut menu) = self.menu {
+            let clamped = if menu.options.is_empty() {
+                0
+            } else {
+                selected.min(menu.options.len() - 1)
+            };
+            if menu.selected != clamped {
+                menu.selected = clamped;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn clear_menu(&mut self) {
+        if self.menu.is_some() {
+            self.menu = None;
+            self.footer_left = "[B / ESC] CANCEL".into();
+            self.dirty = true;
+        }
     }
 
     pub fn set_footer_left(&mut self, text: impl Into<String>) {
@@ -239,10 +295,10 @@ impl BootConsole {
         draw_rgba_text_1x(rgba, w, h, badge_x, 10, &badge, CYAN);
         draw_rgba_text_1x(rgba, w, h, 14, 24, &truncate(&self.hw_line, 86), MUTED);
 
-        // Scrolling terminal log area: y = 50 .. 366 (12px line height -> up to 25 lines)
-        const MAX_VISIBLE_LINES: usize = 25;
-        let busy_slots = usize::from(self.active_busy.is_some());
-        let max_history = MAX_VISIBLE_LINES.saturating_sub(busy_slots);
+        // Scrolling terminal log area: shrinks cleanly above the BIOS boot menu when active.
+        let max_visible_lines: usize = if self.menu.is_some() { 11 } else { 25 };
+        let busy_slots = usize::from(self.active_busy.is_some() && self.menu.is_none());
+        let max_history = max_visible_lines.saturating_sub(busy_slots);
         let start_idx = self.entries.len().saturating_sub(max_history);
 
         let mut y = 50u32;
@@ -260,7 +316,66 @@ impl BootConsole {
             y += 12;
         }
 
-        if let Some(ref busy) = self.active_busy {
+        if let Some(ref menu) = self.menu {
+            const BOX_BG: [u8; 4] = [8, 14, 21, 255];
+            const SEL_BG: [u8; 4] = [16, 78, 34, 255];
+            const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+            let row_h = 34u32;
+            let box_x = 18u32;
+            let box_w = w - 36;
+            let box_h = 32 + (menu.options.len() as u32) * row_h + 8;
+            let box_y = (h - 26 - box_h - 8).max(y + 8);
+
+            fill_rgba_rect(rgba, w, h, box_x, box_y, box_w, box_h, BOX_BG);
+            // Crisp 1px BIOS border + 2px top green bar
+            fill_rgba_rect(rgba, w, h, box_x, box_y, box_w, 2, GREEN);
+            fill_rgba_rect(rgba, w, h, box_x, box_y + box_h - 1, box_w, 1, RULE);
+            fill_rgba_rect(rgba, w, h, box_x, box_y, 1, box_h, RULE);
+            fill_rgba_rect(rgba, w, h, box_x + box_w - 1, box_y, 1, box_h, RULE);
+
+            draw_rgba_text_1x(
+                rgba,
+                w,
+                h,
+                box_x + 12,
+                box_y + 10,
+                &truncate(&menu.heading, 78),
+                CYAN,
+            );
+            fill_rgba_rect(rgba, w, h, box_x + 8, box_y + 24, box_w - 16, 1, RULE);
+
+            for (idx, opt) in menu.options.iter().enumerate() {
+                let ry = box_y + 30 + (idx as u32) * row_h;
+                let selected = idx == menu.selected;
+                if selected {
+                    fill_rgba_rect(rgba, w, h, box_x + 8, ry, box_w - 16, row_h - 4, SEL_BG);
+                    fill_rgba_rect(rgba, w, h, box_x + 8, ry, 4, row_h - 4, GREEN);
+                }
+                let prefix = if selected { ">" } else { " " };
+                let title_line = format!("{prefix} [{}] {}", idx + 1, opt.label);
+                draw_rgba_text_1x(
+                    rgba,
+                    w,
+                    h,
+                    box_x + 18,
+                    ry + 5,
+                    &truncate(&title_line, 76),
+                    if selected { WHITE } else { TEXT },
+                );
+                if !opt.detail.is_empty() {
+                    draw_rgba_text_1x(
+                        rgba,
+                        w,
+                        h,
+                        box_x + 60,
+                        ry + 17,
+                        &truncate(&opt.detail, 70),
+                        if selected { GREEN } else { MUTED },
+                    );
+                }
+            }
+        } else if let Some(ref busy) = self.active_busy {
             const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
             let spin = SPINNER[self.spinner_idx % SPINNER.len()];
             let ts = format!(
@@ -609,6 +724,52 @@ impl HudCanvas {
             }
             cx += 11;
         }
+    }
+
+    /// Renders the in-game Quick Stream Menu (opened via long-press `View+Menu` or `F1`) directly
+    /// into the existing alpha-blended `560x172` HUD overlay slot (works on Metal, Vulkan, & SDL2).
+    pub fn render_quick_menu(&mut self, header: &str, items: &[&str], selected: usize) {
+        const BG: [u8; 4] = [12, 16, 22, 238];
+        const SEL_BG: [u8; 4] = [16, 108, 32, 248];
+        const GREEN: [u8; 4] = [74, 222, 128, 255];
+        const WHITE: [u8; 4] = [255, 255, 255, 255];
+        const TEXT: [u8; 4] = [215, 222, 232, 255];
+        const MUTED: [u8; 4] = [148, 163, 184, 255];
+
+        for px in self.rgba.as_chunks_mut::<4>().0 {
+            *px = BG;
+        }
+        // Border + Xbox green accent bar
+        self.fill_rect(0, 0, self.width, 2, GREEN);
+        self.fill_rect(0, self.height - 1, self.width, 1, [255, 255, 255, 48]);
+        self.fill_rect(self.width - 1, 0, 1, self.height, [255, 255, 255, 48]);
+        self.fill_rect(0, 0, 4, self.height, GREEN);
+
+        self.draw_text(14, 10, &truncate(header, 48), GREEN);
+        self.fill_rect(12, 28, self.width - 24, 1, [255, 255, 255, 36]);
+
+        let row_h = 24u32;
+        for (idx, item) in items.iter().take(5).enumerate() {
+            let y = 34 + (idx as u32) * row_h;
+            let is_sel = idx == selected;
+            if is_sel {
+                self.fill_rect(10, y - 2, self.width - 20, row_h - 2, SEL_BG);
+                self.fill_rect(10, y - 2, 4, row_h - 2, GREEN);
+            }
+            let line = if is_sel {
+                format!("> {item}")
+            } else {
+                format!("  {item}")
+            };
+            self.draw_text(18, y + 3, &truncate(&line, 46), if is_sel { WHITE } else { TEXT });
+        }
+
+        self.draw_text_small(
+            14,
+            self.height - 14,
+            "UP/DOWN: SELECT   A/ENTER: CONFIRM   B/ESC: RESUME",
+            MUTED,
+        );
     }
 
     /// Compact 1x (5x7 px, 7px pitch) text for longer hint line (~75 chars in 560px).

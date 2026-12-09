@@ -84,6 +84,25 @@ pub struct TokenStore {
     pub uhs: Option<String>,
     #[serde(default)]
     pub market: Option<String>,
+    #[serde(default)]
+    pub xcloud_gs_token: Option<String>,
+    #[serde(default)]
+    pub xcloud_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub xcloud_regions: Vec<LoginRegion>,
+    /// `"xgpuweb"` (paid Game Pass Cloud) or `"xgpuwebf2p"` (free-to-play cloud).
+    #[serde(default)]
+    pub xcloud_offering: Option<String>,
+    #[serde(default)]
+    pub xcloud_f2p_gs_token: Option<String>,
+    #[serde(default)]
+    pub xcloud_f2p_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub xcloud_f2p_regions: Vec<LoginRegion>,
+    #[serde(default)]
+    pub gamertag: Option<String>,
+    #[serde(default)]
+    pub gamerpic_url: Option<String>,
 }
 
 impl TokenStore {
@@ -106,21 +125,61 @@ impl TokenStore {
             && expires_at > Utc::now() + Duration::minutes(5)
     }
 
-    /// Picks the preferred region (`preference` match -> `is_default` -> first region).
-    pub fn select_region(&self, preference: Option<&str>) -> Option<&LoginRegion> {
-        if let Some(pref) = preference.filter(|s| !s.trim().is_empty())
-            && let Some(found) = self
-                .xhome_regions
-                .iter()
-                .find(|r| r.name.eq_ignore_ascii_case(pref))
-        {
-            return Some(found);
-        }
-        self.xhome_regions
-            .iter()
-            .find(|r| r.is_default)
-            .or_else(|| self.xhome_regions.first())
+    /// Returns true if the cached xCloud gsToken is present, has regions, and has >5 minutes left.
+    pub fn is_xcloud_valid(&self) -> bool {
+        let Some(token) = &self.xcloud_gs_token else {
+            return false;
+        };
+        let Some(expires_at) = self.xcloud_expires_at else {
+            return false;
+        };
+        !token.is_empty()
+            && !self.xcloud_regions.is_empty()
+            && expires_at > Utc::now() + Duration::minutes(5)
     }
+
+    /// Returns true if the cached xCloud F2P (`xgpuwebf2p`) gsToken is valid.
+    pub fn is_xcloud_f2p_valid(&self) -> bool {
+        let Some(token) = &self.xcloud_f2p_gs_token else {
+            return false;
+        };
+        let Some(expires_at) = self.xcloud_f2p_expires_at else {
+            return false;
+        };
+        !token.is_empty()
+            && !self.xcloud_f2p_regions.is_empty()
+            && expires_at > Utc::now() + Duration::minutes(5)
+    }
+
+    /// Picks the preferred xHome region (`preference` match -> `is_default` -> first region).
+    pub fn select_region(&self, preference: Option<&str>) -> Option<&LoginRegion> {
+        select_region_from(&self.xhome_regions, preference)
+    }
+
+    /// Picks the preferred xCloud region (`preference` match -> `is_default` -> first region).
+    pub fn select_xcloud_region(&self, preference: Option<&str>) -> Option<&LoginRegion> {
+        select_region_from(&self.xcloud_regions, preference)
+    }
+
+    /// Picks the preferred xCloud F2P region.
+    pub fn select_xcloud_f2p_region(&self, preference: Option<&str>) -> Option<&LoginRegion> {
+        select_region_from(&self.xcloud_f2p_regions, preference)
+    }
+}
+
+fn select_region_from<'a>(
+    regions: &'a [LoginRegion],
+    preference: Option<&str>,
+) -> Option<&'a LoginRegion> {
+    if let Some(pref) = preference.filter(|s| !s.trim().is_empty())
+        && let Some(found) = regions.iter().find(|r| r.name.eq_ignore_ascii_case(pref))
+    {
+        return Some(found);
+    }
+    regions
+        .iter()
+        .find(|r| r.is_default)
+        .or_else(|| regions.first())
 }
 
 /// Returns the default token file path (`~/.config/xstream/tokens.json` on Linux/SteamOS,
@@ -140,6 +199,178 @@ pub fn default_config_path() -> Result<PathBuf> {
 pub fn default_report_path() -> Result<PathBuf> {
     let base = dirs::config_dir().context("Could not determine OS config directory")?;
     Ok(base.join("xstream").join("last_session_report.txt"))
+}
+
+/// Returns the OS cache directory for downloaded xCloud cover-art images.
+pub fn default_art_cache_dir() -> Result<PathBuf> {
+    let base = dirs::cache_dir()
+        .or_else(dirs::config_dir)
+        .context("Could not determine OS cache directory")?;
+    Ok(base.join("xstream").join("art"))
+}
+
+/// Returns the cache path for the install-fingerprinted "Always Remote" boot stamp.
+/// Stored outside `config.json` and keyed to the installed app bundle/AppImage identity so
+/// deleting and redownloading/reinstalling the app automatically asks the user again.
+pub fn default_boot_stamp_path() -> Result<PathBuf> {
+    let base = dirs::cache_dir()
+        .or_else(dirs::config_dir)
+        .context("Could not determine OS cache directory")?;
+    Ok(base.join("xstream").join("install_boot_stamp.json"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct InstallBootStamp {
+    always_remote: bool,
+    install_fingerprint: String,
+}
+
+/// Computes a filesystem fingerprint for the currently installed app binary/bundle.
+///
+/// - macOS `.app` bundle: bundle directory `(dev, ino, created/mtime)` + executable `(ino, size, mtime)`
+/// - Linux `.AppImage`: `$APPIMAGE` file `(dev, ino, size, mtime)`
+/// - Fallback (dev/CLI binary): `current_exe()` `(dev, ino, size, mtime)`
+///
+/// Deleting and redownloading the app produces a new inode and creation/modification timestamp,
+/// automatically invalidating any "Always Remote" stamp without touching `config.json` or
+/// breaking macOS code signatures / read-only AppImages.
+pub fn compute_install_fingerprint_for(
+    appimage_env: Option<&std::ffi::OsStr>,
+    current_exe: Option<&Path>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+
+    if let Some(appimage) = appimage_env.filter(|s| !s.is_empty()) {
+        let p = Path::new(appimage);
+        if let Some(meta_sig) = path_fingerprint(p) {
+            parts.push(format!("appimage:{}:{meta_sig}", p.display()));
+        }
+    }
+
+    if let Some(exe) = current_exe {
+        // On macOS, detect enclosing `*.app` bundle (`.../xStream.app/Contents/MacOS/xstream`).
+        if let Some(bundle_dir) = find_enclosing_macos_app_bundle(exe)
+            && let Some(meta_sig) = path_fingerprint(bundle_dir)
+        {
+            parts.push(format!("bundle:{}:{meta_sig}", bundle_dir.display()));
+        }
+        if let Some(meta_sig) = path_fingerprint(exe) {
+            parts.push(format!("exe:{}:{meta_sig}", exe.display()));
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("|"))
+    }
+}
+
+fn find_enclosing_macos_app_bundle(exe: &Path) -> Option<&Path> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension().and_then(|s| s.to_str()) == Some("app") {
+        Some(app_dir)
+    } else {
+        None
+    }
+}
+
+fn path_fingerprint(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ctime_ns = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "dev={}:ino={}:sz={}:c={ctime_ns}:m={mtime_ns}",
+            meta.dev(),
+            meta.ino(),
+            meta.len()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(format!("sz={}:c={ctime_ns}:m={mtime_ns}", meta.len()))
+    }
+}
+
+pub fn current_install_fingerprint() -> Option<String> {
+    let appimage = std::env::var_os("APPIMAGE");
+    let exe = std::env::current_exe().ok();
+    compute_install_fingerprint_for(appimage.as_deref(), exe.as_deref())
+}
+
+/// Returns `true` only if the user chose "Always Remote" for THIS exact app installation.
+pub fn is_always_remote_stamped() -> bool {
+    let Ok(path) = default_boot_stamp_path() else {
+        return false;
+    };
+    let Some(cur_fp) = current_install_fingerprint() else {
+        return false;
+    };
+    is_always_remote_stamped_at(&path, &cur_fp)
+}
+
+fn is_always_remote_stamped_at(path: &Path, current_fp: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(stamp) = serde_json::from_str::<InstallBootStamp>(&raw) else {
+        return false;
+    };
+    stamp.always_remote && stamp.install_fingerprint == current_fp
+}
+
+/// Stamps "Always Remote" for the current app installation (reset automatically on reinstall).
+pub fn save_always_remote_stamp() -> Result<()> {
+    let path = default_boot_stamp_path()?;
+    let fp = current_install_fingerprint()
+        .context("Could not compute install fingerprint for current binary")?;
+    save_always_remote_stamp_at(&path, fp)
+}
+
+fn save_always_remote_stamp_at(path: &Path, install_fingerprint: String) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create cache directory {}", parent.display()))?;
+    }
+    let stamp = InstallBootStamp {
+        always_remote: true,
+        install_fingerprint,
+    };
+    let json = serde_json::to_string_pretty(&stamp)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json.as_bytes())?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Clears any saved "Always Remote" stamp.
+pub fn clear_always_remote_stamp() -> Result<()> {
+    let path = default_boot_stamp_path()?;
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
 }
 
 /// Resolves the preferred session flight-recorder log path:
@@ -274,11 +505,35 @@ mod tests {
             ],
             uhs: None,
             market: Some("US".into()),
+            xcloud_gs_token: None,
+            xcloud_expires_at: None,
+            xcloud_regions: Vec::new(),
+            xcloud_offering: None,
+            xcloud_f2p_gs_token: None,
+            xcloud_f2p_expires_at: None,
+            xcloud_f2p_regions: Vec::new(),
+            gamertag: None,
+            gamerpic_url: None,
         };
 
         assert_eq!(store.select_region(None).unwrap().name, "UkSouth");
         assert_eq!(store.select_region(Some("westus2")).unwrap().name, "WestUS2");
         assert_eq!(store.select_region(Some("nonexistent")).unwrap().name, "UkSouth");
+    }
+
+    #[test]
+    fn install_boot_stamp_resets_when_fingerprint_changes() {
+        let dir = std::env::temp_dir().join(format!("xstream_stamp_test_{}", std::process::id()));
+        let stamp_path = dir.join("install_boot_stamp.json");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!is_always_remote_stamped_at(&stamp_path, "fp-install-1"));
+        save_always_remote_stamp_at(&stamp_path, "fp-install-1".into()).unwrap();
+        assert!(is_always_remote_stamped_at(&stamp_path, "fp-install-1"));
+        // Simulates deleting & redownloading the app (new inode / creation timestamp):
+        assert!(!is_always_remote_stamped_at(&stamp_path, "fp-install-2"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

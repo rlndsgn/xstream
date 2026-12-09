@@ -4,7 +4,10 @@
 //! `USER_INTERACTIVE` queue, drives true 4-motor Xbox impulse-trigger haptics (Left/Right Handle
 //! + Left/Right Trigger via `CHHapticEngine`), and merges keyboard controls from AppKit `NSWindow`.
 
-use super::{AppAction, PadRawState, merge_pad_states, pick_stronger_axis};
+use super::{
+    AppAction, MenuNav, MenuNavTracker, PadRawState, QUICK_MENU_HOLD_MS, merge_pad_states,
+    pick_stronger_axis,
+};
 use crate::protocol::input::{GamepadButtons, GamepadInputFrame, VibrationReport};
 use crate::render::metal_macos::{
     KEYMOD_CMD, KEYMOD_CTRL, RawMacosWinEvent, WIN_EVENT_CLOSE, WIN_EVENT_FOCUS_LOST,
@@ -13,6 +16,7 @@ use crate::render::metal_macos::{
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
+use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
 const XB_MAX_GAMEPADS: usize = 8;
@@ -51,6 +55,8 @@ pub const KEY_BACKQUOTE: i32 = 28;
 pub const KEY_F3: i32 = 29;
 pub const KEY_F5: i32 = 30;
 pub const KEY_F11: i32 = 31;
+pub const KEY_2: i32 = 32;
+pub const KEY_F1: i32 = 33;
 
 #[repr(C)]
 struct XbMacosGamepadManager {
@@ -165,7 +171,9 @@ pub struct InputManager {
     rumble_gain: f32,
 
     held_keys: HashSet<i32>,
-    hud_chord_latched: bool,
+    chord_pressed_at: Option<Instant>,
+    chord_long_fired: bool,
+    menu_nav: MenuNavTracker,
     last_pad_buttons: GamepadButtons,
     last_change_gen: u64,
     cached_snaps: Vec<XbGamepadSnapshot>,
@@ -183,7 +191,9 @@ impl InputManager {
             deadzone: deadzone.clamp(0.0, 0.45),
             rumble_gain: rumble_gain.clamp(0.0, 4.0),
             held_keys: HashSet::new(),
-            hud_chord_latched: false,
+            chord_pressed_at: None,
+            chord_long_fired: false,
+            menu_nav: MenuNavTracker::default(),
             last_pad_buttons: GamepadButtons::NONE,
             last_change_gen: 0,
             cached_snaps: Vec::with_capacity(XB_MAX_GAMEPADS),
@@ -329,12 +339,26 @@ impl InputManager {
         changed
     }
 
+    /// Checks whether a currently held `View + Menu` chord has crossed the long-press threshold
+    /// (~450ms) to open the in-game Quick Stream Menu.
+    pub fn tick_chord_timer(&mut self) -> AppAction {
+        if let Some(started) = self.chord_pressed_at
+            && !self.chord_long_fired
+            && started.elapsed() >= Duration::from_millis(QUICK_MENU_HOLD_MS)
+        {
+            self.chord_long_fired = true;
+            return AppAction::OpenQuickMenu;
+        }
+        AppAction::None
+    }
+
     /// Polls event-driven `GCController` changes.
     /// Returns `(AppAction, Option<GamepadInputFrame>, boot_cancel_b_pressed)`.
     pub fn poll_gamepad(&mut self) -> (AppAction, Option<GamepadInputFrame>, bool) {
         self.drain_hotplug_events();
-        if !self.refresh_snapshot() {
-            return (AppAction::None, None, false);
+        let changed = self.refresh_snapshot();
+        if !changed {
+            return (self.tick_chord_timer(), None, false);
         }
 
         let mut combined_pad_buttons = GamepadButtons::NONE;
@@ -357,11 +381,19 @@ impl InputManager {
         let hud_chord = GamepadButtons::VIEW.union(GamepadButtons::MENU);
         let chord_held = (combined_pad_buttons.0 & hud_chord.0) == hud_chord.0;
         let mut action = AppAction::None;
-        if chord_held && !self.hud_chord_latched {
-            self.hud_chord_latched = true;
-            action = AppAction::ToggleHud;
-        } else if !chord_held {
-            self.hud_chord_latched = false;
+        if chord_held {
+            if self.chord_pressed_at.is_none() {
+                self.chord_pressed_at = Some(Instant::now());
+                self.chord_long_fired = false;
+            } else {
+                action = self.tick_chord_timer();
+            }
+        } else if self.chord_pressed_at.take().is_some() {
+            let was_long = self.chord_long_fired;
+            self.chord_long_fired = false;
+            if !was_long {
+                action = AppAction::ToggleHud;
+            }
         }
 
         let merged = self.build_merged_frame();
@@ -373,6 +405,26 @@ impl InputManager {
         };
 
         (action, changed_frame, b_edge_down)
+    }
+
+    /// Polls edge-triggered D-Pad / Left-Stick / A / B / X / Y / LB / RB navigation for menus.
+    pub fn poll_menu_nav_edges(&mut self) -> MenuNav {
+        self.drain_hotplug_events();
+        let _ = self.refresh_snapshot();
+        let mut btns = GamepadButtons::NONE;
+        let mut lx = 0.0f32;
+        let mut ly = 0.0f32;
+        for s in &self.cached_snaps {
+            btns = btns.union(GamepadButtons(s.buttons));
+            lx = pick_stronger_axis(lx, s.lx);
+            ly = pick_stronger_axis(ly, s.ly);
+        }
+        self.last_pad_buttons = btns;
+        self.menu_nav.update(btns, lx, ly)
+    }
+
+    pub fn reset_menu_nav(&mut self) {
+        self.menu_nav.reset();
     }
 
     /// Returns `(a_edge, b_edge)` for lightweight modal screens (`gui_prompt.rs`).
@@ -422,6 +474,9 @@ impl InputManager {
                     }
                     if ev.key == KEY_F11 || (cmd_or_ctrl && ev.key == KEY_F) {
                         return (AppAction::ToggleFullscreen, None);
+                    }
+                    if ev.key == KEY_F1 {
+                        return (AppAction::OpenQuickMenu, None);
                     }
                     if ev.key == KEY_F3 || ev.key == KEY_BACKQUOTE {
                         return (AppAction::ToggleHud, None);

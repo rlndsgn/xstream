@@ -20,7 +20,10 @@ typedef enum XbWinEventKind {
     XB_WIN_EVENT_RESIZED = 6,
     XB_WIN_EVENT_KEY_DOWN = 7,
     XB_WIN_EVENT_KEY_UP = 8,
-    XB_WIN_EVENT_WAKE = 9
+    XB_WIN_EVENT_WAKE = 9,
+    XB_WIN_EVENT_MOUSE_MOVE = 10,
+    XB_WIN_EVENT_MOUSE_DOWN = 11,
+    XB_WIN_EVENT_SCROLL = 12
 } XbWinEventKind;
 
 typedef enum XbAppKeyCode {
@@ -55,7 +58,9 @@ typedef enum XbAppKeyCode {
     XB_KEY_BACKQUOTE = 28,
     XB_KEY_F3 = 29,
     XB_KEY_F5 = 30,
-    XB_KEY_F11 = 31
+    XB_KEY_F11 = 31,
+    XB_KEY_2 = 32,
+    XB_KEY_F1 = 33
 } XbAppKeyCode;
 
 #define XB_KEYMOD_CTRL (1u << 0)
@@ -68,6 +73,7 @@ typedef struct XbWinEvent {
     int32_t repeat;
     uint32_t width;
     uint32_t height;
+    uint32_t char_code;
 } XbWinEvent;
 
 /**
@@ -128,6 +134,12 @@ size_t xb_macos_window_wait_events(
     XbWinEvent *out_events,
     size_t max_events
 );
+
+/**
+ * Enables or disables cursor auto-hide after mouse inactivity (enabled during streaming,
+ * disabled while navigating pointer-friendly menus such as the Cloud UI).
+ */
+void xb_macos_window_set_cursor_auto_hide(XbMacosWindow *win, int32_t enabled);
 
 /**
  * Thread-safe wakeup signal: wakes `xb_macos_window_wait_events()` on the main thread immediately.

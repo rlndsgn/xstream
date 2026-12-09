@@ -15,12 +15,13 @@ use xstream::config::{
     default_config_path, default_token_path, load_app_config, load_tokens, save_app_config,
 };
 use xstream::diagnose::run_diagnose;
-use xstream::play::{PlayOptions, ReconnectContext, run_playable_client};
+use xstream::play::{BootModePreference, PlayOptions, ReconnectContext, run_playable_client};
 use xstream::protocol::input::GamepadButtons;
 use xstream::render::PresentModePref;
 use xstream::render::gui_prompt::{run_graphical_device_login, show_graphical_error};
 use xstream::webrtc::lan::discover_local_ipv4_interfaces;
 use xstream::webrtc::{InputCommand, SessionRunConfig, run_headless_session};
+use xstream::xcloud::XCloudCatalogClient;
 use xstream::xhome::wake::{ping_xbox_udp, wake_console};
 use xstream::xhome::{RemoteConsole, ResolutionProfile, XHomeClient};
 
@@ -122,6 +123,9 @@ enum Commands {
 
     /// List all paired Xbox consoles available for Remote Play (/v6/servers/home)
     Consoles,
+
+    /// Probe Xbox Cloud Gaming access (Game Pass or Free-to-Play) and list playable cloud titles
+    CloudTitles,
 
     /// View or save persistent defaults in ~/.config/xstream/config.json (used for 1-click AppImage launch)
     Config {
@@ -302,6 +306,18 @@ enum Commands {
         /// macOS only: disable automatic focus-aware AWDL (`awdl0`) Wi-Fi hitch suppression for this session
         #[arg(long)]
         no_awdl_suppress: bool,
+
+        /// Skip BIOS boot selector and launch straight into Remote Play on your Xbox
+        #[arg(long, conflicts_with_all = ["cloud", "boot_menu"])]
+        xbox: bool,
+
+        /// Skip BIOS boot selector and launch straight into the Xbox Cloud Gaming library UI
+        #[arg(long, conflicts_with_all = ["xbox", "boot_menu"])]
+        cloud: bool,
+
+        /// Always show the 3-option BIOS boot selector even if Always Remote Play was stamped
+        #[arg(long, conflicts_with_all = ["xbox", "cloud"])]
+        boot_menu: bool,
     },
 
     /// Connect headlessly via str0m Sans-I/O WebRTC, verify direct LAN ICE + RTP stats, and optionally inject gamepad input
@@ -400,6 +416,9 @@ fn main() -> Result<()> {
         strict_hw_decode: false,
         force_sdl: false,
         no_awdl_suppress: false,
+        xbox: false,
+        cloud: false,
+        boot_menu: false,
     });
 
     match command {
@@ -700,6 +719,47 @@ fn main() -> Result<()> {
             rt.block_on(run_diagnose(target_ip, count, interval_ms))
         }
 
+        Commands::CloudTitles => rt.block_on(async {
+            let auth = AuthClient::new()?;
+            let caps = auth
+                .probe_boot_capabilities(&token_path, cli.region.as_deref(), true)
+                .await?;
+            let Some(xcloud) = caps.xcloud else {
+                println!("No Xbox Cloud Gaming entitlement found on this account/region.");
+                return Ok(());
+            };
+            println!(
+                "=== Xbox Cloud Gaming ({} | Region: {} | Market: {}) ===",
+                xcloud.tier.label(),
+                xcloud.region_name,
+                xcloud.market
+            );
+            if let Some(gtg) = &xcloud.gamertag {
+                println!("Gamertag: {gtg}");
+            }
+            let catalog_client = XCloudCatalogClient::new()?;
+            let catalog = catalog_client
+                .fetch_catalog(&xcloud, &app_cfg.locale)
+                .await?;
+            println!(
+                "Playable now: {} title(s) | Total catalog: {} title(s)",
+                catalog.playable_now.len(),
+                catalog.all_games.len()
+            );
+            for (idx, g) in catalog.playable_now.iter().take(25).enumerate() {
+                let art = if g.poster_url.is_some() { "poster=OK" } else { "poster=none" };
+                let hero = if g.hero_url.is_some() { "hero=OK" } else { "hero=none" };
+                println!(
+                    "  {:2}. {:<36} titleId={:<24} pid={} ({art}, {hero})",
+                    idx + 1,
+                    g.title,
+                    g.title_id,
+                    g.product_id
+                );
+            }
+            Ok(())
+        }),
+
         Commands::Play {
             console,
             resolution,
@@ -719,6 +779,9 @@ fn main() -> Result<()> {
             strict_hw_decode,
             force_sdl,
             no_awdl_suppress,
+            xbox,
+            cloud,
+            boot_menu,
         } => {
             let res_profile = resolution
                 .map(ResolutionProfile::from)
@@ -758,10 +821,22 @@ fn main() -> Result<()> {
 
                 // Open the Vulkan/SDL window IMMEDIATELY with the retro BIOS boot terminal while
                 // auth refresh, console discovery, Wake-on-Xbox, and WebRTC signaling run live.
+                let boot_mode = if xbox {
+                    BootModePreference::ForceXbox
+                } else if cloud {
+                    BootModePreference::ForceCloud
+                } else if boot_menu {
+                    BootModePreference::ForceBootMenu
+                } else {
+                    BootModePreference::Auto
+                };
                 let initial_label = eff_console.clone().unwrap_or_else(|| "Xbox".into());
                 let opts = PlayOptions {
                     session: SessionRunConfig {
                         server_id: String::new(),
+                        cloud_title_id: None,
+                        fallback_regions: Vec::new(),
+                        msa_refresh_token: None,
                         console_name: initial_label,
                         resolution: res_profile,
                         max_video_bitrate_kbps: eff_bitrate,
@@ -773,6 +848,7 @@ fn main() -> Result<()> {
                         interactive: false,
                         quiet_live_stdout: true,
                     },
+                    boot_mode,
                     present_mode: pm,
                     fullscreen: eff_fullscreen,
                     show_hud: eff_hud,
@@ -878,6 +954,9 @@ fn main() -> Result<()> {
 
             let run_cfg = SessionRunConfig {
                 server_id: chosen.server_id,
+                cloud_title_id: None,
+                fallback_regions: Vec::new(),
+                msa_refresh_token: None,
                 console_name: chosen.device_name,
                 resolution: res_profile,
                 max_video_bitrate_kbps: bitrate_kbps,

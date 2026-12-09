@@ -11,4 +11,5 @@ pub mod protocol;
 pub mod render;
 pub mod video;
 pub mod webrtc;
+pub mod xcloud;
 pub mod xhome;

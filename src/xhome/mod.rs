@@ -63,11 +63,14 @@ pub struct RemoteConsole {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionStartResponse {
-    #[serde(rename = "sessionId")]
+    #[serde(rename = "sessionId", default)]
     pub session_id: String,
     #[serde(rename = "sessionPath")]
     pub session_path: String,
+    #[serde(default)]
     pub state: String,
+    #[serde(rename = "queueConfig", default)]
+    pub queue_config: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +80,16 @@ pub struct SessionStateResponse {
     pub detailed_session_state: i64,
     #[serde(rename = "errorDetails")]
     pub error_details: Option<SessionErrorDetails>,
+    #[serde(rename = "waitingTimes")]
+    pub waiting_times: Option<SessionWaitingTimes>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SessionWaitingTimes {
+    #[serde(rename = "estimatedProvisioningTimeInSeconds", default)]
+    pub estimated_provisioning_s: Option<u64>,
+    #[serde(rename = "estimatedTotalWaitTimeInSeconds", default)]
+    pub estimated_total_wait_s: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -307,11 +320,155 @@ impl XHomeClient {
         Ok(parsed)
     }
 
-    /// Polls `GET /{session_path}/state` until the console reaches `Provisioned` or `ReadyToConnect`.
+    /// Starts an Xbox Cloud Gaming (`xCloud`) session via `POST /v5/sessions/cloud/play`.
+    pub async fn start_cloud_session(
+        &self,
+        title_id: &str,
+        locale: &str,
+        fallback_regions: &[String],
+    ) -> Result<SessionStartResponse> {
+        let url = self.endpoint("/v5/sessions/cloud/play");
+        let payload = StartHomeSessionBody {
+            client_session_id: "",
+            title_id,
+            system_update_group: "",
+            settings: StartStreamSettings {
+                nano_version: "V3;WebrtcTransport.dll",
+                enable_optional_data_collection: false,
+                enable_text_to_speech: false,
+                high_contrast: 0,
+                locale,
+                use_ice_connection: false,
+                timezone_offset_minutes: 0,
+                sdk_type: "web",
+                os_name: "windows",
+            },
+            server_id: "",
+            fallback_region_names: fallback_regions.to_vec(),
+        };
+
+        let resp = self
+            .apply_headers(self.http.post(&url))
+            .json(&payload)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("POST /v5/sessions/cloud/play failed (HTTP {status}): {body}");
+        }
+
+        let mut parsed: SessionStartResponse = serde_json::from_str(&body)
+            .with_context(|| format!("Failed to parse xCloud session start response: {body}"))?;
+        if parsed.session_id.is_empty() {
+            parsed.session_id = parsed
+                .session_path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+        }
+        info!(
+            "xCloud session started: title={} id={} path={} state={} queued={}",
+            title_id,
+            parsed.session_id,
+            parsed.session_path,
+            if parsed.state.is_empty() {
+                "Provisioning"
+            } else {
+                parsed.state.as_str()
+            },
+            parsed.queue_config.is_some()
+        );
+        Ok(parsed)
+    }
+
+    /// Finalizes xCloud blade authorization when `GET /{session_path}/state` returns
+    /// `ReadyToConnect` by sending `POST /{session_path}/connect` with a short-lived MSAL
+    /// console transfer token (`PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN`).
+    pub async fn connect_cloud_session(&self, session_path: &str, user_token: &str) -> Result<()> {
+        let url = self.endpoint(&format!("{}/connect", session_path.trim_end_matches('/')));
+        let payload = serde_json::json!({
+            "userToken": user_token,
+        });
+        let resp = self
+            .apply_headers(self.http.post(&url))
+            .json(&payload)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("POST /connect failed (HTTP {status}): {body}");
+        }
+        info!("xCloud session /connect accepted (HTTP {status})");
+        Ok(())
+    }
+
+    /// Best-effort fetch of estimated queue wait time in seconds via `GET /v1/waittime/{title_id}`.
+    pub async fn get_cloud_wait_time(&self, title_id: &str) -> Result<Option<u64>> {
+        let url = self.endpoint(&format!("/v1/waittime/{title_id}"));
+        let resp = self
+            .apply_headers(self.http.get(&url))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let val: Value = resp.json().await?;
+        let secs = val
+            .get("estimatedTotalWaitTimeInSeconds")
+            .or_else(|| val.get("estimatedAllocationTimeInSeconds"))
+            .and_then(|v| v.as_u64());
+        Ok(secs)
+    }
+
+    /// Polls `GET /{session_path}/state` until the console/blade reaches `Provisioned` or `ReadyToConnect`.
     pub async fn wait_until_ready(
         &self,
         session_path: &str,
         timeout: Duration,
+    ) -> Result<SessionStateResponse> {
+        self.wait_until_ready_with_progress(session_path, timeout, |_| {})
+            .await
+    }
+
+    /// Polls `GET /{session_path}/state` with live progress callbacks (for cloud blade queue ETAs).
+    /// Returns when state reaches `Provisioned` or `ReadyToConnect`.
+    pub async fn wait_until_ready_with_progress(
+        &self,
+        session_path: &str,
+        timeout: Duration,
+        on_progress: impl FnMut(&SessionStateResponse),
+    ) -> Result<SessionStateResponse> {
+        self.poll_session_state(session_path, timeout, true, on_progress)
+            .await
+    }
+
+    /// Polls `GET /{session_path}/state` until `Provisioned` (ignoring `ReadyToConnect` after
+    /// `POST /connect` has already been sent for an xCloud session).
+    pub async fn wait_until_provisioned_with_progress(
+        &self,
+        session_path: &str,
+        timeout: Duration,
+        on_progress: impl FnMut(&SessionStateResponse),
+    ) -> Result<SessionStateResponse> {
+        self.poll_session_state(session_path, timeout, false, on_progress)
+            .await
+    }
+
+    async fn poll_session_state(
+        &self,
+        session_path: &str,
+        timeout: Duration,
+        stop_on_ready_to_connect: bool,
+        mut on_progress: impl FnMut(&SessionStateResponse),
     ) -> Result<SessionStateResponse> {
         let url = self.endpoint(&format!("{}/state", session_path.trim_end_matches('/')));
         let deadline = Instant::now() + timeout;
@@ -336,9 +493,11 @@ impl XHomeClient {
                 "Session state: {} (detailed={})",
                 state.state, state.detailed_session_state
             );
+            on_progress(&state);
 
             match state.state.as_str() {
-                "Provisioned" | "ReadyToConnect" => return Ok(state),
+                "Provisioned" => return Ok(state),
+                "ReadyToConnect" if stop_on_ready_to_connect => return Ok(state),
                 "Failed" => {
                     let code = state
                         .error_details
@@ -350,19 +509,24 @@ impl XHomeClient {
                         .as_ref()
                         .and_then(|e| e.message.as_deref())
                         .unwrap_or("No message");
-                    bail!("xHome session failed during provisioning: [{code}] {msg}");
+                    bail!("Session failed during provisioning: [{code}] {msg}");
                 }
                 _ => {}
             }
 
             if Instant::now() >= deadline {
                 bail!(
-                    "Timed out waiting for xHome session to provision (last state: {})",
+                    "Timed out waiting for session to provision (last state: {})",
                     state.state
                 );
             }
 
-            sleep(Duration::from_millis(500)).await;
+            let poll_delay = if state.state.eq_ignore_ascii_case("WaitingForResources") {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(500)
+            };
+            sleep(poll_delay).await;
         }
     }
 
@@ -762,5 +926,18 @@ mod tests {
         assert_eq!(cands[0].sdp_mid, "0");
         assert_eq!(cands[0].sdp_m_line_index, 0);
         assert!(cands[0].candidate.contains("192.168.1.25"));
+    }
+
+    #[test]
+    fn parses_xcloud_session_start_response_without_session_id_or_state() {
+        let raw = r#"{"sessionPath":"v5/sessions/cloud/0c97895d-a7c2-47f2-9d90-0b0d1408222c","queueConfig":"AABBCC"}"#;
+        let parsed: SessionStartResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            parsed.session_path,
+            "v5/sessions/cloud/0c97895d-a7c2-47f2-9d90-0b0d1408222c"
+        );
+        assert_eq!(parsed.queue_config.as_deref(), Some("AABBCC"));
+        assert!(parsed.session_id.is_empty());
+        assert!(parsed.state.is_empty());
     }
 }

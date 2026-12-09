@@ -26,6 +26,7 @@ enum {
     kVK_ANSI_E = 0x0E,
     kVK_ANSI_Y = 0x10,
     kVK_ANSI_1 = 0x12,
+    kVK_ANSI_2 = 0x13,
     kVK_ANSI_3 = 0x14,
     kVK_ANSI_I = 0x22,
     kVK_ANSI_P = 0x23,
@@ -42,6 +43,7 @@ enum {
     kVK_F5 = 0x60,
     kVK_F3 = 0x63,
     kVK_F11 = 0x67,
+    kVK_F1 = 0x7A,
     kVK_LeftArrow = 0x7B,
     kVK_RightArrow = 0x7C,
     kVK_DownArrow = 0x7D,
@@ -75,6 +77,7 @@ static int32_t translate_macos_keycode(unsigned short vk) {
         case kVK_ANSI_Q: return XB_KEY_Q;
         case kVK_ANSI_E: return XB_KEY_E;
         case kVK_ANSI_1: return XB_KEY_1;
+        case kVK_ANSI_2: return XB_KEY_2;
         case kVK_ANSI_3: return XB_KEY_3;
         case kVK_ANSI_P: return XB_KEY_P;
         case kVK_ANSI_G: return XB_KEY_G;
@@ -82,6 +85,7 @@ static int32_t translate_macos_keycode(unsigned short vk) {
         case kVK_ANSI_M: return XB_KEY_M;
         case kVK_ANSI_F: return XB_KEY_F;
         case kVK_ANSI_Grave: return XB_KEY_BACKQUOTE;
+        case kVK_F1: return XB_KEY_F1;
         case kVK_F3: return XB_KEY_F3;
         case kVK_F5: return XB_KEY_F5;
         case kVK_F11: return XB_KEY_F11;
@@ -105,6 +109,7 @@ struct XbMacosWindow {
     XbWindowDelegate *delegate;
     CAMetalLayer *metal_layer;
     BOOL is_fullscreen;
+    BOOL cursor_autohide_enabled;
     BOOL cursor_hidden;
     uint64_t last_mouse_activity_ms;
 
@@ -163,7 +168,7 @@ static void update_cursor_autohide(XbMacosWindow *win) {
     if (!win || !win->window || !win->view) {
         return;
     }
-    if (!win->window.isKeyWindow || win->window.isMiniaturized) {
+    if (!win->cursor_autohide_enabled || !win->window.isKeyWindow || win->window.isMiniaturized) {
         set_cursor_hidden(win, NO);
         return;
     }
@@ -368,16 +373,71 @@ static void ensure_nsapp_initialized(void) {
 
 - (void)keyDown:(NSEvent *)event {
     int32_t key = translate_macos_keycode(event.keyCode);
-    if (key != XB_KEY_UNKNOWN) {
+    uint32_t ch = 0;
+    NSString *chars = event.characters;
+    if (chars && chars.length > 0) {
+        unichar u = [chars characterAtIndex:0];
+        if (u >= 32 && u <= 126) {
+            ch = (uint32_t)u;
+        }
+    }
+    if (key != XB_KEY_UNKNOWN || ch != 0) {
         XbWinEvent ev;
         memset(&ev, 0, sizeof(ev));
         ev.kind = XB_WIN_EVENT_KEY_DOWN;
         ev.key = key;
         ev.mods = translate_mods(event.modifierFlags);
         ev.repeat = event.isARepeat ? 1 : 0;
+        ev.char_code = ch;
         push_win_event(self.owner, ev);
     }
     // Intentionally do NOT call [super keyDown:] to prevent macOS NSBeep on game keys!
+}
+
+- (void)pushNormalizedMouseEvent:(NSEvent *)event kind:(XbWinEventKind)kind {
+    if (!self.owner) {
+        return;
+    }
+    NSRect b = self.bounds;
+    if (b.size.width <= 1.0 || b.size.height <= 1.0) {
+        return;
+    }
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    double nx = pt.x / b.size.width;
+    double ny = 1.0 - (pt.y / b.size.height); // top-down normalized 0..1
+    if (nx < 0.0) nx = 0.0;
+    if (nx > 1.0) nx = 1.0;
+    if (ny < 0.0) ny = 0.0;
+    if (ny > 1.0) ny = 1.0;
+    XbWinEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = (int32_t)kind;
+    ev.width = (uint32_t)(nx * 10000.0 + 0.5);
+    ev.height = (uint32_t)(ny * 10000.0 + 0.5);
+    push_win_event(self.owner, ev);
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    [self pushNormalizedMouseEvent:event kind:XB_WIN_EVENT_MOUSE_MOVE];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    [self pushNormalizedMouseEvent:event kind:XB_WIN_EVENT_MOUSE_DOWN];
+}
+
+- (void)scrollWheel:(NSEvent *)event {
+    if (!self.owner) {
+        return;
+    }
+    double dy = event.scrollingDeltaY;
+    if (dy == 0.0) {
+        return;
+    }
+    XbWinEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = XB_WIN_EVENT_SCROLL;
+    ev.key = (int32_t)(dy > 0.0 ? 1 : -1);
+    push_win_event(self.owner, ev);
 }
 
 - (void)keyUp:(NSEvent *)event {
@@ -534,6 +594,7 @@ XbMacosWindow *xb_macos_window_create(
         win->delegate = delegate;
         win->metal_layer = view.metalLayer;
         win->is_fullscreen = NO;
+        win->cursor_autohide_enabled = YES;
         win->cursor_hidden = NO;
         win->last_mouse_activity_ms = win_monotonic_ms();
         g_active_window = win;
@@ -705,6 +766,18 @@ size_t xb_macos_window_wait_events(
         }
         pump_nsapp_nonblocking(win);
         return drain_queue(win, out_events, max_events);
+    }
+}
+
+void xb_macos_window_set_cursor_auto_hide(XbMacosWindow *win, int32_t enabled) {
+    if (!win) {
+        return;
+    }
+    win->cursor_autohide_enabled = (enabled != 0) ? YES : NO;
+    if (!win->cursor_autohide_enabled) {
+        set_cursor_hidden(win, NO);
+    } else {
+        win->last_mouse_activity_ms = win_monotonic_ms();
     }
 }
 

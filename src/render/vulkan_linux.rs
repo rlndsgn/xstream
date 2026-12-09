@@ -316,6 +316,8 @@ pub struct VulkanLinuxPresenter {
     hud_overlay: HudVulkanOverlay,
     /// Full-screen retro BIOS boot console texture (640x400, nearest-filtered 2x on Deck OLED).
     boot_overlay: HudVulkanOverlay,
+    /// Lazy-allocated full-screen UI texture (e.g. 1280x720 Xbox Cloud Gaming UI, linear-filtered).
+    ui_overlay: Option<HudVulkanOverlay>,
 
     command_pool: vk::CommandPool,
     frames: Vec<FrameSync>,
@@ -634,6 +636,7 @@ impl VulkanLinuxPresenter {
             pipeline,
             hud_overlay,
             boot_overlay,
+            ui_overlay: None,
             command_pool,
             frames,
             frame_idx: 0,
@@ -690,6 +693,10 @@ impl VulkanLinuxPresenter {
         self.needs_swapchain_recreate = true;
     }
 
+    pub fn drawable_size(&self) -> (u32, u32) {
+        self.window.size()
+    }
+
     /// Flushes all cached VA-API DMA-BUF imports and in-flight frame references before a new
     /// `VideoDecoder` starts (e.g. after Steam Deck sleep/wake reconnect). Without this, the new
     /// decoder's freshly allocated `VASurfaceID`s (`0, 1, 2...`) collide with stale pre-sleep
@@ -714,6 +721,41 @@ impl VulkanLinuxPresenter {
         if rgba.len() != (BOOT_WIDTH * BOOT_HEIGHT * 4) as usize {
             bail!("boot console RGBA buffer has wrong size");
         }
+        self.present_overlay_rgba(rgba, true)
+    }
+
+    /// Presents an arbitrary RGBA8888 UI frame (e.g. 1280x720 Xbox Cloud UI), linear-filtered.
+    pub fn present_rgba(&mut self, rgba: &[u8], img_w: u32, img_h: u32) -> Result<()> {
+        if rgba.len() != (img_w * img_h * 4) as usize {
+            bail!("UI RGBA buffer has wrong size");
+        }
+        let need_new = self
+            .ui_overlay
+            .as_ref()
+            .is_none_or(|ov| ov.width != img_w || ov.height != img_h);
+        if need_new {
+            let all_fences: Vec<vk::Fence> = self.frames.iter().map(|f| f.in_flight).collect();
+            unsafe {
+                let _ = self.device.wait_for_fences(&all_fences, true, u64::MAX);
+                if let Some(old) = self.ui_overlay.take() {
+                    old.destroy(&self.device);
+                }
+            }
+            let created = HudVulkanOverlay::new(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.render_pass,
+                img_w,
+                img_h,
+                false,
+            )?;
+            self.ui_overlay = Some(created);
+        }
+        self.present_overlay_rgba(rgba, false)
+    }
+
+    fn present_overlay_rgba(&mut self, rgba: &[u8], use_boot: bool) -> Result<()> {
         if self.needs_swapchain_recreate {
             self.recreate_swapchain()?;
         }
@@ -753,11 +795,18 @@ impl VulkanLinuxPresenter {
             Err(e) => bail!("vkAcquireNextImageKHR(boot) failed: {e:?}"),
         };
         let render_finished = self.swapchain_res.render_finished[image_index as usize];
-        let ov_w = self.boot_overlay.width;
-        let ov_h = self.boot_overlay.height;
+        let ov = if use_boot {
+            &mut self.boot_overlay
+        } else {
+            self.ui_overlay
+                .as_mut()
+                .expect("ui_overlay initialized before present_overlay_rgba")
+        };
+        let ov_w = ov.width;
+        let ov_h = ov.height;
 
         unsafe {
-            std::ptr::copy_nonoverlapping(rgba.as_ptr(), self.boot_overlay.staging_ptr, rgba.len());
+            std::ptr::copy_nonoverlapping(rgba.as_ptr(), ov.staging_ptr, rgba.len());
 
             self.device.reset_fences(&[fence])?;
             self.device
@@ -775,13 +824,13 @@ impl VulkanLinuxPresenter {
                 base_array_layer: 0,
                 layer_count: 1,
             };
-            let old_layout = if self.boot_overlay.initialized {
+            let old_layout = if ov.initialized {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
             } else {
                 vk::ImageLayout::UNDEFINED
             };
             let to_dst = vk::ImageMemoryBarrier::default()
-                .src_access_mask(if self.boot_overlay.initialized {
+                .src_access_mask(if ov.initialized {
                     vk::AccessFlags::SHADER_READ
                 } else {
                     vk::AccessFlags::empty()
@@ -791,7 +840,7 @@ impl VulkanLinuxPresenter {
                 .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(self.boot_overlay.image)
+                .image(ov.image)
                 .subresource_range(range);
             self.device.cmd_pipeline_barrier(
                 cmd_buf,
@@ -816,8 +865,8 @@ impl VulkanLinuxPresenter {
                 });
             self.device.cmd_copy_buffer_to_image(
                 cmd_buf,
-                self.boot_overlay.staging_buffer,
-                self.boot_overlay.image,
+                ov.staging_buffer,
+                ov.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
             );
@@ -828,7 +877,7 @@ impl VulkanLinuxPresenter {
                 .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(self.boot_overlay.image)
+                .image(ov.image)
                 .subresource_range(range);
             self.device.cmd_pipeline_barrier(
                 cmd_buf,
@@ -839,7 +888,10 @@ impl VulkanLinuxPresenter {
                 &[],
                 &[to_read],
             );
-            self.boot_overlay.initialized = true;
+            ov.initialized = true;
+            let ov_pipeline = ov.pipeline;
+            let ov_pipeline_layout = ov.pipeline_layout;
+            let ov_descriptor_set = ov.descriptor_set;
 
             let clear_val = vk::ClearValue {
                 color: vk::ClearColorValue {
@@ -889,14 +941,14 @@ impl VulkanLinuxPresenter {
             self.device.cmd_bind_pipeline(
                 cmd_buf,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.boot_overlay.pipeline,
+                ov_pipeline,
             );
             self.device.cmd_bind_descriptor_sets(
                 cmd_buf,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.boot_overlay.pipeline_layout,
+                ov_pipeline_layout,
                 0,
-                &[self.boot_overlay.descriptor_set],
+                &[ov_descriptor_set],
                 &[],
             );
             self.device.cmd_draw(cmd_buf, 3, 1, 0, 0);
@@ -1820,6 +1872,9 @@ impl Drop for VulkanLinuxPresenter {
             self.clear_surface_cache();
             self.hud_overlay.destroy(&self.device);
             self.boot_overlay.destroy(&self.device);
+            if let Some(ui) = self.ui_overlay.take() {
+                ui.destroy(&self.device);
+            }
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device

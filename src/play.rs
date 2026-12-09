@@ -1,30 +1,36 @@
 use crate::audio::AudioEngine;
-use crate::auth::AuthClient;
+use crate::auth::{AuthClient, BootCapabilities, XCloudCredentials, XHomeCredentials};
 use crate::awdl::AwdlSuppressor;
+use crate::config::{is_always_remote_stamped, save_always_remote_stamp};
 use crate::diagnose::{
     FlightEvent, SessionDiagnostics, SessionFlightHeader, SessionFlightRecorder,
 };
-use crate::input::{AppAction, InputManager};
+use crate::input::{AppAction, InputManager, MenuNav};
 use crate::platform::{self, StreamingActivityGuard, ThreadRole};
 use crate::power::{PowerEvent, PowerMonitor, SuspendClockDetector};
 use crate::protocol::input::GamepadInputFrame;
+use crate::render::cloud_ui::{CLOUD_UI_H, CLOUD_UI_W, CloudUi, CloudUiAction, ControllerFamily};
 use crate::render::hud::{
-    BootConsole, BootLogLevel, BootStatusEvent, HudCanvas, HudSnapshot, SystemPowerReading,
-    read_system_power_status,
+    BootConsole, BootLogLevel, BootMenuOption, BootStatusEvent, HudCanvas, HudSnapshot,
+    SystemPowerReading, read_system_power_status,
 };
 #[cfg(target_os = "macos")]
-use crate::input::macos_gc::{KEY_ESCAPE, KEY_RETURN, KEY_SPACE};
+use crate::input::macos_gc::{
+    KEY_1, KEY_2, KEY_3, KEY_BACKSPACE, KEY_DOWN, KEY_ESCAPE, KEY_F1, KEY_LEFT, KEY_RETURN,
+    KEY_RIGHT, KEY_S, KEY_SPACE, KEY_UP, KEY_W,
+};
 #[cfg(target_os = "macos")]
 use crate::render::metal_macos::{
-    MetalMacosPresenter, RawMacosWinEvent, WIN_EVENT_CLOSE, WIN_EVENT_FOCUS_GAINED,
-    WIN_EVENT_FOCUS_LOST, WIN_EVENT_KEY_DOWN, WIN_EVENT_MINIMIZED, WIN_EVENT_QUIT,
-    wake_macos_window,
+    KEYMOD_CMD, KEYMOD_CTRL, MetalMacosPresenter, RawMacosWinEvent, WIN_EVENT_CLOSE,
+    WIN_EVENT_FOCUS_GAINED, WIN_EVENT_FOCUS_LOST, WIN_EVENT_KEY_DOWN, WIN_EVENT_MINIMIZED,
+    WIN_EVENT_MOUSE_DOWN, WIN_EVENT_MOUSE_MOVE, WIN_EVENT_QUIT, WIN_EVENT_RESIZED,
+    WIN_EVENT_SCROLL, wake_macos_window,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::render::sdl_presenter::{SdlPresenter, SdlTextureCache};
 #[cfg(target_os = "linux")]
 use crate::render::vulkan_linux::{VulkanLinuxPresenter, VulkanPresentTimings};
-use crate::render::{PresentModePref, RenderConfig};
+use crate::render::{PresentModePref, RenderConfig, compute_aspect_rect};
 #[cfg(target_os = "linux")]
 use crate::video::decoder::DecodeBackend;
 use crate::video::decoder::{DecodedFrame, VideoDecoder};
@@ -35,8 +41,9 @@ use crate::webrtc::{
     InputCommand, LiveSessionTelemetry, MediaSinks, SessionEndKind, SessionRunConfig,
     run_streaming_session,
 };
-use crate::xhome::XHomeClient;
+use crate::xcloud::{CloudCatalog, CloudGame, XCloudCatalogClient};
 use crate::xhome::wake::wake_console;
+use crate::xhome::{RemoteConsole, XHomeClient};
 use anyhow::{Result, anyhow};
 #[cfg(not(target_os = "macos"))]
 use sdl2::controller::Button as SdlButton;
@@ -84,9 +91,20 @@ pub struct ReconnectContext {
     pub wake_ip: Option<Ipv4Addr>,
 }
 
+/// Startup boot-target preference (CLI override or automatic adaptive BIOS selector).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BootModePreference {
+    #[default]
+    Auto,
+    ForceXbox,
+    ForceCloud,
+    ForceBootMenu,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlayOptions {
     pub session: SessionRunConfig,
+    pub boot_mode: BootModePreference,
     pub present_mode: PresentModePref,
     pub fullscreen: bool,
     pub show_hud: bool,
@@ -144,6 +162,49 @@ impl DesktopPresenter {
             Self::Sdl(p) => p.toggle_fullscreen(),
             #[cfg(target_os = "macos")]
             Self::Metal(p) => p.toggle_fullscreen(),
+        }
+    }
+
+    fn set_cursor_auto_hide(&mut self, enabled: bool) {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            Self::Sdl(_) => {
+                let _ = enabled;
+            }
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => p.set_cursor_auto_hide(enabled),
+        }
+    }
+
+    fn drawable_size(&self) -> (u32, u32) {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            Self::Sdl(p) => p.output_size(),
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => p.drawable_size(),
+        }
+    }
+
+    fn present_rgba(
+        &mut self,
+        sdl_cache: &mut Option<SdlTextureCache<'_>>,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+    ) -> Result<()> {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            Self::Sdl(p) => {
+                if let Some(cache) = sdl_cache.as_mut() {
+                    p.present_rgba(cache, rgba, w, h)?;
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            Self::Metal(p) => {
+                let _ = sdl_cache;
+                p.present_rgba(rgba, w, h)
+            }
         }
     }
 
@@ -233,10 +294,49 @@ impl DesktopPresenter {
 
 enum SessionLoopExit {
     UserQuit,
+    ReturnToCloudUi,
+    SwitchToRemotePlay,
     SessionEnded,
     StreamStalled,
     GoingToSleep(oneshot::Sender<()>),
     WokeFromSleep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickMenuChoice {
+    Resume,
+    ToggleHud,
+    ReturnToCloudUi,
+    SwitchToRemotePlay,
+    QuitApp,
+}
+
+fn build_quick_menu_items(
+    is_cloud_session: bool,
+    hud_visible: bool,
+    has_xbox: bool,
+    has_xcloud: bool,
+) -> Vec<(&'static str, QuickMenuChoice)> {
+    let mut items = Vec::with_capacity(5);
+    items.push(("RESUME GAME", QuickMenuChoice::Resume));
+    items.push((
+        if hud_visible {
+            "PERFORMANCE HUD: ON  (TOGGLE OFF)"
+        } else {
+            "PERFORMANCE HUD: OFF (TOGGLE ON)"
+        },
+        QuickMenuChoice::ToggleHud,
+    ));
+    if is_cloud_session {
+        items.push(("EXIT GAME -> XCLOUD LIBRARY", QuickMenuChoice::ReturnToCloudUi));
+        if has_xbox {
+            items.push(("SWITCH TO REMOTE PLAY ON XBOX", QuickMenuChoice::SwitchToRemotePlay));
+        }
+    } else if has_xcloud {
+        items.push(("OPEN XCLOUD GAME LIBRARY", QuickMenuChoice::ReturnToCloudUi));
+    }
+    items.push(("QUIT XSTREAM", QuickMenuChoice::QuitApp));
+    items
 }
 
 #[derive(Default)]
@@ -560,7 +660,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             );
         }
     }
-    boot_console.set_busy(Some("Loading xHome credentials...".into()));
+    boot_console.set_busy(Some("Probing Xbox Remote Play & xCloud...".into()));
     if boot_console.tick_and_render_if_needed(true) {
         present_boot_screen(
             &boot_console,
@@ -571,12 +671,15 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         );
     }
 
-    // Resolve auth credentials, discover paired console, and send Wake-on-Xbox while the BIOS
-    // terminal is already live and interactive on screen (zero pre-window black screen!).
-    let (mut current_rt, mut current_xhome, resolved_server_id, resolved_console_name) =
-        match resolve_initial_session_with_boot_console(
+    // Probe BOTH xHome (paired Xbox consoles) and xCloud (Game Pass / Free-to-Play) on every boot,
+    // show the 3-option BIOS Boot Selector when both are available (unless install-stamped Always
+    // Remote), and optionally run the Microsoft-style Cover-Art Cloud UI right inside this window!
+    let mut boot_ctx = BootSessionContext::default();
+    let (mut current_rt, mut current_xhome, mut active_session_cfg) =
+        match run_boot_and_select_session(
             rt,
             &opts,
+            &mut boot_ctx,
             &mut event_pump,
             &power_monitor,
             &mut focus_guards,
@@ -588,21 +691,20 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             &mut sdl_presenter,
             &mut sdl_tex_cache,
         ) {
-            ReconnectOutcome::Reconnected {
+            BootFlowOutcome::StartSession {
                 rt,
                 xhome,
-                server_id,
-                console_name,
-            } => (Some(rt), xhome, server_id, console_name),
-            ReconnectOutcome::UserCancelled => {
+                session_cfg,
+            } => (Some(rt), xhome, session_cfg),
+            BootFlowOutcome::QuitApp => {
                 if focus_guards.awdl.is_active() {
-        info!(
-            "[AWDL] Restoring awdl0 on exit (suppressed {} wakeups during session)",
-            focus_guards.awdl.suppression_count()
-        );
-    }
-    drop(focus_guards);
-    drop(power_monitor);
+                    info!(
+                        "[AWDL] Restoring awdl0 on exit (suppressed {} wakeups during session)",
+                        focus_guards.awdl.suppression_count()
+                    );
+                }
+                drop(focus_guards);
+                drop(power_monitor);
                 drop(sdl_tex_cache);
                 #[cfg(not(target_os = "macos"))]
                 drop(sdl_tex_creator);
@@ -612,11 +714,6 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 return Ok(());
             }
         };
-
-    let mut active_session_cfg = opts.session.clone();
-    active_session_cfg.server_id = resolved_server_id;
-    active_session_cfg.console_name = resolved_console_name;
-    active_session_cfg.quiet_live_stdout = true;
 
     let init_title = format!(
         "XSTREAM | {} | Connecting...",
@@ -940,6 +1037,13 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut last_power_charging = false;
         let mut last_power_sample = Instant::now() - Duration::from_secs(10);
         let mut last_clock_check = Instant::now();
+        let is_cloud_session = active_session_cfg.cloud_title_id.is_some();
+        let mut quick_menu_open = false;
+        let mut quick_menu_sel: usize = 0;
+        let mut quick_menu_dirty = false;
+        if let Some(ref mut pres) = sdl_presenter {
+            pres.set_cursor_auto_hide(true);
+        }
 
         let mut exit_reason: Option<SessionLoopExit> = None;
         let mut last_telemetry: Option<LiveSessionTelemetry> = None;
@@ -992,6 +1096,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 // Coalesce all simultaneous controller axis/button events within one SDL poll batch
                 // into a single 38-byte binary Xbox packet (cuts half-duplex Wi-Fi TX packets by ~65%!).
                 let mut latest_changed_frame: Option<GamepadInputFrame> = None;
+                let mut qm_nav = MenuNav::default();
                 for ev in event_pump.poll_iter() {
                     if matches!(
                         ev,
@@ -1017,13 +1122,68 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         cursor_hidden = false;
                     }
                     update_window_focus_from_event(&ev, &mut focus_guards);
+                    if quick_menu_open {
+                        input_mgr.handle_hotplug_event(&ev);
+                        match ev {
+                            Event::Quit { .. }
+                            | Event::Window {
+                                win_event: sdl2::event::WindowEvent::Close,
+                                ..
+                            } => {
+                                exit_reason = Some(SessionLoopExit::UserQuit);
+                            }
+                            Event::KeyDown {
+                                keycode: Some(Keycode::Q),
+                                keymod,
+                                repeat: false,
+                                ..
+                            } if keymod.intersects(
+                                sdl2::keyboard::Mod::LCTRLMOD
+                                    | sdl2::keyboard::Mod::RCTRLMOD
+                                    | sdl2::keyboard::Mod::LGUIMOD
+                                    | sdl2::keyboard::Mod::RGUIMOD,
+                            ) =>
+                            {
+                                exit_reason = Some(SessionLoopExit::UserQuit);
+                            }
+                            Event::KeyDown {
+                                keycode: Some(Keycode::Up | Keycode::W),
+                                ..
+                            } => qm_nav.up = true,
+                            Event::KeyDown {
+                                keycode: Some(Keycode::Down | Keycode::S),
+                                ..
+                            } => qm_nav.down = true,
+                            Event::KeyDown {
+                                keycode: Some(Keycode::Return | Keycode::Space),
+                                repeat: false,
+                                ..
+                            } => qm_nav.confirm = true,
+                            Event::KeyDown {
+                                keycode: Some(Keycode::Escape | Keycode::F1),
+                                repeat: false,
+                                ..
+                            } => qm_nav.back = true,
+                            Event::ControllerButtonDown { .. }
+                            | Event::ControllerButtonUp { .. }
+                            | Event::ControllerAxisMotion { .. } => {
+                                let _ = input_mgr.handle_sdl_event(&ev);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     process_event(
                         &ev,
                         &mut exit_reason,
                         !first_frame_presented,
+                        is_cloud_session && boot_ctx.has_xcloud(),
                         &mut hud_visible,
                         &mut hud_needs_redraw,
                         &mut hud_needs_present,
+                        &mut quick_menu_open,
+                        &mut quick_menu_sel,
+                        &mut quick_menu_dirty,
                         &mut input_mgr,
                         &mut latest_changed_frame,
                         &cmd_tx,
@@ -1032,11 +1192,41 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         &mut sdl_presenter,
                     );
                 }
+                if !quick_menu_open {
+                    if input_mgr.tick_chord_timer() == AppAction::OpenQuickMenu {
+                        quick_menu_open = true;
+                        quick_menu_sel = 0;
+                        quick_menu_dirty = true;
+                        input_mgr.reset_menu_nav();
+                        let _ = cmd_tx.send(InputCommand::SetGamepadState(GamepadInputFrame::neutral(0)));
+                    }
+                } else {
+                    let pad_nav = input_mgr.poll_menu_nav_edges();
+                    qm_nav.up |= pad_nav.up;
+                    qm_nav.down |= pad_nav.down;
+                    qm_nav.confirm |= pad_nav.confirm;
+                    qm_nav.back |= pad_nav.back;
+                    handle_quick_menu_nav(
+                        qm_nav,
+                        is_cloud_session,
+                        boot_ctx.has_xbox(),
+                        boot_ctx.has_xcloud(),
+                        &mut quick_menu_open,
+                        &mut quick_menu_sel,
+                        &mut quick_menu_dirty,
+                        &mut hud_visible,
+                        &mut hud_needs_redraw,
+                        &mut hud_needs_present,
+                        &mut exit_reason,
+                    );
+                }
                 if !cursor_hidden && last_mouse_activity.elapsed() >= Duration::from_millis(2500) {
                     sdl.mouse().show_cursor(false);
                     cursor_hidden = true;
                 }
-                if let Some(frame) = latest_changed_frame {
+                if !quick_menu_open
+                    && let Some(frame) = latest_changed_frame
+                {
                     let _ = cmd_tx.send(InputCommand::SetGamepadState(frame));
                 }
             }
@@ -1049,53 +1239,118 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 }
 
                 let mut latest_changed_frame: Option<GamepadInputFrame> = None;
+                let mut qm_nav = MenuNav::default();
                 if let Some(DesktopPresenter::Metal(ref mut metal)) = sdl_presenter {
                     metal.poll_events(&mut event_pump.scratch);
                 }
                 for ev in event_pump.scratch.iter() {
                     update_macos_focus_from_event(ev, &mut focus_guards);
+                    if quick_menu_open {
+                        let cmd_or_ctrl = (ev.mods & (KEYMOD_CTRL | KEYMOD_CMD)) != 0;
+                        if matches!(ev.kind, WIN_EVENT_QUIT | WIN_EVENT_CLOSE)
+                            || (ev.kind == WIN_EVENT_KEY_DOWN
+                                && cmd_or_ctrl
+                                && ev.key == crate::input::macos_gc::KEY_Q)
+                        {
+                            exit_reason = Some(SessionLoopExit::UserQuit);
+                        } else if ev.kind == WIN_EVENT_KEY_DOWN {
+                            match ev.key {
+                                KEY_UP | KEY_W => qm_nav.up = true,
+                                KEY_DOWN | KEY_S => qm_nav.down = true,
+                                KEY_RETURN | KEY_SPACE if ev.repeat == 0 => qm_nav.confirm = true,
+                                KEY_ESCAPE | KEY_F1 if ev.repeat == 0 => qm_nav.back = true,
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
                     if !first_frame_presented
                         && ev.kind == WIN_EVENT_KEY_DOWN
                         && ev.key == KEY_ESCAPE
                     {
-                        exit_reason = Some(SessionLoopExit::UserQuit);
+                        exit_reason = Some(if is_cloud_session && boot_ctx.has_xcloud() {
+                            SessionLoopExit::ReturnToCloudUi
+                        } else {
+                            SessionLoopExit::UserQuit
+                        });
                         continue;
                     }
                     let (action, changed) = input_mgr.handle_window_event(ev);
                     if let Some(frame) = changed {
                         latest_changed_frame = Some(frame);
                     }
+                    let was_open = quick_menu_open;
                     apply_app_action(
                         action,
                         &mut exit_reason,
                         &mut hud_visible,
                         &mut hud_needs_redraw,
                         &mut hud_needs_present,
+                        &mut quick_menu_open,
+                        &mut quick_menu_sel,
+                        &mut quick_menu_dirty,
                         &cmd_tx,
                         &mut sdl_presenter,
                     );
+                    if !was_open && quick_menu_open {
+                        input_mgr.reset_menu_nav();
+                        latest_changed_frame = Some(GamepadInputFrame::neutral(0));
+                    }
                 }
 
-                let (gp_action, gp_frame, gp_b_edge) = input_mgr.poll_gamepad();
-                if !first_frame_presented && gp_b_edge {
-                    exit_reason = Some(SessionLoopExit::UserQuit);
-                } else {
-                    if let Some(frame) = gp_frame {
-                        latest_changed_frame = Some(frame);
-                    }
-                    apply_app_action(
-                        gp_action,
-                        &mut exit_reason,
+                if quick_menu_open {
+                    let pad_nav = input_mgr.poll_menu_nav_edges();
+                    qm_nav.up |= pad_nav.up;
+                    qm_nav.down |= pad_nav.down;
+                    qm_nav.confirm |= pad_nav.confirm;
+                    qm_nav.back |= pad_nav.back;
+                    handle_quick_menu_nav(
+                        qm_nav,
+                        is_cloud_session,
+                        boot_ctx.has_xbox(),
+                        boot_ctx.has_xcloud(),
+                        &mut quick_menu_open,
+                        &mut quick_menu_sel,
+                        &mut quick_menu_dirty,
                         &mut hud_visible,
                         &mut hud_needs_redraw,
                         &mut hud_needs_present,
-                        &cmd_tx,
-                        &mut sdl_presenter,
+                        &mut exit_reason,
                     );
-                }
+                } else {
+                    let (gp_action, gp_frame, gp_b_edge) = input_mgr.poll_gamepad();
+                    if !first_frame_presented && gp_b_edge {
+                        exit_reason = Some(if is_cloud_session && boot_ctx.has_xcloud() {
+                            SessionLoopExit::ReturnToCloudUi
+                        } else {
+                            SessionLoopExit::UserQuit
+                        });
+                    } else {
+                        if let Some(frame) = gp_frame {
+                            latest_changed_frame = Some(frame);
+                        }
+                        let was_open = quick_menu_open;
+                        apply_app_action(
+                            gp_action,
+                            &mut exit_reason,
+                            &mut hud_visible,
+                            &mut hud_needs_redraw,
+                            &mut hud_needs_present,
+                            &mut quick_menu_open,
+                            &mut quick_menu_sel,
+                            &mut quick_menu_dirty,
+                            &cmd_tx,
+                            &mut sdl_presenter,
+                        );
+                        if !was_open && quick_menu_open {
+                            input_mgr.reset_menu_nav();
+                            latest_changed_frame = Some(GamepadInputFrame::neutral(0));
+                        }
+                    }
 
-                if let Some(frame) = latest_changed_frame {
-                    let _ = cmd_tx.send(InputCommand::SetGamepadState(frame));
+                    if let Some(frame) = latest_changed_frame {
+                        let _ = cmd_tx.send(InputCommand::SetGamepadState(frame));
+                    }
                 }
             }
             for msg in input_mgr.drain_log_events() {
@@ -1341,9 +1596,24 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             last_telemetry = Some(tel);
         }
 
-        // Redraw HUD bitmap at 2 Hz ONLY while HUD is toggled ON (0% cost when OFF)
+        // Redraw Quick Stream Menu (takes priority over Telemetry HUD) or HUD bitmap at 2 Hz
         let t_hud = Instant::now();
-        if hud_visible
+        if quick_menu_open {
+            if quick_menu_dirty {
+                let items = build_quick_menu_items(
+                    is_cloud_session,
+                    hud_visible,
+                    boot_ctx.has_xbox(),
+                    boot_ctx.has_xcloud(),
+                );
+                let labels: Vec<&str> = items.iter().map(|(l, _)| *l).collect();
+                let header = format!("XSTREAM MENU // {}", active_session_cfg.console_name);
+                hud_canvas.render_quick_menu(&header, &labels, quick_menu_sel);
+                quick_menu_dirty = false;
+                hud_upload_dirty = true;
+                hud_needs_present = true;
+            }
+        } else if hud_visible
             && (hud_needs_redraw || last_hud_redraw.elapsed() >= Duration::from_millis(500))
         {
             let mb = mailbox.stats();
@@ -1453,8 +1723,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 );
             }
 
-            let hud_will_upload = hud_visible && hud_upload_dirty;
-            let hud_arg = if hud_visible {
+            let overlay_visible = quick_menu_open || hud_visible;
+            let hud_will_upload = overlay_visible && hud_upload_dirty;
+            let hud_arg = if overlay_visible {
                 Some((hud_canvas.rgba.as_slice(), hud_upload_dirty))
             } else {
                 None
@@ -1504,7 +1775,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             last_wake_us = frame_wake_us;
             last_client_cpu_us = frame_client_cpu_us;
 
-            if hud_visible && hud_upload_dirty {
+            if overlay_visible && hud_upload_dirty {
                 hud_upload_dirty = false;
             }
             hud_needs_present = false;
@@ -1567,9 +1838,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 );
             }
         } else if hud_needs_present {
-            // Re-present the last cached video frame immediately when HUD toggles or refreshes
-            // during a video/Wi-Fi stall so View+Menu / F3 is ALWAYS responsive (<1 ms).
-            let hud_arg = if hud_visible {
+            // Re-present the last cached video frame immediately when HUD or Quick Menu toggles
+            let overlay_visible = quick_menu_open || hud_visible;
+            let hud_arg = if overlay_visible {
                 Some((hud_canvas.rgba.as_slice(), hud_upload_dirty))
             } else {
                 None
@@ -1594,7 +1865,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             if let Err(e) = redraw_res {
                 debug!("Cached HUD redraw skipped: {e}");
             }
-            if hud_visible && hud_upload_dirty {
+            if overlay_visible && hud_upload_dirty {
                 hud_upload_dirty = false;
             }
             hud_needs_present = false;
@@ -1722,6 +1993,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
         let reason_label = match &reason {
             SessionLoopExit::UserQuit => "UserQuit",
+            SessionLoopExit::ReturnToCloudUi => "ReturnToCloudUi",
+            SessionLoopExit::SwitchToRemotePlay => "SwitchToRemotePlay",
             SessionLoopExit::SessionEnded => "SessionEnded",
             SessionLoopExit::StreamStalled => "StreamStalled",
             SessionLoopExit::GoingToSleep(_) => "GoingToSleep",
@@ -1895,7 +2168,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 }
             }
             SessionLoopExit::SessionEnded
-                if first_frame_presented
+                if !is_cloud_session
+                    && first_frame_presented
                     && webrtc_end_kind == SessionEndKind::ServerDisconnect =>
             {
                 boot_console.reset(
@@ -1941,7 +2215,11 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 let err_msg = format!("{:#}", net_res.unwrap_err());
                 boot_console.push_line(BootLogLevel::Fail, format!("Connect error: {err_msg}"));
                 boot_console.set_busy(None);
-                boot_console.set_footer_left("[A / ENTER] RETRY  |  [B / ESC] EXIT");
+                boot_console.set_footer_left(if is_cloud_session && boot_ctx.has_xcloud() {
+                    "[A / ENTER] RETRY  |  [B / ESC] BACK TO CLOUD LIBRARY"
+                } else {
+                    "[A / ENTER] RETRY  |  [B / ESC] EXIT"
+                });
                 if boot_console.tick_and_render_if_needed(true) {
                     present_boot_screen(
                         &boot_console,
@@ -1977,10 +2255,147 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     );
                     continue 'session_outer;
                 }
+                if is_cloud_session && boot_ctx.has_xcloud() {
+                    let rt_for_ui = current_rt
+                        .take()
+                        .ok_or_else(|| anyhow!("Missing Tokio runtime for Cloud UI"))?;
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref mut vk) = vulkan_presenter {
+                        vk.reset_for_new_stream();
+                    }
+                    match run_cloud_and_select_next_session(
+                        rt_for_ui,
+                        &opts,
+                        &mut boot_ctx,
+                        &mut event_pump,
+                        &power_monitor,
+                        &mut focus_guards,
+                        &mut input_mgr,
+                        &mut boot_console,
+                        route_badge,
+                        #[cfg(target_os = "linux")]
+                        &mut vulkan_presenter,
+                        &mut sdl_presenter,
+                        &mut sdl_tex_cache,
+                    ) {
+                        BootFlowOutcome::StartSession {
+                            rt,
+                            xhome,
+                            session_cfg,
+                        } => {
+                            current_rt = Some(rt);
+                            current_xhome = xhome;
+                            active_session_cfg = session_cfg;
+                            consecutive_auto_reconnects = 0;
+                            continue 'session_outer;
+                        }
+                        BootFlowOutcome::QuitApp => {
+                            final_net_res = Ok(());
+                            break 'session_outer;
+                        }
+                    }
+                }
                 final_net_res = Ok(());
                 break 'session_outer;
             }
-            SessionLoopExit::UserQuit | SessionLoopExit::SessionEnded => {
+            SessionLoopExit::ReturnToCloudUi
+            | SessionLoopExit::SessionEnded
+                if (matches!(reason, SessionLoopExit::ReturnToCloudUi)
+                    || (is_cloud_session
+                        && first_frame_presented
+                        && webrtc_end_kind == SessionEndKind::ServerDisconnect))
+                    && boot_ctx.has_xcloud() =>
+            {
+                let rt_for_ui = current_rt
+                    .take()
+                    .ok_or_else(|| anyhow!("Missing Tokio runtime for Cloud UI"))?;
+                #[cfg(target_os = "linux")]
+                if let Some(ref mut vk) = vulkan_presenter {
+                    vk.reset_for_new_stream();
+                }
+                match run_cloud_and_select_next_session(
+                    rt_for_ui,
+                    &opts,
+                    &mut boot_ctx,
+                    &mut event_pump,
+                    &power_monitor,
+                    &mut focus_guards,
+                    &mut input_mgr,
+                    &mut boot_console,
+                    route_badge,
+                    #[cfg(target_os = "linux")]
+                    &mut vulkan_presenter,
+                    &mut sdl_presenter,
+                    &mut sdl_tex_cache,
+                ) {
+                    BootFlowOutcome::StartSession {
+                        rt,
+                        xhome,
+                        session_cfg,
+                    } => {
+                        current_rt = Some(rt);
+                        current_xhome = xhome;
+                        active_session_cfg = session_cfg;
+                        consecutive_auto_reconnects = 0;
+                        continue 'session_outer;
+                    }
+                    BootFlowOutcome::QuitApp => {
+                        final_net_res = Ok(());
+                        break 'session_outer;
+                    }
+                }
+            }
+            SessionLoopExit::SwitchToRemotePlay if boot_ctx.has_xbox() => {
+                let rt_for_rp = current_rt
+                    .take()
+                    .ok_or_else(|| anyhow!("Missing Tokio runtime for Remote Play switch"))?;
+                #[cfg(target_os = "linux")]
+                if let Some(ref mut vk) = vulkan_presenter {
+                    vk.reset_for_new_stream();
+                }
+                boot_console.reset(
+                    format!(
+                        "XSTREAM BIOS v{} // REMOTE PLAY",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    route_badge,
+                );
+                match prepare_home_console_with_bios(
+                    rt_for_rp,
+                    &opts,
+                    &boot_ctx,
+                    &mut event_pump,
+                    &power_monitor,
+                    &mut focus_guards,
+                    &mut input_mgr,
+                    &mut boot_console,
+                    route_badge,
+                    #[cfg(target_os = "linux")]
+                    &mut vulkan_presenter,
+                    &mut sdl_presenter,
+                    &mut sdl_tex_cache,
+                ) {
+                    BootFlowOutcome::StartSession {
+                        rt,
+                        xhome,
+                        session_cfg,
+                    } => {
+                        current_rt = Some(rt);
+                        current_xhome = xhome;
+                        active_session_cfg = session_cfg;
+                        consecutive_auto_reconnects = 0;
+                        continue 'session_outer;
+                    }
+                    BootFlowOutcome::QuitApp => {
+                        final_net_res = Ok(());
+                        break 'session_outer;
+                    }
+                }
+            }
+            SessionLoopExit::UserQuit
+            | SessionLoopExit::ReturnToCloudUi
+            | SessionLoopExit::SwitchToRemotePlay
+            | SessionLoopExit::SessionEnded => {
                 final_net_res = net_res;
                 break 'session_outer;
             }
@@ -2117,6 +2532,71 @@ fn present_boot_screen(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_norm_to_cloud_norm(
+    raw_nx: u32,
+    raw_ny: u32,
+    sdl_presenter: Option<&DesktopPresenter>,
+) -> (u32, u32) {
+    let (win_w, win_h) = sdl_presenter
+        .map(DesktopPresenter::drawable_size)
+        .unwrap_or((CLOUD_UI_W, CLOUD_UI_H));
+    let px = ((u64::from(raw_nx) * u64::from(win_w)) / 10000) as i32;
+    let py = ((u64::from(raw_ny) * u64::from(win_h)) / 10000) as i32;
+    map_window_px_to_cloud_norm(px, py, win_w, win_h)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_px_to_cloud_norm(
+    px: i32,
+    py: i32,
+    #[cfg(target_os = "linux")] vulkan_presenter: Option<&VulkanLinuxPresenter>,
+    sdl_presenter: Option<&DesktopPresenter>,
+) -> (u32, u32) {
+    let (win_w, win_h) = {
+        #[cfg(target_os = "linux")]
+        if let Some(vk) = vulkan_presenter {
+            vk.drawable_size()
+        } else {
+            sdl_presenter
+                .map(DesktopPresenter::drawable_size)
+                .unwrap_or((CLOUD_UI_W, CLOUD_UI_H))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            sdl_presenter
+                .map(DesktopPresenter::drawable_size)
+                .unwrap_or((CLOUD_UI_W, CLOUD_UI_H))
+        }
+    };
+    map_window_px_to_cloud_norm(px, py, win_w, win_h)
+}
+
+fn map_window_px_to_cloud_norm(px: i32, py: i32, win_w: u32, win_h: u32) -> (u32, u32) {
+    let (dx, dy, dw, dh) = compute_aspect_rect(win_w, win_h, CLOUD_UI_W, CLOUD_UI_H);
+    let nx = (((px - dx).clamp(0, dw as i32) as u64 * 10000) / u64::from(dw.max(1))).min(10000) as u32;
+    let ny = (((py - dy).clamp(0, dh as i32) as u64 * 10000) / u64::from(dh.max(1))).min(10000) as u32;
+    (nx, ny)
+}
+
+fn present_ui_rgba(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
+    sdl_tex_cache: &mut Option<SdlTextureCache<'_>>,
+) {
+    #[cfg(target_os = "linux")]
+    if let Some(vk) = vulkan_presenter.as_mut() {
+        let _ = vk.present_rgba(rgba, w, h);
+        return;
+    }
+    if let Some(pres) = sdl_presenter.as_mut() {
+        let _ = pres.present_rgba(sdl_tex_cache, rgba, w, h);
+    }
+}
+
 fn short_render_label(label: &str) -> &str {
     if label.contains("VK DMA-BUF") {
         "VK DMA-BUF"
@@ -2165,13 +2645,84 @@ fn update_macos_focus_from_event(ev: &RawMacosWinEvent, focus_guards: &mut Focus
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_quick_menu_nav(
+    nav: MenuNav,
+    is_cloud_session: bool,
+    has_xbox: bool,
+    has_xcloud: bool,
+    quick_menu_open: &mut bool,
+    quick_menu_sel: &mut usize,
+    quick_menu_dirty: &mut bool,
+    hud_visible: &mut bool,
+    hud_needs_redraw: &mut bool,
+    hud_needs_present: &mut bool,
+    exit_reason: &mut Option<SessionLoopExit>,
+) {
+    let items = build_quick_menu_items(is_cloud_session, *hud_visible, has_xbox, has_xcloud);
+    if items.is_empty() {
+        *quick_menu_open = false;
+        return;
+    }
+    if *quick_menu_sel >= items.len() {
+        *quick_menu_sel = items.len() - 1;
+    }
+    if nav.back {
+        *quick_menu_open = false;
+        *hud_needs_redraw = *hud_visible;
+        *hud_needs_present = true;
+        return;
+    }
+    if nav.up {
+        *quick_menu_sel = if *quick_menu_sel == 0 {
+            items.len() - 1
+        } else {
+            *quick_menu_sel - 1
+        };
+        *quick_menu_dirty = true;
+    } else if nav.down {
+        *quick_menu_sel = (*quick_menu_sel + 1) % items.len();
+        *quick_menu_dirty = true;
+    } else if nav.confirm {
+        match items[*quick_menu_sel].1 {
+            QuickMenuChoice::Resume => {
+                *quick_menu_open = false;
+                *hud_needs_redraw = *hud_visible;
+                *hud_needs_present = true;
+            }
+            QuickMenuChoice::ToggleHud => {
+                *hud_visible = !*hud_visible;
+                *quick_menu_open = false;
+                *hud_needs_redraw = *hud_visible;
+                *hud_needs_present = true;
+            }
+            QuickMenuChoice::ReturnToCloudUi => {
+                *quick_menu_open = false;
+                *exit_reason = Some(SessionLoopExit::ReturnToCloudUi);
+            }
+            QuickMenuChoice::SwitchToRemotePlay => {
+                *quick_menu_open = false;
+                *exit_reason = Some(SessionLoopExit::SwitchToRemotePlay);
+            }
+            QuickMenuChoice::QuitApp => {
+                *quick_menu_open = false;
+                *exit_reason = Some(SessionLoopExit::UserQuit);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn apply_app_action(
     action: AppAction,
     exit_reason: &mut Option<SessionLoopExit>,
     hud_visible: &mut bool,
     hud_needs_redraw: &mut bool,
     hud_needs_present: &mut bool,
+    quick_menu_open: &mut bool,
+    quick_menu_sel: &mut usize,
+    quick_menu_dirty: &mut bool,
     cmd_tx: &tokio_mpsc::UnboundedSender<InputCommand>,
     sdl_presenter: &mut Option<DesktopPresenter>,
 ) {
@@ -2190,6 +2741,11 @@ fn apply_app_action(
                 "[HUD] Telemetry overlay {}",
                 if *hud_visible { "ON" } else { "OFF" }
             );
+        }
+        AppAction::OpenQuickMenu => {
+            *quick_menu_open = true;
+            *quick_menu_sel = 0;
+            *quick_menu_dirty = true;
         }
         AppAction::ToggleFullscreen => {
             if let Some(pres) = sdl_presenter.as_mut() {
@@ -2292,10 +2848,63 @@ fn wait_retry_or_exit(
     }
 }
 
+#[derive(Default)]
+struct BootSessionContext {
+    xhome_creds: Option<XHomeCredentials>,
+    consoles: Vec<RemoteConsole>,
+    xcloud_creds: Option<XCloudCredentials>,
+    cached_cloud_catalog: Option<CloudCatalog>,
+}
+
+impl BootSessionContext {
+    fn has_xbox(&self) -> bool {
+        self.xhome_creds.is_some() && !self.consoles.is_empty()
+    }
+
+    fn has_xcloud(&self) -> bool {
+        self.xcloud_creds.is_some()
+    }
+
+    fn preferred_console(&self, query: Option<&str>) -> Option<&RemoteConsole> {
+        if let Some(q) = query {
+            self.consoles
+                .iter()
+                .find(|c| c.server_id.eq_ignore_ascii_case(q) || c.device_name.eq_ignore_ascii_case(q))
+        } else {
+            self.consoles.first()
+        }
+    }
+}
+
+enum BootFlowOutcome {
+    StartSession {
+        rt: tokio::runtime::Runtime,
+        xhome: XHomeClient,
+        session_cfg: SessionRunConfig,
+    },
+    QuitApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BiosSelectorChoice {
+    RemotePlay,
+    CloudGames,
+    AlwaysRemotePlay,
+    Quit,
+}
+
+enum CloudScreenOutcome {
+    LaunchCloudGame(CloudGame),
+    LaunchRemotePlay,
+    BackToBootMenu,
+    QuitApp,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn resolve_initial_session_with_boot_console(
+fn run_boot_and_select_session(
     mut rt: tokio::runtime::Runtime,
     opts: &PlayOptions,
+    boot_ctx: &mut BootSessionContext,
     event_pump: &mut PlatformEventPump,
     power_monitor: &PowerMonitor,
     focus_guards: &mut FocusGuards,
@@ -2305,22 +2914,1238 @@ fn resolve_initial_session_with_boot_console(
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
     sdl_presenter: &mut Option<DesktopPresenter>,
     sdl_tex_cache: &mut Option<SdlTextureCache<'_>>,
-) -> ReconnectOutcome {
+) -> BootFlowOutcome {
+    // Step 1: Probe both xHome (paired Xbox consoles) and xCloud entitlement on every boot.
+    loop {
+        let (status_tx, status_rx) = std_mpsc::channel::<BootStatusEvent>();
+        let (done_tx, done_rx) = std_mpsc::channel::<(
+            tokio::runtime::Runtime,
+            Result<(BootCapabilities, Vec<RemoteConsole>)>,
+        )>();
+        let ctx = opts.reconnect.clone();
+        let res_profile = opts.session.resolution;
+
+        let join_handle = thread::Builder::new()
+            .name("xstream-boot-probe".into())
+            .spawn(move || {
+                let res = rt.block_on(try_probe_boot_capabilities(&ctx, res_profile, &status_tx));
+                let _ = done_tx.send((rt, res));
+            });
+        if join_handle.is_err() {
+            return BootFlowOutcome::QuitApp;
+        }
+
+        let (returned_rt, probe_res) = loop {
+            while let Ok(sev) = status_rx.try_recv() {
+                boot_console.apply_event(sev);
+            }
+            if boot_console.tick_and_render_if_needed(false) {
+                present_boot_screen(
+                    boot_console,
+                    #[cfg(target_os = "linux")]
+                    vulkan_presenter,
+                    sdl_presenter,
+                    sdl_tex_cache,
+                );
+            }
+            if let Ok(res) = done_rx.try_recv() {
+                while let Ok(sev) = status_rx.try_recv() {
+                    boot_console.apply_event(sev);
+                }
+                break res;
+            }
+            if !pump_banner_events(
+                event_pump,
+                power_monitor,
+                focus_guards,
+                input_mgr,
+                50,
+                #[cfg(target_os = "linux")]
+                vulkan_presenter,
+                sdl_presenter,
+            ) {
+                return BootFlowOutcome::QuitApp;
+            }
+        };
+        if let Ok(h) = join_handle {
+            let _ = h.join();
+        }
+        rt = returned_rt;
+
+        match probe_res {
+            Ok((caps, consoles)) => {
+                boot_ctx.xhome_creds = caps.xhome;
+                boot_ctx.consoles = consoles;
+                boot_ctx.xcloud_creds = caps.xcloud;
+                break;
+            }
+            Err(err) => {
+                let err_line = format!("{err:#}");
+                eprintln!("[ERROR] {err_line}");
+                boot_console.push_line(BootLogLevel::Fail, err_line);
+                boot_console.set_busy(None);
+                boot_console.set_footer_left("[A / ENTER] RETRY  |  [B / ESC] EXIT");
+                if boot_console.tick_and_render_if_needed(true) {
+                    present_boot_screen(
+                        boot_console,
+                        #[cfg(target_os = "linux")]
+                        vulkan_presenter,
+                        sdl_presenter,
+                        sdl_tex_cache,
+                    );
+                }
+                if !wait_retry_or_exit(
+                    event_pump,
+                    power_monitor,
+                    focus_guards,
+                    input_mgr,
+                    #[cfg(target_os = "linux")]
+                    vulkan_presenter,
+                    sdl_presenter,
+                ) {
+                    return BootFlowOutcome::QuitApp;
+                }
+                boot_console.reset(
+                    format!("XSTREAM BIOS v{} // RETRYING", env!("CARGO_PKG_VERSION")),
+                    route_badge,
+                );
+                boot_console.set_busy(Some("Retrying Xbox Live authentication...".into()));
+            }
+        }
+    }
+
+    // Step 2: Decide initial target (adaptive BIOS boot selector vs direct launch).
+    let has_xbox = boot_ctx.has_xbox();
+    let has_xcloud = boot_ctx.has_xcloud();
+
+    let mut enter_cloud_ui = match opts.boot_mode {
+        BootModePreference::ForceXbox => false,
+        BootModePreference::ForceCloud => true,
+        BootModePreference::ForceBootMenu => false, // handled below
+        BootModePreference::Auto => {
+            if has_xbox && !has_xcloud {
+                false
+            } else if !has_xbox && has_xcloud {
+                true
+            } else {
+                false
+            }
+        }
+    };
+
+    let mut show_bios_selector = match opts.boot_mode {
+        BootModePreference::ForceXbox | BootModePreference::ForceCloud => false,
+        BootModePreference::ForceBootMenu => has_xbox && has_xcloud,
+        BootModePreference::Auto => {
+            if has_xbox && has_xcloud {
+                if is_always_remote_stamped() {
+                    boot_console.push_line(
+                        BootLogLevel::Ok,
+                        "Always Remote Play active for this install (skipping boot selector)",
+                    );
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        }
+    };
+
+    loop {
+        if show_bios_selector {
+            let console_desc = boot_ctx
+                .preferred_console(opts.reconnect.console_query.as_deref())
+                .map(|c| format!("{} ({})", c.device_name, c.power_state))
+                .unwrap_or_else(|| "Paired Xbox Console".into());
+            let cloud_desc = boot_ctx
+                .xcloud_creds
+                .as_ref()
+                .map(|c| format!("{} ({})", c.tier.label(), c.region_name))
+                .unwrap_or_else(|| "Xbox Cloud Gaming".into());
+
+            match run_bios_boot_selector(
+                &console_desc,
+                &cloud_desc,
+                event_pump,
+                power_monitor,
+                focus_guards,
+                input_mgr,
+                boot_console,
+                #[cfg(target_os = "linux")]
+                vulkan_presenter,
+                sdl_presenter,
+                sdl_tex_cache,
+            ) {
+                BiosSelectorChoice::RemotePlay => {
+                    boot_console.clear_menu();
+                    enter_cloud_ui = false;
+                }
+                BiosSelectorChoice::AlwaysRemotePlay => {
+                    if let Err(e) = save_always_remote_stamp() {
+                        warn!("Could not save install boot stamp: {e:#}");
+                    } else {
+                        boot_console.push_line(
+                            BootLogLevel::Ok,
+                            "Stamped Always Remote Play for this app install",
+                        );
+                    }
+                    boot_console.clear_menu();
+                    enter_cloud_ui = false;
+                }
+                BiosSelectorChoice::CloudGames => {
+                    boot_console.clear_menu();
+                    enter_cloud_ui = true;
+                }
+                BiosSelectorChoice::Quit => return BootFlowOutcome::QuitApp,
+            }
+            show_bios_selector = false;
+        }
+
+        if enter_cloud_ui && boot_ctx.has_xcloud() {
+            match run_cloud_ui_screen(
+                rt,
+                opts,
+                boot_ctx,
+                event_pump,
+                power_monitor,
+                focus_guards,
+                input_mgr,
+                boot_console,
+                route_badge,
+                #[cfg(target_os = "linux")]
+                vulkan_presenter,
+                sdl_presenter,
+                sdl_tex_cache,
+            ) {
+                (returned_rt, CloudScreenOutcome::LaunchCloudGame(game)) => {
+                    rt = returned_rt;
+                    match prepare_cloud_game_session(opts, boot_ctx, &game, boot_console) {
+                        Ok((xhome, session_cfg)) => {
+                            if boot_console.tick_and_render_if_needed(true) {
+                                present_boot_screen(
+                                    boot_console,
+                                    #[cfg(target_os = "linux")]
+                                    vulkan_presenter,
+                                    sdl_presenter,
+                                    sdl_tex_cache,
+                                );
+                            }
+                            return BootFlowOutcome::StartSession {
+                                rt,
+                                xhome,
+                                session_cfg,
+                            };
+                        }
+                        Err(e) => {
+                            warn!("Could not prepare xCloud session: {e:#}");
+                            continue;
+                        }
+                    }
+                }
+                (returned_rt, CloudScreenOutcome::LaunchRemotePlay) => {
+                    rt = returned_rt;
+                    enter_cloud_ui = false;
+                    boot_console.reset(
+                        format!(
+                            "XSTREAM BIOS v{} // REMOTE PLAY",
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                        route_badge,
+                    );
+                    continue;
+                }
+                (returned_rt, CloudScreenOutcome::BackToBootMenu) => {
+                    rt = returned_rt;
+                    if boot_ctx.has_xbox() && boot_ctx.has_xcloud() {
+                        boot_console.reset(
+                            format!(
+                                "XSTREAM BIOS v{} // BOOT SELECTOR",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                            route_badge,
+                        );
+                        show_bios_selector = true;
+                        continue;
+                    }
+                    return BootFlowOutcome::QuitApp;
+                }
+                (_returned_rt, CloudScreenOutcome::QuitApp) => return BootFlowOutcome::QuitApp,
+            }
+        }
+
+        // Launch Remote Play on the user's Xbox console!
+        return prepare_home_console_with_bios(
+            rt,
+            opts,
+            boot_ctx,
+            event_pump,
+            power_monitor,
+            focus_guards,
+            input_mgr,
+            boot_console,
+            route_badge,
+            #[cfg(target_os = "linux")]
+            vulkan_presenter,
+            sdl_presenter,
+            sdl_tex_cache,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cloud_and_select_next_session(
+    mut rt: tokio::runtime::Runtime,
+    opts: &PlayOptions,
+    boot_ctx: &mut BootSessionContext,
+    event_pump: &mut PlatformEventPump,
+    power_monitor: &PowerMonitor,
+    focus_guards: &mut FocusGuards,
+    input_mgr: &mut InputManager,
+    boot_console: &mut BootConsole,
+    route_badge: &str,
+    #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
+    sdl_tex_cache: &mut Option<SdlTextureCache<'_>>,
+) -> BootFlowOutcome {
+    loop {
+        match run_cloud_ui_screen(
+            rt,
+            opts,
+            boot_ctx,
+            event_pump,
+            power_monitor,
+            focus_guards,
+            input_mgr,
+            boot_console,
+            route_badge,
+            #[cfg(target_os = "linux")]
+            vulkan_presenter,
+            sdl_presenter,
+            sdl_tex_cache,
+        ) {
+            (returned_rt, CloudScreenOutcome::LaunchCloudGame(game)) => {
+                rt = returned_rt;
+                if let Ok((xhome, session_cfg)) =
+                    prepare_cloud_game_session(opts, boot_ctx, &game, boot_console)
+                {
+                    if boot_console.tick_and_render_if_needed(true) {
+                        present_boot_screen(
+                            boot_console,
+                            #[cfg(target_os = "linux")]
+                            vulkan_presenter,
+                            sdl_presenter,
+                            sdl_tex_cache,
+                        );
+                    }
+                    return BootFlowOutcome::StartSession {
+                        rt,
+                        xhome,
+                        session_cfg,
+                    };
+                }
+            }
+            (returned_rt, CloudScreenOutcome::LaunchRemotePlay) => {
+                boot_console.reset(
+                    format!(
+                        "XSTREAM BIOS v{} // REMOTE PLAY",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    route_badge,
+                );
+                return prepare_home_console_with_bios(
+                    returned_rt,
+                    opts,
+                    boot_ctx,
+                    event_pump,
+                    power_monitor,
+                    focus_guards,
+                    input_mgr,
+                    boot_console,
+                    route_badge,
+                    #[cfg(target_os = "linux")]
+                    vulkan_presenter,
+                    sdl_presenter,
+                    sdl_tex_cache,
+                );
+            }
+            (returned_rt, CloudScreenOutcome::BackToBootMenu) => {
+                rt = returned_rt;
+                if boot_ctx.has_xbox() && boot_ctx.has_xcloud() {
+                    let console_desc = boot_ctx
+                        .preferred_console(opts.reconnect.console_query.as_deref())
+                        .map(|c| format!("{} ({})", c.device_name, c.power_state))
+                        .unwrap_or_else(|| "Paired Xbox Console".into());
+                    let cloud_desc = boot_ctx
+                        .xcloud_creds
+                        .as_ref()
+                        .map(|c| format!("{} ({})", c.tier.label(), c.region_name))
+                        .unwrap_or_else(|| "Xbox Cloud Gaming".into());
+                    boot_console.reset(
+                        format!(
+                            "XSTREAM BIOS v{} // BOOT SELECTOR",
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                        route_badge,
+                    );
+                    match run_bios_boot_selector(
+                        &console_desc,
+                        &cloud_desc,
+                        event_pump,
+                        power_monitor,
+                        focus_guards,
+                        input_mgr,
+                        boot_console,
+                        #[cfg(target_os = "linux")]
+                        vulkan_presenter,
+                        sdl_presenter,
+                        sdl_tex_cache,
+                    ) {
+                        BiosSelectorChoice::RemotePlay => {
+                            boot_console.clear_menu();
+                            return prepare_home_console_with_bios(
+                                rt,
+                                opts,
+                                boot_ctx,
+                                event_pump,
+                                power_monitor,
+                                focus_guards,
+                                input_mgr,
+                                boot_console,
+                                route_badge,
+                                #[cfg(target_os = "linux")]
+                                vulkan_presenter,
+                                sdl_presenter,
+                                sdl_tex_cache,
+                            );
+                        }
+                        BiosSelectorChoice::AlwaysRemotePlay => {
+                            let _ = save_always_remote_stamp();
+                            boot_console.clear_menu();
+                            return prepare_home_console_with_bios(
+                                rt,
+                                opts,
+                                boot_ctx,
+                                event_pump,
+                                power_monitor,
+                                focus_guards,
+                                input_mgr,
+                                boot_console,
+                                route_badge,
+                                #[cfg(target_os = "linux")]
+                                vulkan_presenter,
+                                sdl_presenter,
+                                sdl_tex_cache,
+                            );
+                        }
+                        BiosSelectorChoice::CloudGames => {
+                            boot_console.clear_menu();
+                            continue;
+                        }
+                        BiosSelectorChoice::Quit => return BootFlowOutcome::QuitApp,
+                    }
+                }
+                return BootFlowOutcome::QuitApp;
+            }
+            (_returned_rt, CloudScreenOutcome::QuitApp) => return BootFlowOutcome::QuitApp,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bios_boot_selector(
+    console_desc: &str,
+    cloud_desc: &str,
+    event_pump: &mut PlatformEventPump,
+    power_monitor: &PowerMonitor,
+    focus_guards: &mut FocusGuards,
+    input_mgr: &mut InputManager,
+    boot_console: &mut BootConsole,
+    #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
+    sdl_tex_cache: &mut Option<SdlTextureCache<'_>>,
+) -> BiosSelectorChoice {
+    let options = vec![
+        BootMenuOption {
+            label: "REMOTE PLAY ON MY XBOX".into(),
+            detail: format!("{console_desc} - Direct Local LAN"),
+        },
+        BootMenuOption {
+            label: "STREAM XCLOUD GAMES".into(),
+            detail: format!("{cloud_desc} - Cloud Library UI"),
+        },
+        BootMenuOption {
+            label: "ALWAYS REMOTE PLAY (DO NOT ASK AGAIN)".into(),
+            detail: "Skips this menu on this install (reinstall resets)".into(),
+        },
+    ];
+    let mut selected = 0usize;
+    boot_console.set_menu("SELECT BOOT TARGET", options, selected);
+    input_mgr.reset_menu_nav();
+
+    loop {
+        if boot_console.tick_and_render_if_needed(false) {
+            present_boot_screen(
+                boot_console,
+                #[cfg(target_os = "linux")]
+                vulkan_presenter,
+                sdl_presenter,
+                sdl_tex_cache,
+            );
+        }
+
+        let mut nav = MenuNav::default();
+        let mut quick_pick: Option<usize> = None;
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(ev) = event_pump.wait_event_timeout(40) {
+                for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
+                    update_window_focus_from_event(&e, focus_guards);
+                    input_mgr.handle_hotplug_event(&e);
+                    match e {
+                        Event::Quit { .. }
+                        | Event::Window {
+                            win_event: sdl2::event::WindowEvent::Close,
+                            ..
+                        } => return BiosSelectorChoice::Quit,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Escape),
+                            ..
+                        } => return BiosSelectorChoice::Quit,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Q),
+                            keymod,
+                            ..
+                        } if keymod.intersects(
+                            sdl2::keyboard::Mod::LCTRLMOD
+                                | sdl2::keyboard::Mod::RCTRLMOD
+                                | sdl2::keyboard::Mod::LGUIMOD
+                                | sdl2::keyboard::Mod::RGUIMOD,
+                        ) =>
+                        {
+                            return BiosSelectorChoice::Quit;
+                        }
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Up | Keycode::W),
+                            ..
+                        } => nav.up = true,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Down | Keycode::S),
+                            ..
+                        } => nav.down = true,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Return | Keycode::Space),
+                            repeat: false,
+                            ..
+                        } => nav.confirm = true,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Num1),
+                            repeat: false,
+                            ..
+                        } => quick_pick = Some(0),
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Num2),
+                            repeat: false,
+                            ..
+                        } => quick_pick = Some(1),
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Num3),
+                            repeat: false,
+                            ..
+                        } => quick_pick = Some(2),
+                        Event::ControllerButtonDown { .. }
+                        | Event::ControllerButtonUp { .. }
+                        | Event::ControllerAxisMotion { .. } => {
+                            let _ = input_mgr.handle_sdl_event(&e);
+                        }
+                        Event::Window {
+                            win_event:
+                                sdl2::event::WindowEvent::Resized(_, _)
+                                | sdl2::event::WindowEvent::SizeChanged(_, _),
+                            ..
+                        } => {
+                            #[cfg(target_os = "linux")]
+                            if let Some(vk) = vulkan_presenter.as_mut() {
+                                vk.on_resize();
+                            }
+                            let _ = boot_console.tick_and_render_if_needed(true);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let pad_nav = input_mgr.poll_menu_nav_edges();
+            nav.up |= pad_nav.up;
+            nav.down |= pad_nav.down;
+            nav.confirm |= pad_nav.confirm;
+            nav.back |= pad_nav.back;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
+                metal.wait_events(40, &mut event_pump.scratch);
+            } else {
+                thread::sleep(Duration::from_millis(20));
+                event_pump.scratch.clear();
+            }
+            for ev in event_pump.scratch.iter() {
+                update_macos_focus_from_event(ev, focus_guards);
+                let cmd_or_ctrl = (ev.mods & (KEYMOD_CTRL | KEYMOD_CMD)) != 0;
+                if matches!(ev.kind, WIN_EVENT_QUIT | WIN_EVENT_CLOSE)
+                    || (ev.kind == WIN_EVENT_KEY_DOWN
+                        && cmd_or_ctrl
+                        && ev.key == crate::input::macos_gc::KEY_Q)
+                {
+                    return BiosSelectorChoice::Quit;
+                }
+                if ev.kind == WIN_EVENT_RESIZED {
+                    let _ = boot_console.tick_and_render_if_needed(true);
+                }
+                if ev.kind == WIN_EVENT_KEY_DOWN {
+                    match ev.key {
+                        KEY_ESCAPE => return BiosSelectorChoice::Quit,
+                        KEY_UP | KEY_W => nav.up = true,
+                        KEY_DOWN | KEY_S => nav.down = true,
+                        KEY_RETURN | KEY_SPACE if ev.repeat == 0 => nav.confirm = true,
+                        KEY_1 if ev.repeat == 0 => quick_pick = Some(0),
+                        KEY_2 if ev.repeat == 0 => quick_pick = Some(1),
+                        KEY_3 if ev.repeat == 0 => quick_pick = Some(2),
+                        _ => {}
+                    }
+                }
+            }
+            let pad_nav = input_mgr.poll_menu_nav_edges();
+            nav.up |= pad_nav.up;
+            nav.down |= pad_nav.down;
+            nav.confirm |= pad_nav.confirm;
+            nav.back |= pad_nav.back;
+        }
+
+        if let Some(idx) = quick_pick {
+            selected = idx;
+            nav.confirm = true;
+        }
+        if nav.back {
+            return BiosSelectorChoice::Quit;
+        }
+        if nav.up {
+            selected = if selected == 0 { 2 } else { selected - 1 };
+            boot_console.set_menu_selected(selected);
+        } else if nav.down {
+            selected = (selected + 1) % 3;
+            boot_console.set_menu_selected(selected);
+        }
+        if nav.confirm {
+            return match selected {
+                0 => BiosSelectorChoice::RemotePlay,
+                1 => BiosSelectorChoice::CloudGames,
+                _ => BiosSelectorChoice::AlwaysRemotePlay,
+            };
+        }
+
+        while let Some(pev) = power_monitor.try_recv() {
+            if let PowerEvent::GoingToSleep(ack) = pev {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cloud_ui_screen(
+    mut rt: tokio::runtime::Runtime,
+    opts: &PlayOptions,
+    boot_ctx: &mut BootSessionContext,
+    event_pump: &mut PlatformEventPump,
+    power_monitor: &PowerMonitor,
+    focus_guards: &mut FocusGuards,
+    input_mgr: &mut InputManager,
+    boot_console: &mut BootConsole,
+    route_badge: &str,
+    #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
+    sdl_tex_cache: &mut Option<SdlTextureCache<'_>>,
+) -> (tokio::runtime::Runtime, CloudScreenOutcome) {
+    let Some(xcloud_creds) = boot_ctx.xcloud_creds.clone() else {
+        return (rt, CloudScreenOutcome::QuitApp);
+    };
+
+    // Fetch catalog once and cache it in memory so returning from a game is instant!
+    if boot_ctx.cached_cloud_catalog.is_none() {
+        boot_console.reset(
+            format!("XSTREAM BIOS v{} // XCLOUD CATALOG", env!("CARGO_PKG_VERSION")),
+            &xcloud_creds.region_name,
+        );
+        boot_console.push_line(
+            BootLogLevel::Ok,
+            format!(
+                "xCloud active: {} ({})",
+                xcloud_creds.tier.label(),
+                xcloud_creds.region_name
+            ),
+        );
+        boot_console.set_busy(Some(
+            "Loading Xbox Cloud game library & cover art metadata...".into(),
+        ));
+        if boot_console.tick_and_render_if_needed(true) {
+            present_boot_screen(
+                boot_console,
+                #[cfg(target_os = "linux")]
+                vulkan_presenter,
+                sdl_presenter,
+                sdl_tex_cache,
+            );
+        }
+
+        let (done_tx, done_rx) =
+            std_mpsc::channel::<(tokio::runtime::Runtime, Result<CloudCatalog>)>();
+        let creds_bg = xcloud_creds.clone();
+        let locale_bg = opts.session.locale.clone();
+        let jh = thread::Builder::new()
+            .name("xstream-cloud-cat".into())
+            .spawn(move || {
+                let res = rt.block_on(async {
+                    let client = XCloudCatalogClient::new()?;
+                    client.fetch_catalog(&creds_bg, &locale_bg).await
+                });
+                let _ = done_tx.send((rt, res));
+                #[cfg(target_os = "macos")]
+                wake_macos_window();
+            });
+        let Ok(jh) = jh else {
+            let fallback_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio fallback rt");
+            return (fallback_rt, CloudScreenOutcome::QuitApp);
+        };
+
+        let (returned_rt, cat_res) = loop {
+            if boot_console.tick_and_render_if_needed(false) {
+                present_boot_screen(
+                    boot_console,
+                    #[cfg(target_os = "linux")]
+                    vulkan_presenter,
+                    sdl_presenter,
+                    sdl_tex_cache,
+                );
+            }
+            if let Ok(r) = done_rx.try_recv() {
+                break r;
+            }
+            if !pump_banner_events(
+                event_pump,
+                power_monitor,
+                focus_guards,
+                input_mgr,
+                40,
+                #[cfg(target_os = "linux")]
+                vulkan_presenter,
+                sdl_presenter,
+            ) {
+                let (returned_rt, _) = jh
+                    .join()
+                    .ok()
+                    .and_then(|_| done_rx.try_recv().ok())
+                    .unwrap_or_else(|| {
+                        let fallback_rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("tokio fallback rt");
+                        (fallback_rt, Err(anyhow!("cancelled")))
+                    });
+                return (returned_rt, CloudScreenOutcome::BackToBootMenu);
+            }
+        };
+        let _ = jh.join();
+        rt = returned_rt;
+
+        match cat_res {
+            Ok(cat) => {
+                boot_ctx.cached_cloud_catalog = Some(cat);
+            }
+            Err(err) => {
+                boot_console.push_line(
+                    BootLogLevel::Fail,
+                    format!("Failed to load xCloud catalog: {err:#}"),
+                );
+                boot_console.set_busy(None);
+                boot_console.set_footer_left("[A / ENTER] RETRY  |  [B / ESC] BACK");
+                if boot_console.tick_and_render_if_needed(true) {
+                    present_boot_screen(
+                        boot_console,
+                        #[cfg(target_os = "linux")]
+                        vulkan_presenter,
+                        sdl_presenter,
+                        sdl_tex_cache,
+                    );
+                }
+                if !wait_retry_or_exit(
+                    event_pump,
+                    power_monitor,
+                    focus_guards,
+                    input_mgr,
+                    #[cfg(target_os = "linux")]
+                    vulkan_presenter,
+                    sdl_presenter,
+                ) {
+                    return (rt, CloudScreenOutcome::BackToBootMenu);
+                }
+                return run_cloud_ui_screen(
+                    rt,
+                    opts,
+                    boot_ctx,
+                    event_pump,
+                    power_monitor,
+                    focus_guards,
+                    input_mgr,
+                    boot_console,
+                    route_badge,
+                    #[cfg(target_os = "linux")]
+                    vulkan_presenter,
+                    sdl_presenter,
+                    sdl_tex_cache,
+                );
+            }
+        }
+    }
+
+    let catalog = boot_ctx
+        .cached_cloud_catalog
+        .clone()
+        .expect("catalog cached");
+    let has_xbox = boot_ctx.has_xbox();
+    let xbox_label = boot_ctx
+        .preferred_console(opts.reconnect.console_query.as_deref())
+        .map(|c| c.device_name.clone());
+
+    let ui_title = format!("xStream — Xbox Cloud Gaming ({})", xcloud_creds.region_name);
+    #[cfg(target_os = "linux")]
+    if let Some(vk) = vulkan_presenter.as_mut() {
+        vk.set_window_title(&ui_title);
+    }
+    if let Some(pres) = sdl_presenter.as_mut() {
+        pres.set_window_title(&ui_title);
+        pres.set_cursor_auto_hide(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    let wake_fn: Option<fn()> = Some(wake_macos_window);
+    #[cfg(not(target_os = "macos"))]
+    let wake_fn: Option<fn()> = None;
+
+    let controller_family = ControllerFamily::from_name(
+        &input_mgr.controller_name().unwrap_or_default(),
+    );
+    let mut ui = CloudUi::new(
+        catalog,
+        has_xbox,
+        xbox_label,
+        has_xbox,
+        controller_family,
+        wake_fn,
+    );
+    input_mgr.reset_menu_nav();
+
+    let mut force_redraw = true;
+    loop {
+        if let Some(ctrl_name) = input_mgr.controller_name() {
+            ui.set_controller_family(ControllerFamily::from_name(&ctrl_name));
+        }
+        if ui.tick() || force_redraw {
+            ui.render();
+            present_ui_rgba(
+                &ui.rgba,
+                CLOUD_UI_W,
+                CLOUD_UI_H,
+                #[cfg(target_os = "linux")]
+                vulkan_presenter,
+                sdl_presenter,
+                sdl_tex_cache,
+            );
+            force_redraw = false;
+        }
+
+        let wait_ms: u32 = if ui.is_animating() { 14 } else { 28 };
+        let mut nav = MenuNav::default();
+        let mut action = CloudUiAction::None;
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(ev) = event_pump.wait_event_timeout(wait_ms) {
+                for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
+                    update_window_focus_from_event(&e, focus_guards);
+                    input_mgr.handle_hotplug_event(&e);
+                    match e {
+                        Event::Quit { .. }
+                        | Event::Window {
+                            win_event: sdl2::event::WindowEvent::Close,
+                            ..
+                        } => return (rt, CloudScreenOutcome::QuitApp),
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Q),
+                            keymod,
+                            ..
+                        } if keymod.intersects(
+                            sdl2::keyboard::Mod::LCTRLMOD
+                                | sdl2::keyboard::Mod::RCTRLMOD
+                                | sdl2::keyboard::Mod::LGUIMOD
+                                | sdl2::keyboard::Mod::RGUIMOD,
+                        ) =>
+                        {
+                            return (rt, CloudScreenOutcome::QuitApp);
+                        }
+                        Event::KeyDown {
+                            keycode: Some(Keycode::F11),
+                            repeat: false,
+                            ..
+                        } => {
+                            #[cfg(target_os = "linux")]
+                            if let Some(vk) = vulkan_presenter.as_mut() {
+                                let _ = vk.toggle_fullscreen();
+                            }
+                            if let Some(pres) = sdl_presenter.as_mut() {
+                                let _ = pres.toggle_fullscreen();
+                            }
+                            force_redraw = true;
+                        }
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Up),
+                            ..
+                        } => nav.up = true,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Down),
+                            ..
+                        } => nav.down = true,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Left),
+                            ..
+                        } => nav.left = true,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Right),
+                            ..
+                        } => nav.right = true,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Return),
+                            repeat: false,
+                            ..
+                        } => nav.confirm = true,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Escape),
+                            repeat: false,
+                            ..
+                        } => nav.back = true,
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Backspace),
+                            ..
+                        } => {
+                            ui.handle_backspace();
+                        }
+                        Event::KeyDown {
+                            keycode: Some(Keycode::Tab),
+                            repeat: false,
+                            ..
+                        } => nav.rb = true,
+                        Event::TextInput { text, .. } => {
+                            for ch in text.chars() {
+                                ui.handle_text_char(ch);
+                            }
+                        }
+                        Event::MouseMotion { x, y, .. } => {
+                            let (nx, ny) = window_px_to_cloud_norm(
+                                x,
+                                y,
+                                #[cfg(target_os = "linux")]
+                                vulkan_presenter.as_ref(),
+                                sdl_presenter.as_ref(),
+                            );
+                            ui.handle_mouse_move(nx, ny);
+                        }
+                        Event::MouseButtonDown { x, y, .. } => {
+                            let (nx, ny) = window_px_to_cloud_norm(
+                                x,
+                                y,
+                                #[cfg(target_os = "linux")]
+                                vulkan_presenter.as_ref(),
+                                sdl_presenter.as_ref(),
+                            );
+                            action = ui.handle_mouse_click(nx, ny);
+                        }
+                        Event::MouseWheel { y, .. } => {
+                            ui.handle_scroll(y);
+                        }
+                        Event::ControllerButtonDown { .. }
+                        | Event::ControllerButtonUp { .. }
+                        | Event::ControllerAxisMotion { .. } => {
+                            let _ = input_mgr.handle_sdl_event(&e);
+                        }
+                        Event::Window {
+                            win_event:
+                                sdl2::event::WindowEvent::Resized(_, _)
+                                | sdl2::event::WindowEvent::SizeChanged(_, _),
+                            ..
+                        } => {
+                            #[cfg(target_os = "linux")]
+                            if let Some(vk) = vulkan_presenter.as_mut() {
+                                vk.on_resize();
+                            }
+                            force_redraw = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let pad_nav = input_mgr.poll_menu_nav_edges();
+            nav.up |= pad_nav.up;
+            nav.down |= pad_nav.down;
+            nav.left |= pad_nav.left;
+            nav.right |= pad_nav.right;
+            nav.confirm |= pad_nav.confirm;
+            nav.back |= pad_nav.back;
+            nav.x |= pad_nav.x;
+            nav.y |= pad_nav.y;
+            nav.lb |= pad_nav.lb;
+            nav.rb |= pad_nav.rb;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
+                metal.wait_events(wait_ms, &mut event_pump.scratch);
+            } else {
+                thread::sleep(Duration::from_millis(wait_ms as u64));
+                event_pump.scratch.clear();
+            }
+            for ev in event_pump.scratch.iter() {
+                update_macos_focus_from_event(ev, focus_guards);
+                let cmd_or_ctrl = (ev.mods & (KEYMOD_CTRL | KEYMOD_CMD)) != 0;
+                match ev.kind {
+                    WIN_EVENT_QUIT | WIN_EVENT_CLOSE => {
+                        return (rt, CloudScreenOutcome::QuitApp);
+                    }
+                    WIN_EVENT_RESIZED => {
+                        force_redraw = true;
+                    }
+                    WIN_EVENT_MOUSE_MOVE => {
+                        let (nx, ny) = macos_norm_to_cloud_norm(
+                            ev.width,
+                            ev.height,
+                            sdl_presenter.as_ref(),
+                        );
+                        ui.handle_mouse_move(nx, ny);
+                    }
+                    WIN_EVENT_MOUSE_DOWN => {
+                        let (nx, ny) = macos_norm_to_cloud_norm(
+                            ev.width,
+                            ev.height,
+                            sdl_presenter.as_ref(),
+                        );
+                        action = ui.handle_mouse_click(nx, ny);
+                    }
+                    WIN_EVENT_SCROLL => {
+                        ui.handle_scroll(ev.key);
+                    }
+                    WIN_EVENT_KEY_DOWN => {
+                        if cmd_or_ctrl && ev.key == crate::input::macos_gc::KEY_Q {
+                            return (rt, CloudScreenOutcome::QuitApp);
+                        }
+                        if (cmd_or_ctrl && ev.key == crate::input::macos_gc::KEY_F)
+                            || ev.key == crate::input::macos_gc::KEY_F11
+                        {
+                            if let Some(pres) = sdl_presenter.as_mut() {
+                                let _ = pres.toggle_fullscreen();
+                            }
+                            force_redraw = true;
+                            continue;
+                        }
+                        let typing = ui.is_typing_search();
+                        match ev.key {
+                            KEY_UP => nav.up = true,
+                            KEY_DOWN => nav.down = true,
+                            KEY_LEFT => nav.left = true,
+                            KEY_RIGHT => nav.right = true,
+                            KEY_RETURN if ev.repeat == 0 => nav.confirm = true,
+                            KEY_ESCAPE if ev.repeat == 0 => nav.back = true,
+                            KEY_BACKSPACE => {
+                                if !ui.handle_backspace() && !typing && ev.repeat == 0 {
+                                    nav.back = true;
+                                }
+                            }
+                            crate::input::macos_gc::KEY_TAB if ev.repeat == 0 => nav.rb = true,
+                            _ if typing && ev.char_code >= 32 && ev.char_code <= 126 => {
+                                if let Some(ch) = char::from_u32(ev.char_code) {
+                                    ui.handle_text_char(ch);
+                                }
+                            }
+                            KEY_W if !typing => nav.up = true,
+                            KEY_S if !typing => nav.down = true,
+                            crate::input::macos_gc::KEY_A if !typing => nav.left = true,
+                            crate::input::macos_gc::KEY_D if !typing => nav.right = true,
+                            KEY_SPACE if !typing && ev.repeat == 0 => nav.confirm = true,
+                            crate::input::macos_gc::KEY_X if !typing && ev.repeat == 0 => nav.x = true,
+                            crate::input::macos_gc::KEY_Y if !typing && ev.repeat == 0 => nav.y = true,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let pad_nav = input_mgr.poll_menu_nav_edges();
+            nav.up |= pad_nav.up;
+            nav.down |= pad_nav.down;
+            nav.left |= pad_nav.left;
+            nav.right |= pad_nav.right;
+            nav.confirm |= pad_nav.confirm;
+            nav.back |= pad_nav.back;
+            nav.x |= pad_nav.x;
+            nav.y |= pad_nav.y;
+            nav.lb |= pad_nav.lb;
+            nav.rb |= pad_nav.rb;
+        }
+
+        if matches!(action, CloudUiAction::None) && nav.any() {
+            action = ui.handle_nav(nav);
+        }
+
+        if let Some(open_osk) = ui.take_keyboard_request() {
+            #[cfg(target_os = "linux")]
+            {
+                unsafe {
+                    if open_osk {
+                        sdl2::sys::SDL_StartTextInput();
+                    } else {
+                        sdl2::sys::SDL_StopTextInput();
+                    }
+                }
+                if open_osk
+                    && (std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+                        || std::env::var_os("SteamDeck").is_some()
+                        || std::env::var_os("STEAM_DECK").is_some())
+                {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg("steam://open/keyboard")
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = open_osk;
+            }
+        }
+
+        match action {
+            CloudUiAction::None => {}
+            CloudUiAction::LaunchCloudGame(game) => {
+                return (rt, CloudScreenOutcome::LaunchCloudGame(game));
+            }
+            CloudUiAction::LaunchRemotePlay => {
+                return (rt, CloudScreenOutcome::LaunchRemotePlay);
+            }
+            CloudUiAction::BackToBootMenu => {
+                return (rt, CloudScreenOutcome::BackToBootMenu);
+            }
+            CloudUiAction::QuitApp => {
+                return (rt, CloudScreenOutcome::QuitApp);
+            }
+        }
+
+        while let Some(pev) = power_monitor.try_recv() {
+            if let PowerEvent::GoingToSleep(ack) = pev {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+fn prepare_cloud_game_session(
+    opts: &PlayOptions,
+    boot_ctx: &BootSessionContext,
+    game: &CloudGame,
+    boot_console: &mut BootConsole,
+) -> Result<(XHomeClient, SessionRunConfig)> {
+    let creds = boot_ctx
+        .xcloud_creds
+        .as_ref()
+        .ok_or_else(|| anyhow!("Missing xCloud credentials"))?;
+    let (base_uri, gs_token, tier_label) = if game.use_f2p_offering
+        && let (Some(u), Some(t)) = (&creds.f2p_base_uri, &creds.f2p_gs_token)
+    {
+        (u.clone(), t.clone(), "Free-to-Play Cloud")
+    } else if boot_ctx
+        .cached_cloud_catalog
+        .as_ref()
+        .is_some_and(|c| c.has_gamepass_sub)
+    {
+        (creds.base_uri.clone(), creds.gs_token.clone(), creds.tier.label())
+    } else {
+        (creds.base_uri.clone(), creds.gs_token.clone(), "Xbox Cloud")
+    };
+    let client = XHomeClient::new(base_uri, gs_token, opts.session.resolution)?;
+
+    let mut cfg = opts.session.clone();
+    cfg.server_id.clear();
+    cfg.cloud_title_id = Some(game.title_id.clone());
+    cfg.fallback_regions = creds.fallback_regions.clone();
+    cfg.msa_refresh_token = creds.msa_refresh_token.clone();
+    cfg.console_name = game.title.clone();
+    cfg.strict_lan = false;
+    cfg.quiet_live_stdout = true;
+
+    boot_console.reset(
+        format!("XSTREAM BIOS v{} // XCLOUD STREAM", env!("CARGO_PKG_VERSION")),
+        &creds.region_name,
+    );
+    boot_console.push_line(
+        BootLogLevel::Ok,
+        format!("Launching {} ({tier_label})", game.title),
+    );
+    boot_console.set_busy(Some("Requesting Xbox Cloud Gaming blade...".into()));
+    boot_console.set_footer_left("[B / ESC] CANCEL -> CLOUD UI");
+
+    Ok((client, cfg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_home_console_with_bios(
+    mut rt: tokio::runtime::Runtime,
+    opts: &PlayOptions,
+    boot_ctx: &BootSessionContext,
+    event_pump: &mut PlatformEventPump,
+    power_monitor: &PowerMonitor,
+    focus_guards: &mut FocusGuards,
+    input_mgr: &mut InputManager,
+    boot_console: &mut BootConsole,
+    route_badge: &str,
+    #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
+    sdl_presenter: &mut Option<DesktopPresenter>,
+    sdl_tex_cache: &mut Option<SdlTextureCache<'_>>,
+) -> BootFlowOutcome {
     loop {
         let (status_tx, status_rx) = std_mpsc::channel::<BootStatusEvent>();
         let (done_tx, done_rx) =
             std_mpsc::channel::<(tokio::runtime::Runtime, Result<(XHomeClient, String, String)>)>();
         let ctx = opts.reconnect.clone();
         let res_profile = opts.session.resolution;
+        let cached_creds = boot_ctx.xhome_creds.clone();
+        let cached_consoles = boot_ctx.consoles.clone();
 
         let join_handle = thread::Builder::new()
-            .name("xstream-init-auth".into())
+            .name("xstream-home-prep".into())
             .spawn(move || {
-                let outcome = rt.block_on(try_resolve_initial(&ctx, res_profile, &status_tx));
+                let outcome = rt.block_on(try_prepare_home_console(
+                    &ctx,
+                    res_profile,
+                    cached_creds,
+                    cached_consoles,
+                    &status_tx,
+                ));
                 let _ = done_tx.send((rt, outcome));
             });
         if join_handle.is_err() {
-            return ReconnectOutcome::UserCancelled;
+            return BootFlowOutcome::QuitApp;
         }
 
         let (returned_rt, outcome) = loop {
@@ -2352,7 +4177,7 @@ fn resolve_initial_session_with_boot_console(
                 vulkan_presenter,
                 sdl_presenter,
             ) {
-                return ReconnectOutcome::UserCancelled;
+                return BootFlowOutcome::QuitApp;
             }
         };
         if let Ok(h) = join_handle {
@@ -2371,11 +4196,17 @@ fn resolve_initial_session_with_boot_console(
                         sdl_tex_cache,
                     );
                 }
-                return ReconnectOutcome::Reconnected {
+                let mut session_cfg = opts.session.clone();
+                session_cfg.server_id = server_id;
+                session_cfg.cloud_title_id = None;
+                session_cfg.fallback_regions.clear();
+                session_cfg.msa_refresh_token = None;
+                session_cfg.console_name = console_name;
+                session_cfg.quiet_live_stdout = true;
+                return BootFlowOutcome::StartSession {
                     rt,
                     xhome,
-                    server_id,
-                    console_name,
+                    session_cfg,
                 };
             }
             Err(err) => {
@@ -2402,41 +4233,110 @@ fn resolve_initial_session_with_boot_console(
                     vulkan_presenter,
                     sdl_presenter,
                 ) {
-                    return ReconnectOutcome::UserCancelled;
+                    return BootFlowOutcome::QuitApp;
                 }
                 boot_console.reset(
-                    format!(
-                        "XSTREAM BIOS v{} // RETRYING",
-                        env!("CARGO_PKG_VERSION")
-                    ),
+                    format!("XSTREAM BIOS v{} // RETRYING", env!("CARGO_PKG_VERSION")),
                     route_badge,
                 );
-                boot_console.set_busy(Some("Retrying xHome credentials...".into()));
+                boot_console.set_busy(Some("Retrying Xbox console connection...".into()));
             }
         }
     }
 }
 
-async fn try_resolve_initial(
+async fn try_probe_boot_capabilities(
     ctx: &ReconnectContext,
     res_profile: crate::xhome::ResolutionProfile,
     status_tx: &std_mpsc::Sender<BootStatusEvent>,
-) -> Result<(XHomeClient, String, String)> {
+) -> Result<(BootCapabilities, Vec<RemoteConsole>)> {
     let _ = status_tx.send(BootStatusEvent::Busy(
-        "Refreshing cached xHome credentials...".into(),
+        "Authenticating Xbox Live & checking Remote Play / xCloud...".into(),
     ));
     let auth = AuthClient::new()?;
-    let creds = auth
-        .ensure_xhome_credentials(&ctx.token_path, ctx.region.as_deref())
+    let caps = auth
+        .probe_boot_capabilities(&ctx.token_path, ctx.region.as_deref(), true)
         .await?;
-    let _ = status_tx.send(BootStatusEvent::Step {
-        level: BootLogLevel::Ok,
-        done: format!("xHome auth ready (region={})", creds.region_name),
-        next_busy: Some("Discovering paired Xbox consoles...".into()),
-    });
 
+    let mut consoles = Vec::new();
+    if let Some(ref xhome_creds) = caps.xhome {
+        let _ = status_tx.send(BootStatusEvent::Busy(
+            "Discovering paired Xbox consoles...".into(),
+        ));
+        if let Ok(xhome) = XHomeClient::new(
+            xhome_creds.base_uri.clone(),
+            xhome_creds.gs_token.clone(),
+            res_profile,
+        ) {
+            match xhome.list_consoles().await {
+                Ok(list) => consoles = list,
+                Err(e) => {
+                    debug!("Could not list xHome consoles during boot probe: {e:#}");
+                }
+            }
+        }
+    }
+
+    if let Some(first) = consoles.first() {
+        let _ = status_tx.send(BootStatusEvent::Line {
+            level: BootLogLevel::Ok,
+            text: format!(
+                "Remote Play: {} (Power: {}, {} console(s))",
+                first.device_name,
+                first.power_state,
+                consoles.len()
+            ),
+        });
+    } else {
+        let _ = status_tx.send(BootStatusEvent::Line {
+            level: BootLogLevel::Info,
+            text: "Remote Play: No paired Xbox consoles found".into(),
+        });
+    }
+
+    if let Some(ref xc) = caps.xcloud {
+        let _ = status_tx.send(BootStatusEvent::Line {
+            level: BootLogLevel::Ok,
+            text: format!("xCloud: {} (Region: {})", xc.tier.label(), xc.region_name),
+        });
+    } else {
+        let _ = status_tx.send(BootStatusEvent::Line {
+            level: BootLogLevel::Info,
+            text: "xCloud: Unavailable on this account/region".into(),
+        });
+    }
+
+    if consoles.is_empty() && caps.xcloud.is_none() {
+        anyhow::bail!(
+            "No paired Xbox consoles and no Xbox Cloud Gaming access found on this Microsoft account."
+        );
+    }
+
+    Ok((caps, consoles))
+}
+
+async fn try_prepare_home_console(
+    ctx: &ReconnectContext,
+    res_profile: crate::xhome::ResolutionProfile,
+    cached_creds: Option<XHomeCredentials>,
+    cached_consoles: Vec<RemoteConsole>,
+    status_tx: &std_mpsc::Sender<BootStatusEvent>,
+) -> Result<(XHomeClient, String, String)> {
+    let creds = match cached_creds {
+        Some(c) => c,
+        None => {
+            let auth = AuthClient::new()?;
+            auth.ensure_xhome_credentials(&ctx.token_path, ctx.region.as_deref())
+                .await?
+        }
+    };
     let xhome = XHomeClient::new(creds.base_uri, creds.gs_token, res_profile)?;
-    let consoles = xhome.list_consoles().await?;
+    let consoles = if !cached_consoles.is_empty() {
+        cached_consoles
+    } else {
+        xhome.list_consoles().await?
+    };
+
     let chosen = if let Some(query) = ctx.console_query.as_deref() {
         consoles
             .iter()
@@ -2457,33 +4357,13 @@ async fn try_resolve_initial(
             .ok_or_else(|| anyhow!("No paired Xbox consoles found on your account."))?
     };
 
-    let _ = status_tx.send(BootStatusEvent::Line {
-        level: BootLogLevel::Ok,
-        text: format!(
-            "Console: {} (Power: {})",
-            chosen.device_name, chosen.power_state
-        ),
-    });
-
     if let Some(ip) = ctx.wake_ip {
         let _ = status_tx.send(BootStatusEvent::Busy(format!(
             "Sending Wake-on-Xbox UDP 5050 -> {ip}..."
         )));
-        println!(
-            "[WAKE] Sending Wake-on-Xbox packets to {ip} for {} ({})...",
-            chosen.device_name, chosen.server_id
-        );
         let awake = wake_console(ip, &chosen.server_id, 5, Duration::from_millis(400))
             .await
             .map_err(|e| anyhow!("Wake-on-Xbox failed: {e}"))?;
-        println!(
-            "[WAKE] Console wake probe: {}",
-            if awake {
-                "RESPONDED"
-            } else {
-                "no ping reply yet, proceeding..."
-            }
-        );
         let _ = status_tx.send(BootStatusEvent::Step {
             level: if awake {
                 BootLogLevel::Ok
@@ -3013,9 +4893,13 @@ fn process_event(
     ev: &Event,
     exit_reason: &mut Option<SessionLoopExit>,
     boot_screen_active: bool,
+    cancel_returns_to_cloud: bool,
     hud_visible: &mut bool,
     hud_needs_redraw: &mut bool,
     hud_needs_present: &mut bool,
+    quick_menu_open: &mut bool,
+    quick_menu_sel: &mut usize,
+    quick_menu_dirty: &mut bool,
     input_mgr: &mut InputManager,
     latest_changed_frame: &mut Option<GamepadInputFrame>,
     cmd_tx: &tokio_mpsc::UnboundedSender<InputCommand>,
@@ -3042,7 +4926,11 @@ fn process_event(
             }
         )
     {
-        *exit_reason = Some(SessionLoopExit::UserQuit);
+        *exit_reason = Some(if cancel_returns_to_cloud {
+            SessionLoopExit::ReturnToCloudUi
+        } else {
+            SessionLoopExit::UserQuit
+        });
         return;
     }
 
@@ -3066,6 +4954,13 @@ fn process_event(
                 "[HUD] Telemetry overlay {}",
                 if *hud_visible { "ON" } else { "OFF" }
             );
+        }
+        AppAction::OpenQuickMenu => {
+            *quick_menu_open = true;
+            *quick_menu_sel = 0;
+            *quick_menu_dirty = true;
+            input_mgr.reset_menu_nav();
+            *latest_changed_frame = Some(GamepadInputFrame::neutral(0));
         }
         AppAction::ToggleFullscreen => {
             #[cfg(target_os = "linux")]

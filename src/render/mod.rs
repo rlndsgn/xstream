@@ -1,3 +1,4 @@
+pub mod cloud_ui;
 pub mod gui_prompt;
 pub mod hud;
 #[cfg(target_os = "macos")]

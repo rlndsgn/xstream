@@ -16,8 +16,12 @@ use sdl2::event::Event;
 use sdl2::keyboard::{Keycode, Mod};
 #[cfg(not(target_os = "macos"))]
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 #[cfg(not(target_os = "macos"))]
 use tracing::{debug, info};
+
+/// Hold duration for `View + Menu` chord before opening the Quick Stream Menu instead of toggling HUD.
+pub(crate) const QUICK_MENU_HOLD_MS: u64 = 450;
 
 /// High-level application control action intercepted from window/keyboard events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +30,123 @@ pub enum AppAction {
     Quit,
     ToggleFullscreen,
     ToggleHud,
+    OpenQuickMenu,
     RequestKeyframe,
     WindowResized(u32, u32),
+}
+
+/// Edge-triggered controller navigation events used by the BIOS selector, Cloud UI, and Quick Menu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MenuNav {
+    pub up: bool,
+    pub down: bool,
+    pub left: bool,
+    pub right: bool,
+    pub confirm: bool,
+    pub back: bool,
+    pub x: bool,
+    pub y: bool,
+    pub lb: bool,
+    pub rb: bool,
+}
+
+impl MenuNav {
+    pub fn any(self) -> bool {
+        self.up
+            || self.down
+            || self.left
+            || self.right
+            || self.confirm
+            || self.back
+            || self.x
+            || self.y
+            || self.lb
+            || self.rb
+    }
+}
+
+/// Shared D-Pad + Left-Stick directional repeater & button edge tracker for menus.
+#[derive(Debug, Default)]
+pub(crate) struct MenuNavTracker {
+    prev_buttons: GamepadButtons,
+    prev_dir: (i8, i8),
+    dir_held_since: Option<Instant>,
+    dir_last_repeat: Option<Instant>,
+}
+
+impl MenuNavTracker {
+    pub(crate) fn update(&mut self, buttons: GamepadButtons, lx: f32, ly: f32) -> MenuNav {
+        let mut nav = MenuNav::default();
+
+        let dx: i8 = if (buttons.0 & GamepadButtons::DPAD_LEFT.0) != 0 || lx < -0.55 {
+            -1
+        } else if (buttons.0 & GamepadButtons::DPAD_RIGHT.0) != 0 || lx > 0.55 {
+            1
+        } else {
+            0
+        };
+        let dy: i8 = if (buttons.0 & GamepadButtons::DPAD_UP.0) != 0 || ly > 0.55 {
+            -1
+        } else if (buttons.0 & GamepadButtons::DPAD_DOWN.0) != 0 || ly < -0.55 {
+            1
+        } else {
+            0
+        };
+
+        let cur_dir = (dx, dy);
+        let now = Instant::now();
+        let fire_dir = if cur_dir == (0, 0) {
+            self.dir_held_since = None;
+            self.dir_last_repeat = None;
+            false
+        } else if cur_dir != self.prev_dir {
+            self.dir_held_since = Some(now);
+            self.dir_last_repeat = Some(now);
+            true
+        } else if let Some(since) = self.dir_held_since
+            && since.elapsed() >= Duration::from_millis(320)
+            && self
+                .dir_last_repeat
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
+        {
+            self.dir_last_repeat = Some(now);
+            true
+        } else {
+            false
+        };
+        self.prev_dir = cur_dir;
+
+        if fire_dir {
+            if dx < 0 {
+                nav.left = true;
+            } else if dx > 0 {
+                nav.right = true;
+            }
+            if dy < 0 {
+                nav.up = true;
+            } else if dy > 0 {
+                nav.down = true;
+            }
+        }
+
+        let rising = |mask: GamepadButtons| -> bool {
+            (buttons.0 & mask.0) != 0 && (self.prev_buttons.0 & mask.0) == 0
+        };
+        nav.confirm = rising(GamepadButtons::A);
+        nav.back = rising(GamepadButtons::B);
+        nav.x = rising(GamepadButtons::X);
+        nav.y = rising(GamepadButtons::Y);
+        nav.lb = rising(GamepadButtons::LEFT_SHOULDER);
+        nav.rb = rising(GamepadButtons::RIGHT_SHOULDER);
+        self.prev_buttons = buttons;
+        nav
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.prev_dir = (0, 0);
+        self.dir_held_since = None;
+        self.dir_last_repeat = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -65,7 +184,9 @@ pub struct InputManager {
 
     // Keyboard fallback held keys
     held_keys: HashSet<Keycode>,
-    hud_chord_latched: bool,
+    chord_pressed_at: Option<Instant>,
+    chord_long_fired: bool,
+    menu_nav: MenuNavTracker,
 
     last_merged: GamepadInputFrame,
     pending_log_events: Vec<String>,
@@ -81,12 +202,45 @@ impl InputManager {
             deadzone: deadzone.clamp(0.0, 0.45),
             rumble_gain: rumble_gain.clamp(0.0, 4.0),
             held_keys: HashSet::new(),
-            hud_chord_latched: false,
+            chord_pressed_at: None,
+            chord_long_fired: false,
+            menu_nav: MenuNavTracker::default(),
             last_merged: GamepadInputFrame::neutral(0),
             pending_log_events: Vec::new(),
         };
         mgr.attach_all_available();
         mgr
+    }
+
+    /// Checks whether a currently held `View + Menu` chord has crossed the long-press threshold
+    /// (~450ms) to open the in-game Quick Stream Menu.
+    pub fn tick_chord_timer(&mut self) -> AppAction {
+        if let Some(started) = self.chord_pressed_at
+            && !self.chord_long_fired
+            && started.elapsed() >= Duration::from_millis(QUICK_MENU_HOLD_MS)
+        {
+            self.chord_long_fired = true;
+            return AppAction::OpenQuickMenu;
+        }
+        AppAction::None
+    }
+
+    /// Polls edge-triggered D-Pad / Left-Stick / A / B / X / Y / LB / RB navigation for menus.
+    pub fn poll_menu_nav_edges(&mut self) -> MenuNav {
+        let mut btns = GamepadButtons::NONE;
+        let mut lx = 0.0f32;
+        let mut ly = 0.0f32;
+        for slot in self.controllers.values() {
+            btns = btns.union(slot.state.buttons);
+            lx = pick_stronger_axis(lx, slot.state.lx);
+            // SDL Y axis is positive-down; invert to positive-up to match Xbox / macOS convention
+            ly = pick_stronger_axis(ly, -slot.state.ly);
+        }
+        self.menu_nav.update(btns, lx, ly)
+    }
+
+    pub fn reset_menu_nav(&mut self) {
+        self.menu_nav.reset();
     }
 
     /// Returns a human-readable summary of all currently opened game controllers.
@@ -232,9 +386,11 @@ impl InputManager {
                     let slot_buttons = slot.state.buttons;
                     self.set_active_controller(*which);
                     let hud_chord = GamepadButtons::VIEW.union(GamepadButtons::MENU);
-                    if (slot_buttons.0 & hud_chord.0) == hud_chord.0 && !self.hud_chord_latched {
-                        self.hud_chord_latched = true;
-                        return (AppAction::ToggleHud, None);
+                    if (slot_buttons.0 & hud_chord.0) == hud_chord.0
+                        && self.chord_pressed_at.is_none()
+                    {
+                        self.chord_pressed_at = Some(Instant::now());
+                        self.chord_long_fired = false;
                     }
                 }
             }
@@ -248,8 +404,12 @@ impl InputManager {
                         .controllers
                         .values()
                         .any(|s| (s.state.buttons.0 & hud_chord.0) == hud_chord.0);
-                    if !any_chord {
-                        self.hud_chord_latched = false;
+                    if !any_chord && self.chord_pressed_at.take().is_some() {
+                        let was_long = self.chord_long_fired;
+                        self.chord_long_fired = false;
+                        if !was_long {
+                            return (AppAction::ToggleHud, None);
+                        }
                     }
                 }
             }
@@ -307,6 +467,9 @@ impl InputManager {
                     }
                     if *key == Keycode::F11 || (cmd_or_ctrl && *key == Keycode::F) {
                         return (AppAction::ToggleFullscreen, None);
+                    }
+                    if *key == Keycode::F1 {
+                        return (AppAction::OpenQuickMenu, None);
                     }
                     if *key == Keycode::F3 || *key == Keycode::Backquote {
                         return (AppAction::ToggleHud, None);

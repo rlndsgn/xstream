@@ -31,6 +31,7 @@ pub struct RawMacosWinEvent {
     pub repeat: i32,
     pub width: u32,
     pub height: u32,
+    pub char_code: u32,
 }
 
 pub const WIN_EVENT_QUIT: i32 = 1;
@@ -42,6 +43,9 @@ pub const WIN_EVENT_RESIZED: i32 = 6;
 pub const WIN_EVENT_KEY_DOWN: i32 = 7;
 pub const WIN_EVENT_KEY_UP: i32 = 8;
 pub const WIN_EVENT_WAKE: i32 = 9;
+pub const WIN_EVENT_MOUSE_MOVE: i32 = 10;
+pub const WIN_EVENT_MOUSE_DOWN: i32 = 11;
+pub const WIN_EVENT_SCROLL: i32 = 12;
 
 pub const KEYMOD_CTRL: u32 = 1 << 0;
 pub const KEYMOD_CMD: u32 = 1 << 1;
@@ -71,6 +75,7 @@ unsafe extern "C" {
         out_events: *mut RawMacosWinEvent,
         max_events: usize,
     ) -> usize;
+    fn xb_macos_window_set_cursor_auto_hide(win: *mut XbMacosWindow, enabled: i32);
     fn xb_macos_window_wake();
 
     fn xb_metal_presenter_create(
@@ -214,6 +219,10 @@ impl MetalMacosPresenter {
         Ok(next != 0)
     }
 
+    pub fn set_cursor_auto_hide(&mut self, enabled: bool) {
+        unsafe { xb_macos_window_set_cursor_auto_hide(self.window, i32::from(enabled)) };
+    }
+
     pub fn release_boot_texture(&mut self) {
         unsafe { xb_metal_presenter_release_boot_texture(self.raw) };
     }
@@ -251,7 +260,7 @@ impl MetalMacosPresenter {
         }
     }
 
-    fn drawable_size(&self) -> (u32, u32) {
+    pub fn drawable_size(&self) -> (u32, u32) {
         let mut w: u32 = 1;
         let mut h: u32 = 1;
         unsafe { xb_macos_window_get_drawable_size(self.window, &mut w, &mut h) };
