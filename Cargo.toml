@@ -1,6 +1,6 @@
 [package]
 name = "xstream"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 description = "Down-to-the-metal native Linux/SteamOS Xbox Remote Play (xHome) client built on Rust + str0m Sans-I/O WebRTC"

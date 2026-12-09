@@ -74,7 +74,7 @@ The first time you launch xStream, it shows a **Microsoft sign-in code** right o
 <details>
 <summary><strong>For developers & advanced options</strong></summary>
 
-xStream is written in native **Rust + `str0m` (Sans-I/O WebRTC)** with zero-copy hardware video decode (`VA-API → Vulkan DMA-BUF` on Linux/SteamOS, `VideoToolbox → Metal` on macOS) and low-latency Opus audio (`PipeWire` / `CoreAudio`). See [PROJECT_PLAN.md](PROJECT_PLAN.md) for architecture details.
+xStream is written in native **Rust + `str0m` (Sans-I/O WebRTC)** with zero-copy hardware video decode (`VA-API → Vulkan DMA-BUF` + `PipeWire RT` on Linux/SteamOS; pure Apple-native `AppKit` + `VideoToolbox → Metal Zero-Copy` + `CoreAudio RT` + 4-channel `CoreHaptics` with **zero FFmpeg and zero SDL2** on macOS). See [PROJECT_PLAN.md](PROJECT_PLAN.md) for architecture details.
 
 ### Optional CLI Commands
 ```bash
@@ -90,7 +90,7 @@ xstream diagnose --ip <XBOX_LAN_IP>
 ```
 
 ### Build from Source
-- **macOS:** `brew install rust opus pkgconf librsvg` then `./packaging/build-macos-app.sh`
+- **macOS:** `brew install rust opus pkgconf` then `./packaging/build-macos-app.sh`
 - **Linux:** install `rust`, `ffmpeg`, `opus`, `sdl2`, `libva`, `pipewire`, `vulkan-headers`, `pkgconf`, then `cargo build --release`
 
 </details>
