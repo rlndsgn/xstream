@@ -15,9 +15,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <CoreVideo/CoreVideo.h>
-#include <mach/mach_time.h>
 #include <math.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,24 +81,6 @@ static NSString *const kMetalShaderSource = @""
 "    return rgbaTex.sample(s, in.uv);\n"
 "}\n";
 
-@interface XbPresentCounter : NSObject {
-@public
-    _Atomic int32_t pending;
-}
-@end
-
-@implementation XbPresentCounter
-@end
-
-static uint64_t monotonic_ms_now(void) {
-    static mach_timebase_info_data_t tb = { 0, 0 };
-    if (tb.denom == 0) {
-        mach_timebase_info(&tb);
-    }
-    uint64_t t = mach_absolute_time();
-    return (t * tb.numer / tb.denom) / 1000000ULL;
-}
-
 struct XbMetalPresenter {
     __unsafe_unretained CAMetalLayer *layer;
     id<MTLDevice> device;
@@ -118,9 +98,6 @@ struct XbMetalPresenter {
     uint32_t boot_h;
 
     CVPixelBufferRef last_pixel_buf;
-    int32_t present_mode;
-    XbPresentCounter *present_counter;
-    uint64_t last_present_ms;
 };
 
 static void set_err(char *buf, size_t len, const char *msg) {
@@ -285,9 +262,7 @@ XbMetalPresenter *xb_metal_presenter_create(
         layer.framebufferOnly = YES;
         layer.maximumDrawableCount = (present_mode == 0) ? 2 : 3;
         // Tear-free VSync (`displaySyncEnabled = YES`) for both Fifo (0) and Mailbox (1);
-        // only disable VSync if the user explicitly asks for Immediate mode (2).
-        // In Mailbox mode, `present_counter` caps queued unpresented drawables at 2 (< 3)
-        // so `nextDrawable()` NEVER blocks the main thread for 16.6 ms while staying 100% tear-free!
+        // only disable VSync if the user explicitly passes `--present-mode immediate`.
         layer.displaySyncEnabled = (present_mode != 2);
         layer.presentsWithTransaction = NO;
 
@@ -303,10 +278,6 @@ XbMetalPresenter *xb_metal_presenter_create(
         pres->nv12_pipeline = nv12_pso;
         pres->rgba_pipeline = rgba_pso;
         pres->tex_cache = cache;
-        pres->present_mode = present_mode;
-        pres->present_counter = [[XbPresentCounter alloc] init];
-        atomic_init(&pres->present_counter->pending, 0);
-        pres->last_present_ms = monotonic_ms_now();
 
         if (device_name_buf && device_name_buf_len > 0) {
             const char *name = device.name ? device.name.UTF8String : "Apple GPU";
@@ -337,7 +308,6 @@ void xb_metal_presenter_destroy(XbMetalPresenter *pres) {
         pres->cmd_queue = nil;
         pres->device = nil;
         pres->layer = nil;
-        pres->present_counter = nil;
         free(pres);
     }
 }
@@ -376,22 +346,6 @@ static int32_t render_cv_frame_internal(
             if (pres->layer.drawableSize.width != wanted.width ||
                 pres->layer.drawableSize.height != wanted.height) {
                 pres->layer.drawableSize = wanted;
-            }
-        }
-
-        // In Mailbox mode (present_mode == 1) with tear-free displaySyncEnabled = YES and 3 drawables:
-        // if 2 drawables are already queued waiting for VSync (e.g. a startup/Wi-Fi frame burst),
-        // avoid piling a 3rd drawable that would stall nextDrawable() for 16.6 ms and add VSync lag!
-        if (pres->present_mode == 1 && pres->present_counter) {
-            int32_t in_flight = atomic_load_explicit(&pres->present_counter->pending, memory_order_acquire);
-            uint64_t now_ms = monotonic_ms_now();
-            if (in_flight >= 2) {
-                if (now_ms - pres->last_present_ms > 100ULL) {
-                    // Safety reset if a previous drawable was retired while window was occluded/asleep
-                    atomic_store_explicit(&pres->present_counter->pending, 0, memory_order_release);
-                } else {
-                    return 0;
-                }
             }
         }
 
@@ -520,19 +474,6 @@ static int32_t render_cv_frame_internal(
             CVPixelBufferRelease(cv_buf);
         }];
 
-        if (pres->present_mode == 1 && pres->present_counter) {
-            XbPresentCounter *counter = pres->present_counter;
-            atomic_fetch_add_explicit(&counter->pending, 1, memory_order_acq_rel);
-            pres->last_present_ms = monotonic_ms_now();
-            [drawable addPresentedHandler:^(id<MTLDrawable> _Nonnull presented) {
-                (void)presented;
-                int32_t prev = atomic_fetch_sub_explicit(&counter->pending, 1, memory_order_acq_rel);
-                if (prev <= 0) {
-                    atomic_store_explicit(&counter->pending, 0, memory_order_release);
-                }
-            }];
-        }
-
         [cmd presentDrawable:drawable];
         [cmd commit];
         return 0;
@@ -627,22 +568,6 @@ int32_t xb_metal_presenter_present_rgba(
             }
         }
 
-        // In Mailbox mode (present_mode == 1) with tear-free displaySyncEnabled = YES and 3 drawables:
-        // if 2 drawables are already queued waiting for VSync (e.g. a startup/Wi-Fi frame burst),
-        // avoid piling a 3rd drawable that would stall nextDrawable() for 16.6 ms and add VSync lag!
-        if (pres->present_mode == 1 && pres->present_counter) {
-            int32_t in_flight = atomic_load_explicit(&pres->present_counter->pending, memory_order_acquire);
-            uint64_t now_ms = monotonic_ms_now();
-            if (in_flight >= 2) {
-                if (now_ms - pres->last_present_ms > 100ULL) {
-                    // Safety reset if a previous drawable was retired while window was occluded/asleep
-                    atomic_store_explicit(&pres->present_counter->pending, 0, memory_order_release);
-                } else {
-                    return 0;
-                }
-            }
-        }
-
         id<CAMetalDrawable> drawable = [pres->layer nextDrawable];
         if (!drawable) {
             return 0;
@@ -676,19 +601,6 @@ int32_t xb_metal_presenter_present_rgba(
         [enc setFragmentTexture:pres->boot_tex atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [enc endEncoding];
-
-        if (pres->present_mode == 1 && pres->present_counter) {
-            XbPresentCounter *counter = pres->present_counter;
-            atomic_fetch_add_explicit(&counter->pending, 1, memory_order_acq_rel);
-            pres->last_present_ms = monotonic_ms_now();
-            [drawable addPresentedHandler:^(id<MTLDrawable> _Nonnull presented) {
-                (void)presented;
-                int32_t prev = atomic_fetch_sub_explicit(&counter->pending, 1, memory_order_acq_rel);
-                if (prev <= 0) {
-                    atomic_store_explicit(&counter->pending, 0, memory_order_release);
-                }
-            }];
-        }
 
         [cmd presentDrawable:drawable];
         [cmd commit];

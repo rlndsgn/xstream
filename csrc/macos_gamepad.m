@@ -580,10 +580,13 @@ size_t xb_macos_gamepad_snapshot(
         return 0;
     }
     @autoreleasepool {
-        // Belt-and-suspenders: auto-attach any controller reported by [GCController controllers]
-        // even if a connect notification arrived before our observer or was coalesced.
-        NSArray<GCController *> *live_ctrls = [GCController controllers];
-        if (live_ctrls.count > 0) {
+        // Only scan [GCController controllers] when no controller is attached yet
+        // (hot-plug connect/disconnect notifications handle subsequent changes with zero overhead).
+        pthread_mutex_lock(&mgr->mu);
+        BOOL empty = (mgr->slots.count == 0);
+        pthread_mutex_unlock(&mgr->mu);
+        if (empty) {
+            NSArray<GCController *> *live_ctrls = [GCController controllers];
             for (GCController *ctrl in live_ctrls) {
                 attach_controller(mgr, ctrl);
             }

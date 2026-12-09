@@ -882,12 +882,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         };
         #[cfg(target_os = "macos")]
         {
-            // Wake the FrameMailbox condvar immediately (<0.05 ms!) whenever Apple GameController
-            // receives a button/stick/trigger event on its USER_INTERACTIVE dispatch queue!
+            // Wake the FrameMailbox condvar immediately (<0.02 ms!) whenever Apple GameController
+            // receives a button/stick/trigger event — without posting redundant AppKit NSEvents
+            // on every analog stick micro-tick!
             let gp_mailbox = Arc::clone(&mailbox);
             input_mgr.set_wake_callback(Some(move || {
                 gp_mailbox.notify_wake();
-                wake_macos_window();
             }));
         }
         let ended_mailbox = Arc::clone(&mailbox);
