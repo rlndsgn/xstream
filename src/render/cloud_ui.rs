@@ -1095,9 +1095,7 @@ pub struct CloudUi {
     focus_ring_w: f32,
     focus_ring_h: f32,
     focus_ring_alpha: f32,
-    focus_ring_scale: f32,
     focus_ring_initialized: bool,
-    last_focus_card_key: Option<(usize, usize, usize)>,
     pending_feedback: Vec<UiFeedback>,
     animating: bool,
 }
@@ -1219,9 +1217,7 @@ impl CloudUi {
             focus_ring_w: 0.0,
             focus_ring_h: 0.0,
             focus_ring_alpha: 1.0,
-            focus_ring_scale: 1.0,
             focus_ring_initialized: false,
-            last_focus_card_key: None,
             pending_feedback: Vec::with_capacity(8),
             animating: false,
         };
@@ -1301,8 +1297,9 @@ impl CloudUi {
         }
     }
 
-    /// Computes the live screen rectangle `(x, y, w, h)` and unique key of the focused game card.
-    fn target_card_focus_rect(&self) -> Option<((f32, f32, f32, f32), (usize, usize, usize))> {
+    /// Computes the focused game card's target `(x, content_y, w, h)` in vertical scroll-content
+    /// space (so vertical row scrolling never fights the focus ring glide or causes bounce).
+    fn target_card_focus_rect(&self) -> Option<(f32, f32, f32, f32)> {
         if self.focus != FocusArea::Content || self.filter_menu_open {
             return None;
         }
@@ -1317,15 +1314,13 @@ impl CloudUi {
                 if self.rows[self.sel_row].games.is_empty() {
                     return None;
                 }
-                let row_top = l.home_view_top as f32
-                    + l.px(12.0)
-                    + (self.sel_row as f32) * l.home_row_stride
-                    - self.home_row_scroll_y;
-                let cards_y = row_top + l.home_heading_gap as f32 - lift;
+                let row_top_content =
+                    l.home_view_top as f32 + l.px(12.0) + (self.sel_row as f32) * l.home_row_stride;
+                let cards_y_content = row_top_content + l.home_heading_gap as f32 - lift;
                 let sel_col = self.sel_col_per_row.get(self.sel_row).copied().unwrap_or(0);
                 let col_scroll_px = self.home_col_scroll_x.get(self.sel_row).copied().unwrap_or(0.0);
                 let cx = l.margin_x as f32 + (sel_col as f32) * step_x - col_scroll_px;
-                Some(((cx, cards_y, l.card_w as f32, l.card_h as f32), (0, self.sel_row, sel_col)))
+                Some((cx, cards_y_content, l.card_w as f32, l.card_h as f32))
             }
             CloudTab::YourGames | CloudTab::AllGames => {
                 let total = self.filtered_grid_games().len();
@@ -1337,8 +1332,8 @@ impl CloudUi {
                 let r = idx / cols;
                 let c = idx % cols;
                 let cx = (l.margin_x + (c as i32) * (l.card_w as i32 + l.card_gap)) as f32;
-                let cy = l.grid_top as f32 + (r as f32) * l.grid_row_stride - self.grid_scroll_y - lift;
-                Some(((cx, cy, l.card_w as f32, l.card_h as f32), (self.tab_index(), r, idx)))
+                let cy_content = l.grid_top as f32 + (r as f32) * l.grid_row_stride - lift;
+                Some((cx, cy_content, l.card_w as f32, l.card_h as f32))
             }
         }
     }
@@ -1503,31 +1498,21 @@ impl CloudUi {
             self.grid_scroll_y = target_grid_y;
         }
 
-        // 6. Xbox-style smooth jumping focus ring gliding from card to card with elastic hop!
-        let ring_smooth = 1.0 - (-dt * 24.0).exp();
-        let scale_smooth = 1.0 - (-dt * 18.0).exp();
-        if let Some(((fx, fy, fw, fh), card_key)) = self.target_card_focus_rect() {
+        // 6. Crisp zero-bounce focus ring gliding cleanly from card to card in content space
+        let ring_smooth = 1.0 - (-dt * 28.0).exp();
+        if let Some((fx, fy, fw, fh)) = self.target_card_focus_rect() {
             if !self.focus_ring_initialized {
                 self.focus_ring_x = fx;
                 self.focus_ring_y = fy;
                 self.focus_ring_w = fw;
                 self.focus_ring_h = fh;
-                self.focus_ring_scale = 1.0;
                 self.focus_ring_alpha = 1.0;
                 self.focus_ring_initialized = true;
-                self.last_focus_card_key = Some(card_key);
             } else {
-                if self.last_focus_card_key != Some(card_key) {
-                    // Subtle springy expansion ("hop") as the focus ring leaps onto the new card
-                    self.focus_ring_scale = 1.045;
-                    self.last_focus_card_key = Some(card_key);
-                    self.dirty = true;
-                    still_anim = true;
-                }
-                let moving = (self.focus_ring_x - fx).abs() > 0.45
-                    || (self.focus_ring_y - fy).abs() > 0.45
-                    || (self.focus_ring_w - fw).abs() > 0.45
-                    || (self.focus_ring_h - fh).abs() > 0.45;
+                let moving = (self.focus_ring_x - fx).abs() > 0.35
+                    || (self.focus_ring_y - fy).abs() > 0.35
+                    || (self.focus_ring_w - fw).abs() > 0.35
+                    || (self.focus_ring_h - fh).abs() > 0.35;
                 if moving {
                     self.focus_ring_x += (fx - self.focus_ring_x) * ring_smooth;
                     self.focus_ring_y += (fy - self.focus_ring_y) * ring_smooth;
@@ -1540,13 +1525,6 @@ impl CloudUi {
                     self.focus_ring_y = fy;
                     self.focus_ring_w = fw;
                     self.focus_ring_h = fh;
-                }
-                if (self.focus_ring_scale - 1.0).abs() > 0.002 {
-                    self.focus_ring_scale += (1.0 - self.focus_ring_scale) * scale_smooth;
-                    self.dirty = true;
-                    still_anim = true;
-                } else {
-                    self.focus_ring_scale = 1.0;
                 }
                 if (self.focus_ring_alpha - 1.0).abs() > 0.01 {
                     self.focus_ring_alpha += (1.0 - self.focus_ring_alpha) * ring_smooth;
@@ -3157,8 +3135,8 @@ impl CloudUi {
             }
         }
 
-        // Smoothly jumping Xbox-style glowing focus ring gliding over the active card!
-        self.render_gliding_focus_ring(l.home_view_top, bh as i32);
+        // Smoothly gliding neon-green focus ring locked cleanly to the active card in content space!
+        self.render_gliding_focus_ring(self.home_row_scroll_y, l.home_view_top, bh as i32);
 
         // Clean vertical row indicator dots on the right gutter (no `1 / 4` text!)
         if row_count > 1 {
@@ -3595,12 +3573,12 @@ impl CloudUi {
             }
         }
 
-        // Smoothly jumping Xbox-style glowing focus ring gliding over the active grid card!
-        self.render_gliding_focus_ring(clip_top, bh as i32);
+        // Smoothly gliding neon-green focus ring locked cleanly to the active grid card!
+        self.render_gliding_focus_ring(self.grid_scroll_y, clip_top, bh as i32);
     }
 
-    /// Draws the animated jumping neon-green + white focus frame gliding between game cards.
-    fn render_gliding_focus_ring(&mut self, clip_y0: i32, clip_y1: i32) {
+    /// Draws the smoothly gliding neon-green + white focus frame locked to content-space scroll.
+    fn render_gliding_focus_ring(&mut self, scroll_y: f32, clip_y0: i32, clip_y1: i32) {
         if !self.focus_ring_initialized || self.focus_ring_alpha <= 0.02 || self.focus_ring_w <= 1.0 {
             return;
         }
@@ -3608,13 +3586,10 @@ impl CloudUi {
         let bw = self.width;
         let bh = self.height;
         let alpha = self.focus_ring_alpha.clamp(0.0, 1.0);
-        let scale = self.focus_ring_scale.clamp(0.95, 1.08);
-        let cx = self.focus_ring_x + self.focus_ring_w * 0.5;
-        let cy = self.focus_ring_y + self.focus_ring_h * 0.5;
-        let w = self.focus_ring_w * scale;
-        let h = self.focus_ring_h * scale;
-        let x = cx - w * 0.5;
-        let y = cy - h * 0.5;
+        let x = self.focus_ring_x;
+        let y = self.focus_ring_y - scroll_y;
+        let w = self.focus_ring_w;
+        let h = self.focus_ring_h;
         let radius = l.px(14.0).clamp(10.0, 14.0);
 
         let glow_a = (88.0 * alpha).round() as u8;

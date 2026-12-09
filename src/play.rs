@@ -2938,7 +2938,7 @@ fn emit_ui_feedback(
 ) {
     let (sound, haptic) = match fb {
         UiFeedback::Move => (UiSound::Move, UiHaptic::Move),
-        UiFeedback::Tab => (UiSound::Tab, UiHaptic::Tab),
+        UiFeedback::Tab => (UiSound::Move, UiHaptic::Tab),
         UiFeedback::Confirm => (UiSound::Confirm, UiHaptic::Confirm),
         UiFeedback::Back => (UiSound::Back, UiHaptic::Back),
         UiFeedback::Blocked => (UiSound::Blocked, UiHaptic::Blocked),
