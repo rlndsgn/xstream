@@ -969,6 +969,10 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut prev_log_trim: u64 = 0;
         let mut prev_log_ice = String::new();
         let mut logged_sock_buf = false;
+        #[cfg(not(target_os = "macos"))]
+        let mut last_mouse_activity = Instant::now();
+        #[cfg(not(target_os = "macos"))]
+        let mut cursor_hidden = false;
         suspend_clock.reset();
 
         while exit_reason.is_none() {
@@ -989,6 +993,29 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 // into a single 38-byte binary Xbox packet (cuts half-duplex Wi-Fi TX packets by ~65%!).
                 let mut latest_changed_frame: Option<GamepadInputFrame> = None;
                 for ev in event_pump.poll_iter() {
+                    if matches!(
+                        ev,
+                        Event::MouseMotion { .. }
+                            | Event::MouseButtonDown { .. }
+                            | Event::MouseWheel { .. }
+                    ) {
+                        last_mouse_activity = Instant::now();
+                        if cursor_hidden {
+                            sdl.mouse().show_cursor(true);
+                            cursor_hidden = false;
+                        }
+                    } else if matches!(
+                        ev,
+                        Event::Window {
+                            win_event: sdl2::event::WindowEvent::FocusLost
+                                | sdl2::event::WindowEvent::Leave,
+                            ..
+                        }
+                    ) && cursor_hidden
+                    {
+                        sdl.mouse().show_cursor(true);
+                        cursor_hidden = false;
+                    }
                     update_window_focus_from_event(&ev, &mut focus_guards);
                     process_event(
                         &ev,
@@ -1004,6 +1031,10 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         &mut vulkan_presenter,
                         &mut sdl_presenter,
                     );
+                }
+                if !cursor_hidden && last_mouse_activity.elapsed() >= Duration::from_millis(2500) {
+                    sdl.mouse().show_cursor(false);
+                    cursor_hidden = true;
                 }
                 if let Some(frame) = latest_changed_frame {
                     let _ = cmd_tx.send(InputCommand::SetGamepadState(frame));
@@ -1725,6 +1756,10 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         }
         // Drop PipeWire / CoreAudio / SDL audio cleanly across sleep so resume never glitches audio
         drop(audio_engine.take());
+        #[cfg(not(target_os = "macos"))]
+        if cursor_hidden {
+            sdl.mouse().show_cursor(true);
+        }
         #[cfg(target_os = "macos")]
         input_mgr.set_wake_callback(Some(wake_macos_window));
 

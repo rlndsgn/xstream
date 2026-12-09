@@ -5,11 +5,13 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <dispatch/dispatch.h>
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define XB_WIN_EVENT_QUEUE_CAP 256
+#define XB_CURSOR_AUTOHIDE_MS  2500ULL
 
 // Standard macOS virtual keycodes (matching Carbon HIToolbox Events.h, zero Carbon framework link needed)
 enum {
@@ -103,11 +105,86 @@ struct XbMacosWindow {
     XbWindowDelegate *delegate;
     CAMetalLayer *metal_layer;
     BOOL is_fullscreen;
+    BOOL cursor_hidden;
+    uint64_t last_mouse_activity_ms;
 
     XbWinEvent events[XB_WIN_EVENT_QUEUE_CAP];
     size_t event_head;
     size_t event_count;
 };
+
+static uint64_t win_monotonic_ms(void) {
+    static mach_timebase_info_data_t tb = { 0, 0 };
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    uint64_t t = mach_absolute_time();
+    return (t * tb.numer / tb.denom) / 1000000ULL;
+}
+
+static void set_cursor_hidden(XbMacosWindow *win, BOOL hide) {
+    if (!win) {
+        return;
+    }
+    if (hide && !win->cursor_hidden) {
+        [NSCursor hide];
+        win->cursor_hidden = YES;
+    } else if (!hide && win->cursor_hidden) {
+        [NSCursor unhide];
+        win->cursor_hidden = NO;
+    }
+}
+
+static void note_mouse_activity(XbMacosWindow *win) {
+    if (!win) {
+        return;
+    }
+    win->last_mouse_activity_ms = win_monotonic_ms();
+    set_cursor_hidden(win, NO);
+}
+
+static BOOL is_mouse_activity_event(NSEventType type) {
+    switch (type) {
+        case NSEventTypeMouseMoved:
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeRightMouseDown:
+        case NSEventTypeOtherMouseDown:
+        case NSEventTypeLeftMouseDragged:
+        case NSEventTypeRightMouseDragged:
+        case NSEventTypeOtherMouseDragged:
+        case NSEventTypeScrollWheel:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static void update_cursor_autohide(XbMacosWindow *win) {
+    if (!win || !win->window || !win->view) {
+        return;
+    }
+    if (!win->window.isKeyWindow || win->window.isMiniaturized) {
+        set_cursor_hidden(win, NO);
+        return;
+    }
+    NSView *content_view = win->window.contentView;
+    if (!content_view) {
+        set_cursor_hidden(win, NO);
+        return;
+    }
+    NSPoint screen_pt = [NSEvent mouseLocation];
+    NSPoint win_pt = [win->window convertPointFromScreen:screen_pt];
+    NSPoint view_pt = [content_view convertPoint:win_pt fromView:nil];
+    BOOL inside = NSPointInRect(view_pt, content_view.bounds);
+    if (!inside) {
+        set_cursor_hidden(win, NO);
+        return;
+    }
+    uint64_t now_ms = win_monotonic_ms();
+    if (now_ms - win->last_mouse_activity_ms >= XB_CURSOR_AUTOHIDE_MS) {
+        set_cursor_hidden(win, YES);
+    }
+}
 
 static XbMacosWindow *g_active_window = NULL;
 
@@ -338,11 +415,13 @@ static void ensure_nsapp_initialized(void) {
 
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
+    set_cursor_hidden(self.owner, NO);
     push_simple_event(self.owner, XB_WIN_EVENT_FOCUS_LOST);
 }
 
 - (void)windowDidMiniaturize:(NSNotification *)notification {
     (void)notification;
+    set_cursor_hidden(self.owner, NO);
     push_simple_event(self.owner, XB_WIN_EVENT_MINIMIZED);
 }
 
@@ -437,6 +516,7 @@ XbMacosWindow *xb_macos_window_create(
         nswin.backgroundColor = [NSColor colorWithRed:0.031 green:0.043 blue:0.055 alpha:1.0];
         nswin.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         nswin.releasedWhenClosed = NO;
+        nswin.acceptsMouseMovedEvents = YES;
 
         XbMetalContentView *view = [[XbMetalContentView alloc] initWithFrame:rect owner:win];
         nswin.contentView = view;
@@ -454,6 +534,8 @@ XbMacosWindow *xb_macos_window_create(
         win->delegate = delegate;
         win->metal_layer = view.metalLayer;
         win->is_fullscreen = NO;
+        win->cursor_hidden = NO;
+        win->last_mouse_activity_ms = win_monotonic_ms();
         g_active_window = win;
 
         [nswin makeKeyAndOrderFront:nil];
@@ -479,6 +561,7 @@ void xb_macos_window_destroy(XbMacosWindow *win) {
         return;
     }
     @autoreleasepool {
+        set_cursor_hidden(win, NO);
         if (g_active_window == win) {
             g_active_window = NULL;
         }
@@ -555,7 +638,7 @@ static size_t drain_queue(XbMacosWindow *win, XbWinEvent *out_events, size_t max
     return n;
 }
 
-static void pump_nsapp_nonblocking(void) {
+static void pump_nsapp_nonblocking(XbMacosWindow *win) {
     // Service CFRunLoop sources/XPC (including Apple gamecontrollerd HID updates) with zero wait
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
     for (;;) {
@@ -566,11 +649,15 @@ static void pump_nsapp_nonblocking(void) {
         if (!ev) {
             break;
         }
+        if (is_mouse_activity_event(ev.type)) {
+            note_mouse_activity(win);
+        }
         if (ev.type != NSEventTypeApplicationDefined) {
             [NSApp sendEvent:ev];
         }
     }
     [NSApp updateWindows];
+    update_cursor_autohide(win);
 }
 
 size_t xb_macos_window_poll_events(
@@ -582,7 +669,7 @@ size_t xb_macos_window_poll_events(
         return 0;
     }
     @autoreleasepool {
-        pump_nsapp_nonblocking();
+        pump_nsapp_nonblocking(win);
         return drain_queue(win, out_events, max_events);
     }
 }
@@ -606,6 +693,9 @@ size_t xb_macos_window_wait_events(
                                                    inMode:NSDefaultRunLoopMode
                                                   dequeue:YES];
             if (first) {
+                if (is_mouse_activity_event(first.type)) {
+                    note_mouse_activity(win);
+                }
                 if (first.type == NSEventTypeApplicationDefined) {
                     push_simple_event(win, XB_WIN_EVENT_WAKE);
                 } else {
@@ -613,7 +703,7 @@ size_t xb_macos_window_wait_events(
                 }
             }
         }
-        pump_nsapp_nonblocking();
+        pump_nsapp_nonblocking(win);
         return drain_queue(win, out_events, max_events);
     }
 }
