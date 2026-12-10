@@ -176,6 +176,19 @@ void *xb_decoded_frame_cv_pixel_buffer(const XbDecodedFrame *frame);
  */
 void *xb_decoded_frame_ahardware_buffer(const XbDecodedFrame *frame);
 
+/*
+ * Returns the kernel-unique 64-bit `AHardwareBuffer_getId()` on Android API 31+ (0 if unavailable).
+ * Used as the zero-allocation Vulkan VkImage/VkDeviceMemory cache key on Meta Quest 3.
+ */
+uint64_t xb_decoded_frame_ahb_id(const XbDecodedFrame *frame);
+
+/*
+ * Transfers ownership of the Android `AImageReader_acquireLatestImageAsync` hardware acquire
+ * `sync_file` fd (returns >= 0 if a pending GPU decode fence exists, -1 if already signaled).
+ * Caller MUST either transfer the fd to Vulkan `vkImportSemaphoreFdKHR(SYNC_FD)` or `close()` it.
+ */
+int32_t xb_decoded_frame_take_ahb_fence(XbDecodedFrame *frame);
+
 #ifdef __cplusplus
 }
 #endif

@@ -16,14 +16,16 @@ use crate::render::{PresentModePref, RenderConfig, compute_aspect_rect};
 use crate::video::decoder::DecodedFrame;
 use anyhow::{Context, Result, anyhow, bail};
 use ash::android::external_memory_android_hardware_buffer as ext_ahb;
-use ash::khr::{android_surface, surface, swapchain};
+use ash::khr::{android_surface, external_semaphore_fd, surface, swapchain};
 use ash::vk;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
+const MAX_CACHED_AHB_IMAGES: usize = 16;
 
 /// Native window/input event shared with the macOS zero-SDL2 path in `play.rs` and `gui_prompt.rs`.
 #[repr(C)]
@@ -69,11 +71,10 @@ pub fn wake_android_window() {
     android_input::wake_window_events();
 }
 
-struct ImportedAhbVideo {
+struct CachedAhbImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
-    descriptor_set: vk::DescriptorSet,
     width: u32,
     height: u32,
 }
@@ -102,10 +103,14 @@ struct YcbcrPipelineState {
 
 struct FrameSync {
     image_available: vk::Semaphore,
+    /// Temporary-imported Android `SYNC_FD` semaphore from `AImageReader_acquireLatestImageAsync`
+    /// so Adreno 740 waits directly on Qualcomm Venus decode completion with zero CPU stall.
+    decode_ready: vk::Semaphore,
     in_flight: vk::Fence,
     cmd_buf: vk::CommandBuffer,
     pinned_frame: Option<Arc<DecodedFrame>>,
-    imported_video: Option<ImportedAhbVideo>,
+    /// Fallback per-frame import used only if `AHardwareBuffer_getId` is unavailable (< API 31).
+    uncached_video: Option<CachedAhbImage>,
 }
 
 struct SwapchainResources {
@@ -424,6 +429,7 @@ pub struct VulkanAndroidPresenter {
     device: ash::Device,
     swapchain_loader: swapchain::Device,
     ahb_loader: ext_ahb::Device,
+    ext_sem_fd: Option<external_semaphore_fd::Device>,
     queue: vk::Queue,
     queue_family: u32,
     present_mode_pref: PresentModePref,
@@ -436,6 +442,8 @@ pub struct VulkanAndroidPresenter {
     last_drawable_size: (u32, u32),
 
     ycbcr: Option<YcbcrPipelineState>,
+    /// Zero-allocation Vulkan image/memory cache keyed by `(AHardwareBuffer_getId, width, height)`.
+    ahb_cache: HashMap<(u64, u32, u32), CachedAhbImage>,
     hud_overlay: Option<RgbaOverlay>,
     boot_overlay: Option<RgbaOverlay>,
     ui_overlay: Option<RgbaOverlay>,
@@ -506,8 +514,25 @@ impl VulkanAndroidPresenter {
         };
 
         let required_dev_exts: [&CStr; 2] = [swapchain::NAME, ext_ahb::NAME];
-        let (physical_device, queue_family, gpu_name, has_queue_foreign) =
+        let (physical_device, queue_family, gpu_name, has_queue_foreign, has_ext_sem_fd) =
             pick_physical_device(&instance, &surface_loader, surface_khr, &required_dev_exts)?;
+
+        let mut sync_fd_importable = false;
+        if has_ext_sem_fd {
+            let ext_sem_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+            let mut ext_sem_props = vk::ExternalSemaphoreProperties::default();
+            unsafe {
+                instance.get_physical_device_external_semaphore_properties(
+                    physical_device,
+                    &ext_sem_info,
+                    &mut ext_sem_props,
+                );
+            }
+            sync_fd_importable = ext_sem_props
+                .external_semaphore_features
+                .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE);
+        }
 
         let queue_priorities = [1.0f32];
         let queue_ci = [vk::DeviceQueueCreateInfo::default()
@@ -517,6 +542,9 @@ impl VulkanAndroidPresenter {
             required_dev_exts.iter().map(|s| s.as_ptr()).collect();
         if has_queue_foreign {
             dev_ext_ptrs.push(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME.as_ptr());
+        }
+        if has_ext_sem_fd && sync_fd_importable {
+            dev_ext_ptrs.push(external_semaphore_fd::NAME.as_ptr());
         }
         let mut ycbcr_feat =
             vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
@@ -535,6 +563,11 @@ impl VulkanAndroidPresenter {
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let swapchain_loader = swapchain::Device::new(&instance, &device);
         let ahb_loader = ext_ahb::Device::new(&instance, &device);
+        let ext_sem_fd = if has_ext_sem_fd && sync_fd_importable {
+            Some(external_semaphore_fd::Device::new(&instance, &device))
+        } else {
+            None
+        };
 
         let command_pool = unsafe {
             device.create_command_pool(
@@ -556,6 +589,8 @@ impl VulkanAndroidPresenter {
         for cmd_buf in cmd_bufs {
             let image_available =
                 unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? };
+            let decode_ready =
+                unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? };
             let in_flight = unsafe {
                 device.create_fence(
                     &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
@@ -564,13 +599,19 @@ impl VulkanAndroidPresenter {
             };
             frames.push(FrameSync {
                 image_available,
+                decode_ready,
                 in_flight,
                 cmd_buf,
                 pinned_frame: None,
-                imported_video: None,
+                uncached_video: None,
             });
         }
 
+        let sync_tag = if ext_sem_fd.is_some() {
+            "SYNC_FD"
+        } else {
+            "Quest"
+        };
         let mut presenter = Self {
             _entry: entry,
             instance,
@@ -580,16 +621,18 @@ impl VulkanAndroidPresenter {
             device,
             swapchain_loader,
             ahb_loader,
+            ext_sem_fd,
             queue,
             queue_family,
             present_mode_pref: cfg.present_mode,
-            backend_label: format!("Vulkan 0-COPY ({gpu_name}, Quest)"),
+            backend_label: format!("Vulkan 0-COPY ({gpu_name}, {sync_tag})"),
             render_pass: None,
             render_pass_format: vk::Format::UNDEFINED,
             swapchain: None,
             surface_gen: init_gen,
             last_drawable_size: (init_w.max(1), init_h.max(1)),
             ycbcr: None,
+            ahb_cache: HashMap::with_capacity(MAX_CACHED_AHB_IMAGES),
             hud_overlay: None,
             boot_overlay: None,
             ui_overlay: None,
@@ -926,13 +969,20 @@ impl VulkanAndroidPresenter {
         }
     }
 
+    fn clear_ahb_cache(&mut self) {
+        for (_, imp) in self.ahb_cache.drain() {
+            destroy_cached_ahb(&self.device, imp);
+        }
+    }
+
     fn clear_inflight_video_slots(&mut self) {
         for slot in &mut self.frames {
-            if let Some(imp) = slot.imported_video.take() {
-                destroy_imported_ahb(&self.device, imp);
+            if let Some(imp) = slot.uncached_video.take() {
+                destroy_cached_ahb(&self.device, imp);
             }
             slot.pinned_frame = None;
         }
+        self.clear_ahb_cache();
         self.last_frame = None;
     }
 
@@ -993,10 +1043,17 @@ impl VulkanAndroidPresenter {
             self.device.wait_for_fences(&[fence], true, u64::MAX)?;
         }
         // Release any previous video import pinned in this completed slot
-        if let Some(imp) = self.frames[slot_idx].imported_video.take() {
-            destroy_imported_ahb(&self.device, imp);
+        if let Some(imp) = self.frames[slot_idx].uncached_video.take() {
+            destroy_cached_ahb(&self.device, imp);
         }
         self.frames[slot_idx].pinned_frame = None;
+        // When returning from active video streaming to Cloud UI / BIOS, release cached AHB memory
+        if !self.ahb_cache.is_empty() {
+            unsafe {
+                let _ = self.device.device_wait_idle();
+            }
+            self.clear_inflight_video_slots();
+        }
 
         let sc = self.swapchain.as_ref().expect("swapchain ready");
         let acquire_res = unsafe {
@@ -1154,83 +1211,144 @@ impl VulkanAndroidPresenter {
         let slot_idx = self.frame_idx;
         let fence = self.frames[slot_idx].in_flight;
         let img_avail = self.frames[slot_idx].image_available;
+        let decode_ready = self.frames[slot_idx].decode_ready;
         let cmd = self.frames[slot_idx].cmd_buf;
 
         unsafe {
             self.device.wait_for_fences(&[fence], true, u64::MAX)?;
         }
-        if let Some(old_imp) = self.frames[slot_idx].imported_video.take() {
-            destroy_imported_ahb(&self.device, old_imp);
+        if let Some(old_imp) = self.frames[slot_idx].uncached_video.take() {
+            destroy_cached_ahb(&self.device, old_imp);
         }
         self.frames[slot_idx].pinned_frame = None;
 
-        // Query AHardwareBuffer Vulkan properties & ensure matching YCbCr pipeline exists
-        let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
-        let (ahb_alloc_size, ahb_mem_type_bits) = {
-            let mut ahb_props =
-                vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut fmt_props);
-            unsafe {
-                self.ahb_loader
-                    .get_android_hardware_buffer_properties(ahb_ptr, &mut ahb_props)
-                    .context("vkGetAndroidHardwareBufferPropertiesANDROID failed")?;
-            }
-            (ahb_props.allocation_size, ahb_props.memory_type_bits)
-        };
+        // Zero-allocation fast path: look up cached VkImage/VkDeviceMemory/VkImageView by AHB ID!
+        let ahb_id = frame.ahardware_buffer_id();
+        let cache_key = ahb_id.map(|id| (id, frame.width, frame.height));
+        let cache_hit = cache_key
+            .is_some_and(|k| self.ycbcr.is_some() && self.ahb_cache.contains_key(&k));
 
-        let linear_filter = fmt_props
-            .format_features
-            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER)
-            || fmt_props
-                .format_features
-                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
-        let ycbcr_key = YcbcrFormatKey {
-            format: fmt_props.format,
-            external_format: fmt_props.external_format,
-            model: fmt_props.suggested_ycbcr_model,
-            range: fmt_props.suggested_ycbcr_range,
-            x_chroma: fmt_props.suggested_x_chroma_offset,
-            y_chroma: fmt_props.suggested_y_chroma_offset,
-            linear_filter,
-        };
-        let needs_ycbcr_rebuild = self
-            .ycbcr
-            .as_ref()
-            .is_none_or(|y| y.key != ycbcr_key);
-        if needs_ycbcr_rebuild {
-            unsafe {
-                let _ = self.device.device_wait_idle();
-            }
-            for s in &mut self.frames {
-                if let Some(imp) = s.imported_video.take() {
-                    destroy_imported_ahb(&self.device, imp);
+        let (vid_image, vid_view, vid_w, vid_h, uncached_to_store) = if cache_hit {
+            let entry = self.ahb_cache.get(&cache_key.unwrap()).unwrap();
+            (entry.image, entry.view, entry.width, entry.height, None)
+        } else {
+            // Cache miss (first 6 frames or format change): query AHB properties & import once
+            let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
+            let (ahb_alloc_size, ahb_mem_type_bits) = {
+                let mut ahb_props =
+                    vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut fmt_props);
+                unsafe {
+                    self.ahb_loader
+                        .get_android_hardware_buffer_properties(ahb_ptr, &mut ahb_props)
+                        .context("vkGetAndroidHardwareBufferPropertiesANDROID failed")?;
                 }
-                s.pinned_frame = None;
+                (ahb_props.allocation_size, ahb_props.memory_type_bits)
+            };
+
+            let linear_filter = fmt_props
+                .format_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER)
+                || fmt_props
+                    .format_features
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+            let ycbcr_key = YcbcrFormatKey {
+                format: fmt_props.format,
+                external_format: fmt_props.external_format,
+                model: fmt_props.suggested_ycbcr_model,
+                range: fmt_props.suggested_ycbcr_range,
+                x_chroma: fmt_props.suggested_x_chroma_offset,
+                y_chroma: fmt_props.suggested_y_chroma_offset,
+                linear_filter,
+            };
+            let needs_ycbcr_rebuild = self.ycbcr.as_ref().is_none_or(|y| y.key != ycbcr_key);
+            if needs_ycbcr_rebuild {
+                unsafe {
+                    let _ = self.device.device_wait_idle();
+                }
+                self.clear_inflight_video_slots();
+                if let Some(mut old_y) = self.ycbcr.take() {
+                    destroy_ycbcr_state(&self.device, &mut old_y);
+                }
+                self.ycbcr = Some(create_ycbcr_pipeline_state(
+                    &self.device,
+                    rp,
+                    ycbcr_key,
+                    fmt_props.sampler_ycbcr_conversion_components,
+                )?);
+            } else if cache_key.is_some() && self.ahb_cache.len() >= MAX_CACHED_AHB_IMAGES {
+                unsafe {
+                    let _ = self.device.device_wait_idle();
+                }
+                self.clear_ahb_cache();
             }
-            if let Some(mut old_y) = self.ycbcr.take() {
-                destroy_ycbcr_state(&self.device, &mut old_y);
-            }
-            self.ycbcr = Some(create_ycbcr_pipeline_state(
+
+            let ycbcr_conv = self.ycbcr.as_ref().expect("ycbcr ready").conversion;
+            let imported = import_ahb_image(
+                &self.instance,
+                self.physical_device,
                 &self.device,
-                rp,
-                ycbcr_key,
-                fmt_props.sampler_ycbcr_conversion_components,
-            )?);
-        }
+                ahb_ptr,
+                frame.width,
+                frame.height,
+                ahb_alloc_size,
+                ahb_mem_type_bits,
+                &fmt_props,
+                ycbcr_conv,
+            )?;
+            if let Some(key) = cache_key {
+                let (img, view, w, h) = (
+                    imported.image,
+                    imported.view,
+                    imported.width,
+                    imported.height,
+                );
+                self.ahb_cache.insert(key, imported);
+                (img, view, w, h, None)
+            } else {
+                let (img, view, w, h) = (
+                    imported.image,
+                    imported.view,
+                    imported.width,
+                    imported.height,
+                );
+                (img, view, w, h, Some(imported))
+            }
+        };
 
         let ycbcr = self.ycbcr.as_ref().expect("ycbcr pipeline ready");
-        let imported = import_ahb_image(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            ahb_ptr,
-            frame.width,
-            frame.height,
-            ahb_alloc_size,
-            ahb_mem_type_bits,
-            &fmt_props,
-            ycbcr,
-            slot_idx,
-        )?;
+        let vid_descriptor_set = ycbcr.descriptor_sets[slot_idx % MAX_FRAMES_IN_FLIGHT];
+        let img_desc = [vk::DescriptorImageInfo::default()
+            .image_view(vid_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(vid_descriptor_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&img_desc)];
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+
+        // Import Qualcomm Venus hardware decode fence as a Vulkan SYNC_FD wait semaphore (0ms CPU wait!)
+        let mut has_decode_wait = false;
+        if let Some(fence_fd) = frame.take_ahb_acquire_fence() {
+            if let Some(ref sem_fd_loader) = self.ext_sem_fd {
+                let import_sem = vk::ImportSemaphoreFdInfoKHR::default()
+                    .semaphore(decode_ready)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+                    .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                    .fd(fence_fd);
+                match unsafe { sem_fd_loader.import_semaphore_fd(&import_sem) } {
+                    Ok(()) => {
+                        has_decode_wait = true;
+                    }
+                    Err(e) => {
+                        warn!("vkImportSemaphoreFdKHR(SYNC_FD) failed ({e:?}); falling back to poll");
+                        wait_and_close_sync_fd(fence_fd);
+                    }
+                }
+            } else {
+                wait_and_close_sync_fd(fence_fd);
+            }
+        }
 
         let sc = self.swapchain.as_ref().expect("swapchain ready");
         let acquire_res = unsafe {
@@ -1240,12 +1358,16 @@ impl VulkanAndroidPresenter {
         let (image_index, suboptimal) = match acquire_res {
             Ok(v) => v,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                destroy_imported_ahb(&self.device, imported);
+                if let Some(imp) = uncached_to_store {
+                    destroy_cached_ahb(&self.device, imp);
+                }
                 let _ = self.recreate_swapchain_from_current_window();
                 return Ok(());
             }
             Err(e) => {
-                destroy_imported_ahb(&self.device, imported);
+                if let Some(imp) = uncached_to_store {
+                    destroy_cached_ahb(&self.device, imp);
+                }
                 return Err(anyhow!("vkAcquireNextImageKHR failed: {e:?}"));
             }
         };
@@ -1266,13 +1388,13 @@ impl VulkanAndroidPresenter {
             )?;
         }
 
-        // Transition imported AHB image from UNDEFINED -> SHADER_READ_ONLY_OPTIMAL
+        // Transition imported AHB image to SHADER_READ_ONLY_OPTIMAL
         let ahb_barrier = vk::ImageMemoryBarrier::default()
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(imported.image)
+            .image(vid_image)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
@@ -1315,12 +1437,7 @@ impl VulkanAndroidPresenter {
             })
             .clear_values(&clear);
 
-        let (vx, vy, vw, vh) = compute_aspect_rect(
-            extent.width,
-            extent.height,
-            imported.width,
-            imported.height,
-        );
+        let (vx, vy, vw, vh) = compute_aspect_rect(extent.width, extent.height, vid_w, vid_h);
         let vid_vp = vk::Viewport {
             x: vx as f32,
             y: vy as f32,
@@ -1349,7 +1466,7 @@ impl VulkanAndroidPresenter {
                 vk::PipelineBindPoint::GRAPHICS,
                 ycbcr.pipeline_layout,
                 0,
-                &[imported.descriptor_set],
+                &[vid_descriptor_set],
                 &[],
             );
             self.device.cmd_draw(cmd, 3, 1, 0, 0);
@@ -1397,13 +1514,25 @@ impl VulkanAndroidPresenter {
             self.device.cmd_end_render_pass(cmd);
             self.device.end_command_buffer(cmd)?;
 
-            let wait_sems = [img_avail];
-            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            let wait_sems_two = [img_avail, decode_ready];
+            let wait_stages_two = [
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            ];
+            let wait_sems_one = [img_avail];
+            let wait_stages_one = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+            let (wait_sems, wait_stages): (&[vk::Semaphore], &[vk::PipelineStageFlags]) =
+                if has_decode_wait {
+                    (&wait_sems_two, &wait_stages_two)
+                } else {
+                    (&wait_sems_one, &wait_stages_one)
+                };
+
             let cmds = [cmd];
             let sig_sems = [render_finished];
             let submit = [vk::SubmitInfo::default()
-                .wait_semaphores(&wait_sems)
-                .wait_dst_stage_mask(&wait_stages)
+                .wait_semaphores(wait_sems)
+                .wait_dst_stage_mask(wait_stages)
                 .command_buffers(&cmds)
                 .signal_semaphores(&sig_sems)];
             self.device.queue_submit(self.queue, &submit, fence)?;
@@ -1418,7 +1547,7 @@ impl VulkanAndroidPresenter {
                     .image_indices(&indices),
             );
 
-            self.frames[slot_idx].imported_video = Some(imported);
+            self.frames[slot_idx].uncached_video = uncached_to_store;
             self.frames[slot_idx].pinned_frame = Some(Arc::clone(&frame));
 
             if suboptimal || matches!(present_res, Err(vk::Result::ERROR_OUT_OF_DATE_KHR)) {
@@ -1446,6 +1575,7 @@ impl Drop for VulkanAndroidPresenter {
         for slot in &mut self.frames {
             unsafe {
                 self.device.destroy_semaphore(slot.image_available, None);
+                self.device.destroy_semaphore(slot.decode_ready, None);
                 self.device.destroy_fence(slot.in_flight, None);
             }
         }
@@ -1576,9 +1706,8 @@ fn import_ahb_image(
     ahb_alloc_size: vk::DeviceSize,
     ahb_mem_type_bits: u32,
     fmt_props: &vk::AndroidHardwareBufferFormatPropertiesANDROID<'_>,
-    ycbcr: &YcbcrPipelineState,
-    slot_idx: usize,
-) -> Result<ImportedAhbVideo> {
+    ycbcr_conversion: vk::SamplerYcbcrConversion,
+) -> Result<CachedAhbImage> {
     let mut ext_mem_img = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
     let mut ext_fmt =
@@ -1629,7 +1758,7 @@ fn import_ahb_image(
         return Err(anyhow!("vkBindImageMemory(AHardwareBuffer) failed: {e:?}"));
     }
 
-    let mut conv_info = vk::SamplerYcbcrConversionInfo::default().conversion(ycbcr.conversion);
+    let mut conv_info = vk::SamplerYcbcrConversionInfo::default().conversion(ycbcr_conversion);
     let view = match unsafe {
         device.create_image_view(
             &vk::ImageViewCreateInfo::default()
@@ -1657,33 +1786,35 @@ fn import_ahb_image(
         }
     };
 
-    let descriptor_set = ycbcr.descriptor_sets[slot_idx % MAX_FRAMES_IN_FLIGHT];
-
-    let img_desc = [vk::DescriptorImageInfo::default()
-        .image_view(view)
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-    let writes = [vk::WriteDescriptorSet::default()
-        .dst_set(descriptor_set)
-        .dst_binding(0)
-        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        .image_info(&img_desc)];
-    unsafe { device.update_descriptor_sets(&writes, &[]) };
-
-    Ok(ImportedAhbVideo {
+    Ok(CachedAhbImage {
         image,
         memory,
         view,
-        descriptor_set,
         width: width.max(1),
         height: height.max(1),
     })
 }
 
-fn destroy_imported_ahb(device: &ash::Device, imp: ImportedAhbVideo) {
+fn destroy_cached_ahb(device: &ash::Device, imp: CachedAhbImage) {
     unsafe {
         device.destroy_image_view(imp.view, None);
         device.destroy_image(imp.image, None);
         device.free_memory(imp.memory, None);
+    }
+}
+
+fn wait_and_close_sync_fd(fd: i32) {
+    if fd < 0 {
+        return;
+    }
+    unsafe {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = libc::poll(&mut pfd, 1, 16);
+        libc::close(fd);
     }
 }
 
@@ -1692,7 +1823,7 @@ fn pick_physical_device(
     surface_loader: &surface::Instance,
     surface_khr: vk::SurfaceKHR,
     required_exts: &[&CStr],
-) -> Result<(vk::PhysicalDevice, u32, String, bool)> {
+) -> Result<(vk::PhysicalDevice, u32, String, bool, bool)> {
     let devs = unsafe { instance.enumerate_physical_devices()? };
     for pd in devs {
         let props = unsafe { instance.get_physical_device_properties(pd) };
@@ -1707,6 +1838,7 @@ fn pick_physical_device(
             continue;
         }
         let has_queue_foreign = has_ext(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME);
+        let has_ext_sem_fd = has_ext(external_semaphore_fd::NAME);
         let qfams = unsafe { instance.get_physical_device_queue_family_properties(pd) };
         for (idx, q) in qfams.iter().enumerate() {
             let idx_u32 = idx as u32;
@@ -1720,7 +1852,7 @@ fn pick_physical_device(
                 let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
                     .to_string_lossy()
                     .into_owned();
-                return Ok((pd, idx_u32, name, has_queue_foreign));
+                return Ok((pd, idx_u32, name, has_queue_foreign, has_ext_sem_fd));
             }
         }
     }

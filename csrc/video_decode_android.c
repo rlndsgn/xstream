@@ -2,7 +2,7 @@
  * Direct Android NDK AMediaCodec + AImageReader (AHardwareBuffer) H.264 hardware decoder
  * for Meta Quest 3 / Horizon OS (ZERO FFmpeg dependency, ZERO CPU pixel copies!).
  *
- * Implements the exact `video_decode.h` C ABI used by Rust `VideoDecoder` / `DecodedFrame`:
+ * Bare-metal optimizations:
  * - Configures `"video/avc"` hardware decoder (Qualcomm Venus DSP on Snapdragon XR2 Gen 2) with:
  *     * `low-latency = 1` (Android 11+ KEY_LOW_LATENCY: zero frame reordering)
  *     * `priority = 0` (real-time codec thread priority)
@@ -10,9 +10,11 @@
  *     * `vendor.qti-ext-dec-low-latency.enable = 1` (Qualcomm low-latency mode)
  *     * `max-width = 2560`, `max-height = 1440` (seamless adaptive 720p/1080p/1440p switching)
  * - Binds `AImageReader` (`AIMAGE_FORMAT_PRIVATE`, `AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE`, 6 slots)
- *   directly as the MediaCodec output `ANativeWindow`.
- * - Each `XbDecodedFrame` retains both its `AImage*` and `AHardwareBuffer*` until Vulkan's
- *   in-flight `VkFence` finishes and Rust drops `DecodedFrame`, guaranteeing zero buffer races.
+ *   with an event-driven `AImageReader_ImageListener` (`pthread_cond_t` wakeup — ZERO `usleep` polling!).
+ * - Uses `AImageReader_acquireLatestImageAsync()` to retrieve both the `AImage*` AND its kernel
+ *   `acquireFenceFd` (`sync_file`) for true GPU-to-GPU Venus -> Adreno Vulkan `SYNC_FD` sync!
+ * - Resolves `AHardwareBuffer_getId()` dynamically (API 31+, Quest 3) so Vulkan can cache imported
+ *   `VkImage` + `VkDeviceMemory` + `VkImageView` with ZERO per-frame allocations!
  */
 
 #include "video_decode.h"
@@ -22,15 +24,18 @@
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/native_window.h>
+#include <dlfcn.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG_TAG "xstream-mediacodec"
@@ -38,11 +43,25 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
+typedef int (*pfn_ahb_get_id_t)(const AHardwareBuffer *buffer, uint64_t *outId);
+static pfn_ahb_get_id_t g_ahb_get_id = NULL;
+static pthread_once_t g_ahb_id_once = PTHREAD_ONCE_INIT;
+
+static void resolve_ahb_get_id(void) {
+    g_ahb_get_id = (pfn_ahb_get_id_t)dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId");
+    LOGI("AHardwareBuffer_getId dynamic symbol: %s", g_ahb_get_id ? "AVAILABLE (zero-alloc cache ON)" : "unavailable");
+}
+
 struct XbVideoDecoder {
     AMediaCodec *codec;
     AImageReader *reader;
     ANativeWindow *reader_window;
+    AImageReader_ImageListener listener;
     bool configured;
+
+    pthread_mutex_t img_lock;
+    pthread_cond_t img_cond;
+    uint64_t img_avail_gen;
 
     uint32_t out_width;
     uint32_t out_height;
@@ -59,6 +78,8 @@ struct XbVideoDecoder {
 struct XbDecodedFrame {
     AImage *image;
     AHardwareBuffer *ahb;
+    uint64_t ahb_id;
+    int32_t acquire_fence_fd;
     uint32_t width;
     uint32_t height;
 };
@@ -67,6 +88,18 @@ static void set_err(char *buf, size_t len, const char *msg) {
     if (buf && len > 0) {
         snprintf(buf, len, "%s", msg ? msg : "unknown error");
     }
+}
+
+static void on_image_available_cb(void *context, AImageReader *reader) {
+    (void)reader;
+    XbVideoDecoder *dec = (XbVideoDecoder *)context;
+    if (!dec) {
+        return;
+    }
+    pthread_mutex_lock(&dec->img_lock);
+    dec->img_avail_gen++;
+    pthread_cond_signal(&dec->img_cond);
+    pthread_mutex_unlock(&dec->img_lock);
 }
 
 static int ensure_buf(uint8_t **ptr, size_t *cap, size_t needed) {
@@ -145,6 +178,7 @@ static void destroy_codec(XbVideoDecoder *dec) {
     }
     dec->configured = false;
     if (dec->reader) {
+        AImageReader_setImageListener(dec->reader, NULL);
         AImageReader_delete(dec->reader);
         dec->reader = NULL;
         dec->reader_window = NULL;
@@ -173,6 +207,10 @@ static int ensure_codec_started(XbVideoDecoder *dec, char *err_buf, size_t err_b
         snprintf(err_buf, err_buf_len, "AImageReader_newWithUsage failed (%d)", (int)mst);
         return -1;
     }
+
+    dec->listener.context = dec;
+    dec->listener.onImageAvailable = on_image_available_cb;
+    (void)AImageReader_setImageListener(dec->reader, &dec->listener);
 
     mst = AImageReader_getWindow(dec->reader, &dec->reader_window);
     if (mst != AMEDIA_OK || !dec->reader_window) {
@@ -205,7 +243,6 @@ static int ensure_codec_started(XbVideoDecoder *dec, char *err_buf, size_t err_b
     mst = AMediaCodec_configure(dec->codec, fmt, dec->reader_window, NULL, 0);
     AMediaFormat_delete(fmt);
     if (mst != AMEDIA_OK) {
-        /* Retry without vendor/operating-rate keys in case a driver rejects an optional hint */
         AMediaFormat *fallback = AMediaFormat_new();
         AMediaFormat_setString(fallback, AMEDIAFORMAT_KEY_MIME, "video/avc");
         AMediaFormat_setInt32(fallback, AMEDIAFORMAT_KEY_WIDTH, 1920);
@@ -232,7 +269,7 @@ static int ensure_codec_started(XbVideoDecoder *dec, char *err_buf, size_t err_b
     dec->configured = true;
     dec->out_width = 1920;
     dec->out_height = 1080;
-    LOGI("AMediaCodec H.264 low-latency zero-copy decoder started (sps=%zuB pps=%zuB)",
+    LOGI("AMediaCodec H.264 low-latency async-fence decoder started (sps=%zuB pps=%zuB)",
          dec->sps_len, dec->pps_len);
     return 0;
 }
@@ -266,6 +303,15 @@ static void update_output_dims_from_format(XbVideoDecoder *dec) {
     LOGI("AMediaCodec output format updated: %ux%u", dec->out_width, dec->out_height);
 }
 
+static void add_ms_to_timespec(struct timespec *ts, long ms) {
+    ts->tv_sec += ms / 1000;
+    ts->tv_nsec += (ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
 XbVideoDecoder *xb_video_decoder_create(
     const char *drm_render_node,
     int32_t allow_sw_fallback,
@@ -276,7 +322,8 @@ XbVideoDecoder *xb_video_decoder_create(
     (void)drm_render_node;
     (void)allow_sw_fallback;
 
-    /* Probe that a hardware video/avc decoder exists up front */
+    pthread_once(&g_ahb_id_once, resolve_ahb_get_id);
+
     AMediaCodec *probe = AMediaCodec_createDecoderByType("video/avc");
     if (!probe) {
         set_err(err_buf, err_buf_len, "Android AMediaCodec has no H.264 (video/avc) decoder");
@@ -291,6 +338,13 @@ XbVideoDecoder *xb_video_decoder_create(
     }
     dec->out_width = 1920;
     dec->out_height = 1080;
+    pthread_mutex_init(&dec->img_lock, NULL);
+
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&dec->img_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
 
     if (out_backend) {
         *out_backend = XB_BACKEND_MEDIACODEC_ZEROCOPY;
@@ -303,6 +357,8 @@ void xb_video_decoder_destroy(XbVideoDecoder *dec) {
         return;
     }
     destroy_codec(dec);
+    pthread_cond_destroy(&dec->img_cond);
+    pthread_mutex_destroy(&dec->img_lock);
     free(dec->sps);
     free(dec->pps);
     free(dec);
@@ -367,6 +423,11 @@ int32_t xb_video_decoder_decode(
         }
     }
 
+    /* Snapshot image listener generation BEFORE releasing decoded output onto AImageReader */
+    pthread_mutex_lock(&dec->img_lock);
+    uint64_t gen_before = dec->img_avail_gen;
+    pthread_mutex_unlock(&dec->img_lock);
+
     /* Drain output buffers (first wait up to 6 ms so low-latency 1-in-1-out returns immediately) */
     bool rendered_any = false;
     int64_t timeout_us = 6000;
@@ -374,7 +435,7 @@ int32_t xb_video_decoder_decode(
         AMediaCodecBufferInfo info;
         memset(&info, 0, sizeof(info));
         ssize_t out_idx = AMediaCodec_dequeueOutputBuffer(dec->codec, &info, timeout_us);
-        timeout_us = 0; /* Subsequent polls non-blocking */
+        timeout_us = 0;
         if (out_idx >= 0) {
             AMediaCodec_releaseOutputBuffer(dec->codec, (size_t)out_idx, true);
             rendered_any = true;
@@ -392,28 +453,48 @@ int32_t xb_video_decoder_decode(
         return 0;
     }
 
-    /* Acquire the newest AImage from AImageReader (automatically drops stale intermediate frames) */
+    /* Zero-CPU-poll wait on event-driven AImageReader_ImageListener (up to 4 ms cap) */
     AImage *image = NULL;
-    media_status_t ist = AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        ist = AImageReader_acquireLatestImage(dec->reader, &image);
-        if (ist == AMEDIA_OK && image != NULL) {
-            break;
+    int fence_fd = -1;
+    media_status_t ist = AImageReader_acquireLatestImageAsync(dec->reader, &image, &fence_fd);
+    if (ist != AMEDIA_OK || !image) {
+        pthread_mutex_lock(&dec->img_lock);
+        if (dec->img_avail_gen == gen_before) {
+            struct timespec deadline;
+            clock_gettime(CLOCK_MONOTONIC, &deadline);
+            add_ms_to_timespec(&deadline, 4);
+            pthread_cond_timedwait(&dec->img_cond, &dec->img_lock, &deadline);
         }
-        usleep(100); /* 0.1 ms brief yield for SurfaceFlinger/BufferQueue handoff */
+        pthread_mutex_unlock(&dec->img_lock);
+
+        fence_fd = -1;
+        ist = AImageReader_acquireLatestImageAsync(dec->reader, &image, &fence_fd);
     }
     if (ist != AMEDIA_OK || !image) {
+        if (fence_fd >= 0) {
+            close(fence_fd);
+        }
         return 0;
     }
 
     AHardwareBuffer *ahb = NULL;
     ist = AImage_getHardwareBuffer(image, &ahb);
     if (ist != AMEDIA_OK || !ahb) {
+        if (fence_fd >= 0) {
+            close(fence_fd);
+        }
         AImage_delete(image);
         snprintf(err_buf, err_buf_len, "AImage_getHardwareBuffer failed (%d)", (int)ist);
         return -1;
     }
     AHardwareBuffer_acquire(ahb);
+
+    uint64_t ahb_id = 0;
+    if (g_ahb_get_id) {
+        if (g_ahb_get_id(ahb, &ahb_id) != 0) {
+            ahb_id = 0;
+        }
+    }
 
     AHardwareBuffer_Desc desc;
     memset(&desc, 0, sizeof(desc));
@@ -426,6 +507,9 @@ int32_t xb_video_decoder_decode(
 
     XbDecodedFrame *frame = (XbDecodedFrame *)calloc(1, sizeof(XbDecodedFrame));
     if (!frame) {
+        if (fence_fd >= 0) {
+            close(fence_fd);
+        }
         AHardwareBuffer_release(ahb);
         AImage_delete(image);
         set_err(err_buf, err_buf_len, "Out of memory allocating XbDecodedFrame");
@@ -433,6 +517,8 @@ int32_t xb_video_decoder_decode(
     }
     frame->image = image;
     frame->ahb = ahb;
+    frame->ahb_id = ahb_id;
+    frame->acquire_fence_fd = fence_fd;
     frame->width = w;
     frame->height = h;
     *out_frame = frame;
@@ -442,6 +528,10 @@ int32_t xb_video_decoder_decode(
 void xb_decoded_frame_free(XbDecodedFrame *frame) {
     if (!frame) {
         return;
+    }
+    if (frame->acquire_fence_fd >= 0) {
+        close(frame->acquire_fence_fd);
+        frame->acquire_fence_fd = -1;
     }
     if (frame->ahb) {
         AHardwareBuffer_release(frame->ahb);
@@ -528,6 +618,19 @@ void *xb_decoded_frame_cv_pixel_buffer(const XbDecodedFrame *frame) {
 
 void *xb_decoded_frame_ahardware_buffer(const XbDecodedFrame *frame) {
     return frame ? (void *)frame->ahb : NULL;
+}
+
+uint64_t xb_decoded_frame_ahb_id(const XbDecodedFrame *frame) {
+    return frame ? frame->ahb_id : 0;
+}
+
+int32_t xb_decoded_frame_take_ahb_fence(XbDecodedFrame *frame) {
+    if (!frame || frame->acquire_fence_fd < 0) {
+        return -1;
+    }
+    int32_t fd = frame->acquire_fence_fd;
+    frame->acquire_fence_fd = -1;
+    return fd;
 }
 
 #endif /* __ANDROID__ */

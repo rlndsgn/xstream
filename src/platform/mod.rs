@@ -84,3 +84,44 @@ impl StreamingActivityGuard {
         }
     }
 }
+
+/// Per-thread OS frame-pacing performance hint session (Android ADPF `APerformanceHintManager`
+/// on Meta Quest 3 / Snapdragon XR2 Gen 2; zero-sized no-op on macOS and Linux).
+pub struct FramePacingHintSession {
+    #[cfg(target_os = "android")]
+    inner: android::AndroidAdpfSession,
+}
+
+impl FramePacingHintSession {
+    pub fn start_for_current_thread(target: std::time::Duration) -> Self {
+        #[cfg(target_os = "android")]
+        {
+            Self {
+                inner: android::AndroidAdpfSession::start(target),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = target;
+            Self {}
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.inner.is_active()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
+        }
+    }
+
+    pub fn report_work(&self, actual: std::time::Duration) {
+        #[cfg(target_os = "android")]
+        self.inner.report_work(actual);
+        #[cfg(not(target_os = "android"))]
+        let _ = actual;
+    }
+}

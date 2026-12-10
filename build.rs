@@ -13,6 +13,8 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/audio_aaudio.c");
     println!("cargo:rerun-if-changed=csrc/android_jni.h");
     println!("cargo:rerun-if-changed=csrc/android_jni.c");
+    println!("cargo:rerun-if-changed=csrc/android_adpf.h");
+    println!("cargo:rerun-if-changed=csrc/android_adpf.c");
     println!("cargo:rerun-if-changed=csrc/macos_native.h");
     println!("cargo:rerun-if-changed=csrc/macos_native.m");
     println!("cargo:rerun-if-changed=csrc/macos_gamepad.h");
@@ -85,6 +87,7 @@ fn main() {
             .file("csrc/video_decode_android.c")
             .file("csrc/audio_aaudio.c")
             .file("csrc/android_jni.c")
+            .file("csrc/android_adpf.c")
             .include("csrc")
             .flag_if_supported("-Wall")
             .flag_if_supported("-Wextra")

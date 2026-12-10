@@ -676,6 +676,13 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             );
         }
     }
+    #[cfg(target_os = "android")]
+    {
+        boot_console.push_line(
+            BootLogLevel::Ok,
+            "Quest native: 0-alloc AHB cache + SYNC_FD GPU sync + ADPF",
+        );
+    }
     boot_console.set_busy(Some("Probing Xbox Remote Play & xCloud...".into()));
     if boot_console.tick_and_render_if_needed(true) {
         present_boot_screen(
@@ -880,6 +887,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             .name("xstream-video-dec".into())
             .spawn(move || {
                 platform::promote_realtime_thread(ThreadRole::VideoDecode);
+                let adpf_decode = platform::FramePacingHintSession::start_for_current_thread(
+                    Duration::from_nanos(16_666_667),
+                );
                 let mut decoder = decoder;
                 let mut prev_au_assembled: Option<Instant> = None;
                 let mut prev_dec_done: Option<Instant> = None;
@@ -919,6 +929,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                                 .unwrap_or(0.0);
                             prev_dec_done = Some(dec_done);
                             let dec_ms = frame.decode_us as f64 / 1000.0;
+                            adpf_decode.report_work(Duration::from_micros(frame.decode_us));
                             let reasm_ms = reasm_us as f64 / 1000.0;
                             let au_gap_ms = au_gap_us.unwrap_or(0) as f64 / 1000.0;
 
@@ -1089,6 +1100,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut prev_log_trim: u64 = 0;
         let mut prev_log_ice = String::new();
         let mut logged_sock_buf = false;
+        let adpf_render = platform::FramePacingHintSession::start_for_current_thread(
+            Duration::from_nanos(16_666_667),
+        );
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let mut last_mouse_activity = Instant::now();
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
@@ -1798,6 +1812,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
             match present_res {
                 Ok(()) => {
+                    adpf_render.report_work(iter_start.elapsed());
                     presented_in_window += 1;
                     total_presented_ok += 1;
                     // Snapshot startup drop baseline after the Gamescope launch animation settles

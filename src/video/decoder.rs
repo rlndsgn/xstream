@@ -155,6 +155,12 @@ unsafe extern "C" {
 
     #[cfg(target_os = "android")]
     fn xb_decoded_frame_ahardware_buffer(frame: *const XbDecodedFrame) -> *mut std::ffi::c_void;
+
+    #[cfg(target_os = "android")]
+    fn xb_decoded_frame_ahb_id(frame: *const XbDecodedFrame) -> u64;
+
+    #[cfg(target_os = "android")]
+    fn xb_decoded_frame_take_ahb_fence(frame: *mut XbDecodedFrame) -> i32;
 }
 
 #[cfg(target_os = "linux")]
@@ -391,6 +397,22 @@ impl DecodedFrame {
     pub fn ahardware_buffer(&self) -> Option<*mut std::ffi::c_void> {
         let p = unsafe { xb_decoded_frame_ahardware_buffer(self.raw) };
         if p.is_null() { None } else { Some(p) }
+    }
+
+    /// Returns the stable 64-bit `AHardwareBuffer_getId()` on Android API 31+ (Quest 3) for
+    /// zero-allocation Vulkan image/memory caching.
+    #[cfg(target_os = "android")]
+    pub fn ahardware_buffer_id(&self) -> Option<u64> {
+        let id = unsafe { xb_decoded_frame_ahb_id(self.raw) };
+        if id != 0 { Some(id) } else { None }
+    }
+
+    /// Transfers ownership of the Android `acquireFenceFd` (`sync_file`) for true GPU-to-GPU
+    /// Qualcomm Venus -> Adreno Vulkan synchronization via `VK_KHR_external_semaphore_fd`.
+    #[cfg(target_os = "android")]
+    pub fn take_ahb_acquire_fence(&self) -> Option<i32> {
+        let fd = unsafe { xb_decoded_frame_take_ahb_fence(self.raw) };
+        if fd >= 0 { Some(fd) } else { None }
     }
 
     /// Locks NV12 (or fallback YUV420P) planes for presentation on macOS / SDL2 fallback.

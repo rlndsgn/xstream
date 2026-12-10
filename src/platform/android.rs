@@ -1,7 +1,53 @@
 use super::ThreadRole;
 use std::ffi::{c_int, c_void};
 use std::os::unix::io::RawFd;
+use std::ptr;
+use std::time::Duration;
 use tracing::debug;
+
+#[repr(C)]
+struct XbAdpfSession {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn xb_adpf_start_for_current_thread(target_duration_ns: i64) -> *mut XbAdpfSession;
+    fn xb_adpf_report_work_ns(sess: *mut XbAdpfSession, actual_duration_ns: i64);
+    fn xb_adpf_destroy(sess: *mut XbAdpfSession);
+}
+
+/// Active Android ADPF (`APerformanceHintManager`) session bound to the current streaming thread.
+pub struct AndroidAdpfSession {
+    raw: *mut XbAdpfSession,
+}
+
+impl AndroidAdpfSession {
+    pub fn start(target: Duration) -> Self {
+        let target_ns = target.as_nanos().min(i64::MAX as u128) as i64;
+        let raw = unsafe { xb_adpf_start_for_current_thread(target_ns) };
+        Self { raw }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.raw.is_null()
+    }
+
+    pub fn report_work(&self, actual: Duration) {
+        if !self.raw.is_null() {
+            let actual_ns = actual.as_nanos().min(i64::MAX as u128) as i64;
+            unsafe { xb_adpf_report_work_ns(self.raw, actual_ns) };
+        }
+    }
+}
+
+impl Drop for AndroidAdpfSession {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { xb_adpf_destroy(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
 
 const PR_SET_TIMERSLACK: c_int = 29;
 const IPPROTO_IP: c_int = 0;
