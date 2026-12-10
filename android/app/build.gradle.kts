@@ -57,8 +57,7 @@ android {
 
     packaging {
         jniLibs {
-            // Required by Qualcomm QNN HTP (Hexagon NPU) so libQnnHtp.so can dlopen from nativeLibraryDir
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
     }
 
@@ -70,6 +69,6 @@ android {
 dependencies {
     // Khronos OpenXR Loader for native Quest 3 stereoscopic XR mode (dlopen'd lazily in XR mode)
     implementation("org.khronos.openxr:openxr_loader_for_android:1.1.47")
-    // ONNX Runtime Android with Qualcomm QNN (Hexagon NPU / Adreno GPU) + XNNPACK + ARM64 CPU
-    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.22.0")
+    // ONNX Runtime Android (XNNPACK + ARM64 CPU) — avoids QNN HTP/GPU collision with Quest 3 Passthrough
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
 }

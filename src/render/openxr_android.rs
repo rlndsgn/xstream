@@ -894,6 +894,9 @@ impl OpenXrStereoSession {
             if want_downscale {
                 let ds_w = self.downscale.width;
                 let ds_h = self.downscale.height;
+                let clear = [vk::ClearValue {
+                    color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+                }];
                 let rp_ds = vk::RenderPassBeginInfo::default()
                     .render_pass(self.downscale.render_pass)
                     .framebuffer(self.downscale.framebuffer)
@@ -903,7 +906,8 @@ impl OpenXrStereoSession {
                             width: ds_w,
                             height: ds_h,
                         },
-                    });
+                    })
+                    .clear_values(&clear);
                 let vp_ds = vk::Viewport {
                     x: 0.0,
                     y: 0.0,
@@ -1491,7 +1495,7 @@ fn create_xr_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk:
     let att = [vk::AttachmentDescription::default()
         .format(format)
         .samples(vk::SampleCountFlags::TYPE_1)
-        .load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -2488,7 +2492,7 @@ impl DownscaleTarget {
         let att = [vk::AttachmentDescription::default()
             .format(format)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)];

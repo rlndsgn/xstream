@@ -108,10 +108,11 @@ impl XrScreenShape {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ai3dDetail {
-    #[default]
     Fast,
+    #[default]
     Fine,
     Ultra,
+    Cinema,
 }
 
 impl Ai3dDetail {
@@ -119,7 +120,8 @@ impl Ai3dDetail {
         match self {
             Self::Fast => Self::Fine,
             Self::Fine => Self::Ultra,
-            Self::Ultra => Self::Fast,
+            Self::Ultra => Self::Cinema,
+            Self::Cinema => Self::Fast,
         }
     }
 
@@ -129,6 +131,7 @@ impl Ai3dDetail {
             Self::Fast => (224, 126),
             Self::Fine => (280, 154),
             Self::Ultra => (336, 196),
+            Self::Cinema => (448, 252),
         }
     }
 
@@ -137,6 +140,7 @@ impl Ai3dDetail {
             Self::Fast => "FAST (224P)",
             Self::Fine => "FINE (280P)",
             Self::Ultra => "ULTRA (336P)",
+            Self::Cinema => "CINEMA (448P)",
         }
     }
 
@@ -145,6 +149,7 @@ impl Ai3dDetail {
             Self::Fast => "224",
             Self::Fine => "280",
             Self::Ultra => "336",
+            Self::Cinema => "448",
         }
     }
 }
@@ -240,13 +245,14 @@ fn fill_neutral_depth_u16(buf: &mut Vec<u8>, w: u32, h: u32) {
 
 fn state() -> &'static Mutex<SharedQuestState> {
     STATE.get_or_init(|| {
+        let (init_w, init_h) = Ai3dDetail::default().dims();
         let mut depth_bytes = Vec::new();
-        fill_neutral_depth_u16(&mut depth_bytes, DEPTH_INPUT_W, DEPTH_INPUT_H);
+        fill_neutral_depth_u16(&mut depth_bytes, init_w, init_h);
         Mutex::new(SharedQuestState {
             settings: QuestXrSettings::default(),
             depth_bytes,
-            depth_w: DEPTH_INPUT_W,
-            depth_h: DEPTH_INPUT_H,
+            depth_w: init_w,
+            depth_h: init_h,
             depth_is_16bit: true,
             depth_gen: 0,
             ai_stats: Ai3dRuntimeStats::default(),
@@ -519,14 +525,20 @@ mod tests {
 
     #[test]
     fn ai3d_detail_presets_are_exact_vit_patch_multiples() {
-        for detail in [Ai3dDetail::Fast, Ai3dDetail::Fine, Ai3dDetail::Ultra] {
+        for detail in [
+            Ai3dDetail::Fast,
+            Ai3dDetail::Fine,
+            Ai3dDetail::Ultra,
+            Ai3dDetail::Cinema,
+        ] {
             let (w, h) = detail.dims();
             assert_eq!(w % 14, 0, "width {w} must be multiple of 14");
             assert_eq!(h % 14, 0, "height {h} must be multiple of 14");
         }
         assert_eq!(Ai3dDetail::Fast.next(), Ai3dDetail::Fine);
         assert_eq!(Ai3dDetail::Fine.next(), Ai3dDetail::Ultra);
-        assert_eq!(Ai3dDetail::Ultra.next(), Ai3dDetail::Fast);
+        assert_eq!(Ai3dDetail::Ultra.next(), Ai3dDetail::Cinema);
+        assert_eq!(Ai3dDetail::Cinema.next(), Ai3dDetail::Fast);
     }
 
     #[test]

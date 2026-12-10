@@ -1,12 +1,12 @@
 #version 450
 
 // Single-pass Zero-Copy Vulkan Watertight Stereo Parallax Occlusion Mapping (Stereo POM)
-// driven by a 16-bit Guided-Filtered AI depth heightfield (zero wavy lines, zero shear).
+// driven by a 16-bit Pure-Depth-Bilateral-Filtered heightfield.
 //
 // Modes (pc.mode):
 //   0 = 2D passthrough (direct 1:1 1440p sample)
 //   1 = Native Side-by-Side (SBS) 3D (left eye = [0..0.5], right eye = [0.5..1.0])
-//   2 = AI Stereo 3D (16-bit guided depth + 24-step watertight POM + 3 binary refinement steps)
+//   2 = AI Stereo 3D (16-bit depth + consistent 24-step watertight POM + 4 binary refinement steps)
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
@@ -38,18 +38,11 @@ vec4 finalize_color(vec3 rgb) {
     return vec4(out_rgb, 1.0);
 }
 
-// Gentle sub-texel 5-tap smooth on the 16-bit guided-filtered depth map.
-// Eliminates bilinear diamond kinks so straight vertical lines stay dead-straight
-// while preserving crisp 280p/336p object boundaries.
-float sample_depth_smooth(vec2 uv) {
-    vec2 c = clamp(uv, vec2(0.001), vec2(0.999));
-    vec2 d = vec2(pc.inv_w, pc.inv_h) * 0.60;
-    float s = texture(u_depth, c).r * 0.50;
-    s += texture(u_depth, clamp(c + vec2( d.x, 0.0), vec2(0.001), vec2(0.999))).r * 0.125;
-    s += texture(u_depth, clamp(c + vec2(-d.x, 0.0), vec2(0.001), vec2(0.999))).r * 0.125;
-    s += texture(u_depth, clamp(c + vec2(0.0,  d.y), vec2(0.001), vec2(0.999))).r * 0.125;
-    s += texture(u_depth, clamp(c + vec2(0.0, -d.y), vec2(0.001), vec2(0.999))).r * 0.125;
-    return s;
+// Single consistent hardware-linear sampler used by BOTH the coarse POM march and binary search
+// so the [z_cur, z_prev] bracket invariant is 100% mathematically exact (zero step snaps,
+// zero luma-to-depth face warping, ~5x fewer GPU texture fetches!).
+float sample_depth(vec2 uv) {
+    return texture(u_depth, clamp(uv, vec2(0.001), vec2(0.999))).r;
 }
 
 void main() {
@@ -67,18 +60,15 @@ void main() {
         return;
     }
 
-    // Mode 2: High-Efficiency Watertight 24-step Front-to-Back Stereo POM + 3-step Smooth
-    // Binary Refinement + Disocclusion Background-Fill Guard.
-    // - Coarse 24-step march uses 1-tap hardware-linear R16_UNORM depth (~5x fewer GPU fetches!)
-    // - Final 3 binary-search steps use 5-tap sub-texel smoothing (1/192 precision, zero kinks)
-    // - 2-tap disocclusion cliff guard prevents foreground car paint stretching into gaps behind edges
+    // Mode 2: Pure Watertight 24-step Front-to-Back Stereo POM + 4 binary-search refinement
+    // steps (1/384 effective depth precision). Zero post-POM face-chopping or luma warping!
     float edge_fade = smoothstep(0.0, 0.04, v_uv.x) * smoothstep(0.0, 0.04, 1.0 - v_uv.x);
     float max_shift = pc.strength * edge_fade;
 
     const int STEPS = 24;
     float z_prev = 1.0;
     float x_prev = v_uv.x + pc.eye_sign * (z_prev - pc.convergence) * max_shift;
-    float h_prev = texture(u_depth, clamp(vec2(x_prev, v_uv.y), vec2(0.001), vec2(0.999))).r;
+    float h_prev = sample_depth(vec2(x_prev, v_uv.y));
     float hit_x = x_prev;
     bool hit = (h_prev >= z_prev);
 
@@ -86,16 +76,16 @@ void main() {
         for (int i = 1; i <= STEPS; ++i) {
             float z_cur = 1.0 - (float(i) / float(STEPS));
             float x_cur = v_uv.x + pc.eye_sign * (z_cur - pc.convergence) * max_shift;
-            float h_cur = texture(u_depth, clamp(vec2(x_cur, v_uv.y), vec2(0.001), vec2(0.999))).r;
+            float h_cur = sample_depth(vec2(x_cur, v_uv.y));
 
             if (h_cur >= z_cur) {
-                // 3-step smooth binary search inside [z_cur, z_prev] for exact 1/192 intersection
+                // 4-step exact binary search on the same continuous function (1/384 precision)
                 float z_hi = z_prev;
                 float z_lo = z_cur;
-                for (int b = 0; b < 3; ++b) {
+                for (int b = 0; b < 4; ++b) {
                     float z_mid = 0.5 * (z_hi + z_lo);
                     float x_mid = v_uv.x + pc.eye_sign * (z_mid - pc.convergence) * max_shift;
-                    float h_mid = sample_depth_smooth(vec2(x_mid, v_uv.y));
+                    float h_mid = sample_depth(vec2(x_mid, v_uv.y));
                     if (h_mid >= z_mid) {
                         z_lo = z_mid;
                     } else {
@@ -114,19 +104,6 @@ void main() {
     }
     if (!hit) {
         hit_x = x_prev;
-    }
-
-    // Disocclusion rubber-sheet guard: strictly inactive on smooth surfaces & painted lines
-    // (slope <= 0.10 -> 0.0 shift). Only triggers on steep foreground-to-background depth cliffs
-    // (e.g. car body over distant road/sky), gently biasing toward the background side so road/sky
-    // fills behind the silhouette instead of smearing foreground pixels outward.
-    float h_l = texture(u_depth, clamp(vec2(hit_x - 1.5 * pc.inv_w, v_uv.y), vec2(0.001), vec2(0.999))).r;
-    float h_r = texture(u_depth, clamp(vec2(hit_x + 1.5 * pc.inv_w, v_uv.y), vec2(0.001), vec2(0.999))).r;
-    float cliff = abs(h_r - h_l);
-    if (cliff > 0.10) {
-        float disocc = smoothstep(0.10, 0.28, cliff);
-        float bg_dir = (h_r < h_l) ? 1.0 : -1.0;
-        hit_x += bg_dir * disocc * 1.35 * pc.inv_w;
     }
 
     vec2 final_uv = clamp(vec2(hit_x, v_uv.y), vec2(0.001), vec2(0.999));

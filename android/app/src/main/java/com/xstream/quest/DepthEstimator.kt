@@ -16,17 +16,18 @@ import kotlin.math.max
 
 /**
  * Lazy-loaded, zero-overhead-when-OFF monocular AI depth estimator powered by ONNX Runtime Android
- * running ARM64-compatible UINT8 Depth Anything V2 Small at dynamic 16:9 resolutions
- * (`224x126` Fast, `280x154` Fine, `336x196` Ultra — all exact multiples of the 14x14 ViT patch).
+ * (XNNPACK + ARM64 CPU — never collides with Quest 3's Passthrough Hexagon DSP/GPU) running
+ * ARM64-compatible UINT8 Depth Anything V2 Small at dynamic 16:9 resolutions
+ * (`224x126` Fast, `280x154` Fine, `336x196` Ultra, `448x252` Cinema — exact 14x14 ViT multiples).
  *
  * Quality pipeline:
- * 1. Dynamic resolution switching on-the-fly with zero steady-state allocations.
+ * 1. Dynamic resolution switching on-the-fly with zero steady-state allocations & bulk FloatArray copy.
  * 2. 256-bin 3rd-97th percentile normalization + motion-gated global range EMA.
- * 3. Fast O(N) Edge-Preserving Guided Image Filter (He et al.): eradicates ViT patch
- *    waviness so vertical lines stay dead-straight while keeping car contours razor-sharp.
- * 4. Spatially-smoothed motion mask + cohesive static-UI hard-lock (0% drift on HUD,
- *    zero per-pixel checkerboard seams) + light post-temporal Guided Filter cleanup.
- * 5. 16-bit (`u16` little-endian, 65,536 steps) output for smooth foreground depth gradients.
+ * 3. Separable Pure Depth Bilateral Filter (depth-similarity ONLY, NEVER RGB/luma): flattens ViT
+ *    patch waves so character heads stay solid/undistorted and vertical lines stay dead-straight
+ *    without ever turning hair, eyes, or shadows into fake 3D lumps!
+ * 4. Tight 3x3 smoothed motion mask + cohesive static-UI hard-lock + light Pure Depth Bilateral
+ *    cleanup -> 16-bit (`u16` little-endian, 65,536 steps) output.
  */
 object DepthEstimator {
     private const val TAG = "xstream-ai3d"
@@ -181,54 +182,82 @@ object DepthEstimator {
     }
 
     /**
-     * Fast O(W*H) Guided Image Filter (He et al., 2010):
-     * Models output depth locally as q = mean_a * I + mean_b using the sharp RGB luma guide `I`.
-     * Smooths out ViT patch waviness completely so straight vertical/horizontal lines stay
-     * dead-straight while snapping depth boundaries cleanly to real car/object contours!
+     * Separable Pure Depth Bilateral Filter (spatial Gaussian * quartic depth-similarity kernel).
+     * NEVER uses RGB/luma brightness as a guide — so dark hair, eyes, chin shadows, and wall
+     * textures NEVER turn into fake 3D lumps or squiggly vertical lines!
+     * Smooths ViT ripples across faces/walls while keeping sharp foreground/background cliffs intact.
      */
-    private fun guidedFilter(
-        guideI: FloatArray,
-        srcP: FloatArray,
-        dstQ: FloatArray,
+    private fun depthBilateralFilter(
+        src: FloatArray,
+        tmp: FloatArray,
+        dst: FloatArray,
         w: Int,
         h: Int,
-        r: Int,
-        eps: Float,
-        tmp: FloatArray,
-        meanI: FloatArray,
-        meanP: FloatArray,
-        prod: FloatArray,
-        corrI: FloatArray,
-        corrIp: FloatArray,
-        aBuf: FloatArray,
-        bBuf: FloatArray,
-        meanA: FloatArray,
-        meanB: FloatArray,
+        radius: Int,
+        rangeGain: Float,
     ) {
-        val n = w * h
-        boxFilter(guideI, tmp, meanI, w, h, r)
-        boxFilter(srcP, tmp, meanP, w, h, r)
-        for (i in 0 until n) {
-            prod[i] = guideI[i] * guideI[i]
+        if (w <= 0 || h <= 0) return
+        val rad = radius.coerceIn(1, 3)
+        val spWeights = when (rad) {
+            1 -> floatArrayOf(1.0f, 0.60f)
+            2 -> floatArrayOf(1.0f, 0.78f, 0.37f)
+            else -> floatArrayOf(1.0f, 0.822f, 0.458f, 0.172f)
         }
-        boxFilter(prod, tmp, corrI, w, h, r)
-        for (i in 0 until n) {
-            prod[i] = guideI[i] * srcP[i]
+        // Horizontal pass: src -> tmp
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val c = src[row + x]
+                var sum = c
+                var wSum = 1.0f
+                for (k in 1..rad) {
+                    val sw = spWeights[k]
+                    val xL = if (x >= k) x - k else 0
+                    val vL = src[row + xL]
+                    val tL = (vL - c) * rangeGain
+                    val tL2 = tL * tL
+                    val wL = sw / (1.0f + tL2 * tL2)
+                    sum += vL * wL
+                    wSum += wL
+
+                    val xR = if (x + k < w) x + k else w - 1
+                    val vR = src[row + xR]
+                    val tR = (vR - c) * rangeGain
+                    val tR2 = tR * tR
+                    val wR = sw / (1.0f + tR2 * tR2)
+                    sum += vR * wR
+                    wSum += wR
+                }
+                tmp[row + x] = sum / wSum
+            }
         }
-        boxFilter(prod, tmp, corrIp, w, h, r)
-        for (i in 0 until n) {
-            val mI = meanI[i]
-            val mP = meanP[i]
-            val varI = max(corrI[i] - mI * mI, 0f)
-            val covIp = corrIp[i] - mI * mP
-            val a = covIp / (varI + eps)
-            aBuf[i] = a
-            bBuf[i] = mP - a * mI
-        }
-        boxFilter(aBuf, tmp, meanA, w, h, r)
-        boxFilter(bBuf, tmp, meanB, w, h, r)
-        for (i in 0 until n) {
-            dstQ[i] = (meanA[i] * guideI[i] + meanB[i]).coerceIn(0f, 1f)
+        // Vertical pass: tmp -> dst
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val c = tmp[row + x]
+                var sum = c
+                var wSum = 1.0f
+                for (k in 1..rad) {
+                    val sw = spWeights[k]
+                    val yU = if (y >= k) y - k else 0
+                    val vU = tmp[yU * w + x]
+                    val tU = (vU - c) * rangeGain
+                    val tU2 = tU * tU
+                    val wU = sw / (1.0f + tU2 * tU2)
+                    sum += vU * wU
+                    wSum += wU
+
+                    val yD = if (y + k < h) y + k else h - 1
+                    val vD = tmp[yD * w + x]
+                    val tD = (vD - c) * rangeGain
+                    val tD2 = tD * tD
+                    val wD = sw / (1.0f + tD2 * tD2)
+                    sum += vD * wD
+                    wSum += wD
+                }
+                dst[row + x] = (sum / wSum).coerceIn(0f, 1f)
+            }
         }
     }
 
@@ -320,32 +349,12 @@ object DepthEstimator {
             env = OrtEnvironment.getEnvironment()
             val modelPath = modelFile.absolutePath
 
-            // 4-tier auto-benchmarked EP cascade:
-            //   1. Qualcomm QNN HTP (Quest 3 Hexagon NPU)
-            //   2. Qualcomm QNN GPU (Quest 3 Adreno 740)
-            //   3. ONNX Runtime XNNPACK (ARM64 NEON/FP16 vectorized CPU)
-            //   4. Standard ARM64 MLAS CPU (guaranteed fallback)
-            session = tryCreateSession(env, modelPath, "QNN HTP (Hexagon NPU)", 140L) { opts ->
-                opts.addQnn(
-                    mapOf(
-                        "backend_path" to "libQnnHtp.so",
-                        "htp_performance_mode" to "sustained_high_performance",
-                        "enable_htp_fp16_precision" to "1",
-                    ),
-                )
-            }?.also { epCode = 3 }
-
-            if (session == null) {
-                session = tryCreateSession(env, modelPath, "QNN GPU (Adreno 740)", 140L) { opts ->
-                    opts.addQnn(mapOf("backend_path" to "libQnnGpu.so"))
-                }?.also { epCode = 4 }
-            }
-
-            if (session == null) {
-                session = tryCreateSession(env, modelPath, "XNNPACK ARM64", 0L) { opts ->
-                    opts.addXnnpack(mapOf("intra_op_num_threads" to "4"))
-                }?.also { epCode = 2 }
-            }
+            // Clean 2-tier ARM64 CPU EP cascade (never touches Quest 3's Passthrough Hexagon DSP/GPU!):
+            //   1. ONNX Runtime XNNPACK (ARM64 NEON/FP16 vectorized CPU)
+            //   2. Standard ARM64 MLAS CPU (guaranteed fallback)
+            session = tryCreateSession(env, modelPath, "XNNPACK ARM64", 0L) { opts ->
+                opts.addXnnpack(mapOf("intra_op_num_threads" to "4"))
+            }?.also { epCode = 2 }
 
             if (session == null) {
                 session = tryCreateSession(env, modelPath, "ARM64 CPU MLAS", 0L) { _ -> }
@@ -364,27 +373,16 @@ object DepthEstimator {
             var localRgba = ByteArray(0)
             var prevRgb = FloatArray(0)
             var curRgb = FloatArray(0)
-            var curLuma = FloatArray(0)
             var pixelDiff = FloatArray(0)
             var smoothDiff = FloatArray(0)
             var prevDepth = FloatArray(0)
             var staticFrames = IntArray(0)
             var rawBuf = FloatArray(0)
             var normDepth = FloatArray(0)
-            var guidedDepth = FloatArray(0)
+            var filteredDepth = FloatArray(0)
             var temporalDepth = FloatArray(0)
             var finalDepth = FloatArray(0)
-            // Pre-allocated Guided Filter scratch arrays (zero per-frame GC!)
-            var gfTmp = FloatArray(0)
-            var gfMeanI = FloatArray(0)
-            var gfMeanP = FloatArray(0)
-            var gfProd = FloatArray(0)
-            var gfCorrI = FloatArray(0)
-            var gfCorrIp = FloatArray(0)
-            var gfA = FloatArray(0)
-            var gfB = FloatArray(0)
-            var gfMeanA = FloatArray(0)
-            var gfMeanB = FloatArray(0)
+            var filterTmp = FloatArray(0)
             var outBytes16 = ByteArray(0)
             val hist = IntArray(256)
             var havePrev = false
@@ -439,32 +437,22 @@ object DepthEstimator {
                     inputShape = longArrayOf(1L, 3L, curH.toLong(), curW.toLong())
                     prevRgb = FloatArray(pixels * 3)
                     curRgb = FloatArray(pixels * 3)
-                    curLuma = FloatArray(pixels)
                     pixelDiff = FloatArray(pixels)
                     smoothDiff = FloatArray(pixels)
                     prevDepth = FloatArray(pixels)
                     staticFrames = IntArray(pixels)
                     rawBuf = FloatArray(pixels)
                     normDepth = FloatArray(pixels)
-                    guidedDepth = FloatArray(pixels)
+                    filteredDepth = FloatArray(pixels)
                     temporalDepth = FloatArray(pixels)
                     finalDepth = FloatArray(pixels)
-                    gfTmp = FloatArray(pixels)
-                    gfMeanI = FloatArray(pixels)
-                    gfMeanP = FloatArray(pixels)
-                    gfProd = FloatArray(pixels)
-                    gfCorrI = FloatArray(pixels)
-                    gfCorrIp = FloatArray(pixels)
-                    gfA = FloatArray(pixels)
-                    gfB = FloatArray(pixels)
-                    gfMeanA = FloatArray(pixels)
-                    gfMeanB = FloatArray(pixels)
+                    filterTmp = FloatArray(pixels)
                     outBytes16 = ByteArray(pixels * 2)
                     havePrev = false
                     Log.i(TAG, "AI Depth resolution set to ${curW}x${curH} (${(curW / 14) * (curH / 14)} patches)")
                 }
 
-                // Compute per-pixel RGB motion, luma guide & fill NCHW tensor
+                // Compute per-pixel RGB motion & fill NCHW tensor array
                 val gOff = pixels
                 val bOff = pixels * 2
                 var sumDiff = 0f
@@ -478,7 +466,6 @@ object DepthEstimator {
                     curRgb[c3] = r
                     curRgb[c3 + 1] = g
                     curRgb[c3 + 2] = b
-                    curLuma[i] = 0.299f * r + 0.587f * g + 0.114f * b
                     if (havePrev) {
                         val dr = abs(r - prevRgb[c3])
                         val dg = abs(g - prevRgb[c3 + 1])
@@ -579,27 +566,23 @@ object DepthEstimator {
                 }
                 val invSpan = 1f / max(smoothMax - smoothMin, 1e-4f)
 
-                // 2) Normalize + fast branchless foreground curve (no Math.pow!) + tighter Guided Filter
-                //    (r=2..3, eps=0.004): keeps vertical lines dead-straight while preserving 2x finer
-                //    small car details (headlights, mirrors, grilles, spoilers)!
+                // 2) Normalize + fast branchless foreground curve + Pure Depth Bilateral Filter
+                //    (radius=3, rangeGain=18 -> smooths ViT ripples across faces/heads/walls using
+                //    depth similarity ONLY, NEVER brightness/luma, while keeping depth cliffs sharp!)
                 for (i in 0 until pixels) {
                     val x = ((rawBuf[i] - smoothMin) * invSpan).coerceIn(0f, 1f)
                     normDepth[i] = x * (0.88f + 0.12f * x)
                 }
-                val gfRadius = (curW / 95).coerceIn(2, 3) // 224->2, 280->2, 336->3
-                guidedFilter(
-                    curLuma, normDepth, guidedDepth, curW, curH, gfRadius, 0.004f,
-                    gfTmp, gfMeanI, gfMeanP, gfProd, gfCorrI, gfCorrIp, gfA, gfB, gfMeanA, gfMeanB
-                )
+                depthBilateralFilter(normDepth, filterTmp, filteredDepth, curW, curH, 3, 18.0f)
 
                 // 3) Tight 3x3 spatially-smoothed motion mask so static UI regions lock cohesively
                 //    without creating per-pixel locked/unlocked zig-zag seams along vertical lines!
                 if (havePrev && !isSceneCut) {
-                    boxFilter(pixelDiff, gfTmp, smoothDiff, curW, curH, 1)
+                    boxFilter(pixelDiff, filterTmp, smoothDiff, curW, curH, 1)
                 }
                 for (i in 0 until pixels) {
                     val c3 = i * 3
-                    val curVal = guidedDepth[i]
+                    val curVal = filteredDepth[i]
                     val outVal: Float
                     if (!havePrev || isSceneCut) {
                         staticFrames[i] = 0
@@ -632,35 +615,14 @@ object DepthEstimator {
                 }
                 havePrev = true
 
-                // 4) Ultra-fast boundary-only 3x3 edge-aware cleanup (~0.2ms, zero detail loss):
-                //    smooths only the thin seam where a static locked HUD meets moving background.
-                for (y in 0 until curH) {
-                    val row = y * curW
-                    val up = if (y > 0) row - curW else row
-                    val dn = if (y + 1 < curH) row + curW else row
-                    for (x in 0 until curW) {
-                        val idx = row + x
-                        val c = temporalDepth[idx]
-                        val stC = staticFrames[idx] >= 6
-                        val xL = if (x > 0) x - 1 else x
-                        val xR = if (x + 1 < curW) x + 1 else x
-                        val seam = (staticFrames[row + xL] >= 6) != stC ||
-                            (staticFrames[row + xR] >= 6) != stC ||
-                            (staticFrames[up + x] >= 6) != stC ||
-                            (staticFrames[dn + x] >= 6) != stC
-                        val v = if (seam) {
-                            (c * 0.50f +
-                                (temporalDepth[row + xL] + temporalDepth[row + xR] +
-                                    temporalDepth[up + x] + temporalDepth[dn + x]) * 0.125f)
-                        } else {
-                            c
-                        }
-                        finalDepth[idx] = v
-                        val q16 = (v * 65535f + 0.5f).toInt().coerceIn(0, 65535)
-                        val o2 = idx shl 1
-                        outBytes16[o2] = (q16 and 0xFF).toByte()
-                        outBytes16[o2 + 1] = ((q16 ushr 8) and 0xFF).toByte()
-                    }
+                // 4) Light post-temporal Pure Depth Bilateral cleanup (radius=2): keeps faces rigid,
+                //    vertical lines dead-straight, and HUD-to-world transitions clean!
+                depthBilateralFilter(temporalDepth, filterTmp, finalDepth, curW, curH, 2, 20.0f)
+                for (i in 0 until pixels) {
+                    val q16 = (finalDepth[i] * 65535f + 0.5f).toInt().coerceIn(0, 65535)
+                    val o2 = i shl 1
+                    outBytes16[o2] = (q16 and 0xFF).toByte()
+                    outBytes16[o2 + 1] = ((q16 ushr 8) and 0xFF).toByte()
                 }
 
                 val inferUs = ((System.nanoTime() - t0) / 1_000L).toInt().coerceAtLeast(1)
