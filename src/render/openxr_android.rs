@@ -1014,7 +1014,7 @@ impl OpenXrStereoSession {
                 .dst_access_mask(vk::AccessFlags::SHADER_READ);
             self.vk_owner.device.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -1766,14 +1766,21 @@ fn create_xr_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk:
         .dst_subpass(0)
         .src_stage_mask(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
         )
         .dst_stage_mask(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+        )
+        .src_access_mask(
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         )
         .dst_access_mask(
             vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                 | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         )];
     let rp = unsafe {
@@ -2590,7 +2597,7 @@ impl DepthTexture {
             .binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
         let set_layout = unsafe {
             device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -2742,7 +2749,7 @@ impl DepthTexture {
             device.cmd_pipeline_barrier(
                 cmd,
                 if self.initialized {
-                    vk::PipelineStageFlags::FRAGMENT_SHADER
+                    vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER
                 } else {
                     vk::PipelineStageFlags::TOP_OF_PIPE
                 },
@@ -2789,7 +2796,7 @@ impl DepthTexture {
             device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -2946,7 +2953,7 @@ impl DownscaleTarget {
         };
         unsafe { device.bind_buffer_memory(readback_buf, readback_mem, 0)? };
         let readback_ptr =
-            unsafe { device.map_memory(readback_mem, 0, byte_size, vk::MemoryMapFlags::empty())? }
+            unsafe { device.map_memory(readback_mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? }
                 .cast::<u8>() as *const u8;
         Ok((
             image,
