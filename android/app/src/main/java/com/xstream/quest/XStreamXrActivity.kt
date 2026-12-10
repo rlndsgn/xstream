@@ -10,6 +10,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import java.nio.ByteBuffer
 
 /**
  * Immersive Meta Quest 3 OpenXR Activity for xStream Hybrid mode.
@@ -51,7 +52,7 @@ class XStreamXrActivity : Activity() {
         hatY: Float,
     )
     private external fun nativeSubmitDepthMap(
-        depthBytes: ByteArray,
+        depthBuf: ByteBuffer,
         width: Int,
         height: Int,
         inferUs: Int,
@@ -224,8 +225,8 @@ class XStreamXrActivity : Activity() {
     }
 
     @Suppress("unused")
-    fun onNativeSubmitDepthFrame(rgba: ByteArray, width: Int, height: Int) {
-        DepthEstimator.submitRgbaFrame(rgba, width, height)
+    fun onNativeSubmitDepthFrame(rgba: ByteBuffer, width: Int, height: Int) {
+        DepthEstimator.submitRgbaBuffer(rgba, width, height)
     }
 
     @Suppress("unused")

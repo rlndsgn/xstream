@@ -75,8 +75,6 @@ static jmethodID g_mid_request_xr = NULL;
 static jmethodID g_mid_depth_set_enabled = NULL;
 static jmethodID g_mid_depth_submit_frame = NULL;
 static jmethodID g_mid_read_power = NULL;
-static jbyteArray g_depth_rgba_arr = NULL;
-static jsize g_depth_rgba_cap = 0;
 
 static pthread_once_t g_jni_tls_once = PTHREAD_ONCE_INIT;
 static pthread_key_t g_jni_tls_key;
@@ -115,11 +113,6 @@ static void clear_methods_locked(void) {
 }
 
 static void bind_activity_locked(JNIEnv *env, jobject thiz) {
-    if (g_depth_rgba_arr) {
-        (*env)->DeleteGlobalRef(env, g_depth_rgba_arr);
-        g_depth_rgba_arr = NULL;
-        g_depth_rgba_cap = 0;
-    }
     if (g_activity) {
         (*env)->DeleteGlobalRef(env, g_activity);
         g_activity = NULL;
@@ -135,7 +128,7 @@ static void bind_activity_locked(JNIEnv *env, jobject thiz) {
     g_mid_set_keyboard = (*env)->GetMethodID(env, cls, "onNativeSetKeyboardVisible", "(Z)V");
     g_mid_request_xr = (*env)->GetMethodID(env, cls, "onNativeRequestXrMode", "(Z)V");
     g_mid_depth_set_enabled = (*env)->GetMethodID(env, cls, "onNativeDepthSetEnabled", "(Z)V");
-    g_mid_depth_submit_frame = (*env)->GetMethodID(env, cls, "onNativeSubmitDepthFrame", "([BII)V");
+    g_mid_depth_submit_frame = (*env)->GetMethodID(env, cls, "onNativeSubmitDepthFrame", "(Ljava/nio/ByteBuffer;II)V");
     g_mid_read_power = (*env)->GetMethodID(env, cls, "onNativeReadPowerTelemetry", "()[I");
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
@@ -307,43 +300,26 @@ void xb_android_depth_submit_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
     if (!env) {
         return;
     }
-    jsize len = (jsize)(w * h * 4);
     jobject act_local = NULL;
-    jbyteArray arr_local = NULL;
     jmethodID mid = NULL;
     pthread_mutex_lock(&g_lock);
     if (g_activity && g_mid_depth_submit_frame) {
-        /* Reuse a single persistent global jbyteArray across frames (0 Java heap allocs/sec!) */
-        if (!g_depth_rgba_arr || g_depth_rgba_cap != len) {
-            if (g_depth_rgba_arr) {
-                (*env)->DeleteGlobalRef(env, g_depth_rgba_arr);
-                g_depth_rgba_arr = NULL;
-                g_depth_rgba_cap = 0;
-            }
-            jbyteArray tmp = (*env)->NewByteArray(env, len);
-            if (tmp) {
-                g_depth_rgba_arr = (jbyteArray)(*env)->NewGlobalRef(env, tmp);
-                g_depth_rgba_cap = g_depth_rgba_arr ? len : 0;
-                (*env)->DeleteLocalRef(env, tmp);
-            }
-        }
-        if (g_depth_rgba_arr) {
-            (*env)->SetByteArrayRegion(env, g_depth_rgba_arr, 0, len, (const jbyte *)rgba);
-            act_local = (*env)->NewLocalRef(env, g_activity);
-            arr_local = (jbyteArray)(*env)->NewLocalRef(env, g_depth_rgba_arr);
-            mid = g_mid_depth_submit_frame;
-        }
+        act_local = (*env)->NewLocalRef(env, g_activity);
+        mid = g_mid_depth_submit_frame;
     }
     pthread_mutex_unlock(&g_lock);
 
-    if (act_local && arr_local && mid) {
-        (*env)->CallVoidMethod(env, act_local, mid, arr_local, (jint)w, (jint)h);
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionClear(env);
+    if (act_local && mid) {
+        /* Zero-copy DirectByteBuffer view over Vulkan's mapped readback_ptr (0 JNI copies!) */
+        jlong byte_len = (jlong)w * (jlong)h * 4;
+        jobject direct_buf = (*env)->NewDirectByteBuffer(env, (void *)rgba, byte_len);
+        if (direct_buf) {
+            (*env)->CallVoidMethod(env, act_local, mid, direct_buf, (jint)w, (jint)h);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+            (*env)->DeleteLocalRef(env, direct_buf);
         }
-    }
-    if (arr_local) {
-        (*env)->DeleteLocalRef(env, arr_local);
     }
     if (act_local) {
         (*env)->DeleteLocalRef(env, act_local);
@@ -544,11 +520,6 @@ void xb_jni_native_on_destroy(JNIEnv *env, jobject thiz) {
         (*env)->DeleteGlobalRef(env, g_xr_activity);
         g_xr_activity = NULL;
     }
-    if (g_depth_rgba_arr) {
-        (*env)->DeleteGlobalRef(env, g_depth_rgba_arr);
-        g_depth_rgba_arr = NULL;
-        g_depth_rgba_cap = 0;
-    }
     if (g_activity) {
         (*env)->DeleteGlobalRef(env, g_activity);
         g_activity = NULL;
@@ -657,32 +628,34 @@ void xb_jni_native_on_text_input(
 void xb_jni_native_submit_depth_map(
     JNIEnv *env,
     jobject thiz,
-    jbyteArray depth_bytes,
+    jobject depth_buf,
     jint width,
     jint height,
     jint infer_us,
     jint ep_code
 ) {
     (void)thiz;
-    if (!depth_bytes || width <= 0 || height <= 0) {
+    if (ep_code < 0) {
+        xb_android_rust_on_depth_map(NULL, 0, 0, 0, 0, (int32_t)ep_code);
         return;
     }
-    jsize len = (*env)->GetArrayLength(env, depth_bytes);
-    if (len < width * height) {
+    if (!depth_buf || width <= 0 || height <= 0) {
         return;
     }
-    jbyte *ptr = (*env)->GetByteArrayElements(env, depth_bytes, NULL);
-    if (ptr) {
-        xb_android_rust_on_depth_map(
-            (const uint8_t *)ptr,
-            (uint32_t)len,
-            (uint32_t)width,
-            (uint32_t)height,
-            (uint32_t)(infer_us > 0 ? infer_us : 0),
-            (int32_t)ep_code
-        );
-        (*env)->ReleaseByteArrayElements(env, depth_bytes, ptr, JNI_ABORT);
+    /* Zero-copy direct pointer straight into Kotlin's ByteBuffer.allocateDirect (0 ART pinning/copy!) */
+    const uint8_t *ptr = (const uint8_t *)(*env)->GetDirectBufferAddress(env, depth_buf);
+    jlong cap = (*env)->GetDirectBufferCapacity(env, depth_buf);
+    if (!ptr || cap < (jlong)width * (jlong)height) {
+        return;
     }
+    xb_android_rust_on_depth_map(
+        ptr,
+        (uint32_t)cap,
+        (uint32_t)width,
+        (uint32_t)height,
+        (uint32_t)(infer_us > 0 ? infer_us : 0),
+        (int32_t)ep_code
+    );
 }
 
 #endif /* __ANDROID__ */

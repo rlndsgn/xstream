@@ -15,7 +15,8 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/android_jni.c");
     println!("cargo:rerun-if-changed=csrc/android_adpf.h");
     println!("cargo:rerun-if-changed=csrc/android_adpf.c");
-    println!("cargo:rerun-if-changed=shaders/stereo_dibr.frag");
+    println!("cargo:rerun-if-changed=shaders/stereo_mesh.vert");
+    println!("cargo:rerun-if-changed=shaders/stereo_mesh.frag");
     println!("cargo:rerun-if-changed=shaders/downscale_aa.frag");
     println!("cargo:rerun-if-changed=csrc/macos_native.h");
     println!("cargo:rerun-if-changed=csrc/macos_native.m");
@@ -101,7 +102,7 @@ fn main() {
         if let Ok(opus_dir) = env::var("XB_ANDROID_OPUS_LIB_DIR") {
             println!("cargo:rustc-link-search=native={opus_dir}");
         }
-        // Compile shaders/stereo_dibr.frag & shaders/downscale_aa.frag -> $OUT_DIR/*.spv via Android NDK glslc
+        // Compile Quest XR Vulkan shaders -> $OUT_DIR/*.spv via Android NDK glslc
         let out_dir = env::var("OUT_DIR").expect("OUT_DIR set by Cargo");
         let glslc = env::var("XB_ANDROID_GLSLC")
             .ok()
@@ -119,14 +120,15 @@ fn main() {
                 std::path::Path::new(&p).exists().then_some(p)
             })
             .unwrap_or_else(|| "glslc".to_string());
-        for (src, dst_name) in [
-            ("shaders/stereo_dibr.frag", "stereo_dibr.frag.spv"),
-            ("shaders/downscale_aa.frag", "downscale_aa.frag.spv"),
+        for (stage, src, dst_name) in [
+            ("vertex", "shaders/stereo_mesh.vert", "stereo_mesh.vert.spv"),
+            ("fragment", "shaders/stereo_mesh.frag", "stereo_mesh.frag.spv"),
+            ("fragment", "shaders/downscale_aa.frag", "downscale_aa.frag.spv"),
         ] {
             let spv_out = format!("{out_dir}/{dst_name}");
             let status = std::process::Command::new(&glslc)
                 .args([
-                    "-fshader-stage=fragment",
+                    &format!("-fshader-stage={stage}"),
                     "--target-env=vulkan1.1",
                     "-O",
                     src,

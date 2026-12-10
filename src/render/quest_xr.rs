@@ -279,17 +279,67 @@ pub fn ai_stats() -> Ai3dRuntimeStats {
     s
 }
 
-/// Copies the latest AI depth map if its generation is newer than `last_gen`.
-/// Returns `Some((width, height, is_16bit))`.
-pub fn copy_latest_depth_if_newer(last_gen: &mut u64, out: &mut Vec<u8>) -> Option<(u32, u32, bool)> {
-    let g = state().lock().ok()?;
-    if g.depth_gen == *last_gen || g.depth_bytes.is_empty() {
+/// Peeks whether a newer AI depth map is available and returns its `(width, height)` without copying.
+pub fn peek_latest_depth_dims(last_gen: u64) -> Option<(u32, u32)> {
+    if DEPTH_GEN_ATOMIC.load(Ordering::Acquire) == last_gen {
         return None;
     }
+    let g = state().lock().ok()?;
+    if g.depth_gen == last_gen || g.depth_bytes.is_empty() {
+        return None;
+    }
+    Some((g.depth_w, g.depth_h))
+}
+
+/// Copies the latest AI depth map DIRECTLY into Vulkan's mapped `staging_ptr` slice
+/// (eliminating the intermediate `depth_tex.scratch` Vec copy completely!).
+pub fn copy_latest_depth_into_staging(
+    last_gen: &mut u64,
+    dst_staging: &mut [u8],
+    dst_16bit: bool,
+    expected_w: u32,
+    expected_h: u32,
+) -> bool {
+    let Ok(g) = state().lock() else {
+        return false;
+    };
+    if g.depth_gen == *last_gen || g.depth_bytes.is_empty() {
+        return false;
+    }
+    if g.depth_w != expected_w || g.depth_h != expected_h {
+        return false;
+    }
+    let pixels = (expected_w as usize).saturating_mul(expected_h as usize);
+    if dst_16bit {
+        if dst_staging.len() < pixels * 2 {
+            return false;
+        }
+        if g.depth_is_16bit && g.depth_bytes.len() >= pixels * 2 {
+            dst_staging[..pixels * 2].copy_from_slice(&g.depth_bytes[..pixels * 2]);
+        } else if !g.depth_is_16bit && g.depth_bytes.len() >= pixels {
+            for (i, &b) in g.depth_bytes[..pixels].iter().enumerate() {
+                dst_staging[i * 2] = b;
+                dst_staging[i * 2 + 1] = b;
+            }
+        } else {
+            return false;
+        }
+    } else {
+        if dst_staging.len() < pixels {
+            return false;
+        }
+        if g.depth_is_16bit && g.depth_bytes.len() >= pixels * 2 {
+            for i in 0..pixels {
+                dst_staging[i] = g.depth_bytes[i * 2 + 1];
+            }
+        } else if !g.depth_is_16bit && g.depth_bytes.len() >= pixels {
+            dst_staging[..pixels].copy_from_slice(&g.depth_bytes[..pixels]);
+        } else {
+            return false;
+        }
+    }
     *last_gen = g.depth_gen;
-    out.clear();
-    out.extend_from_slice(&g.depth_bytes);
-    Some((g.depth_w, g.depth_h, g.depth_is_16bit))
+    true
 }
 
 #[cfg(target_os = "android")]

@@ -18,6 +18,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
+import java.nio.ByteBuffer
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -379,8 +380,8 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
     }
 
     @Suppress("unused")
-    fun onNativeSubmitDepthFrame(rgba: ByteArray, width: Int, height: Int) {
-        DepthEstimator.submitRgbaFrame(rgba, width, height)
+    fun onNativeSubmitDepthFrame(rgba: ByteBuffer, width: Int, height: Int) {
+        DepthEstimator.submitRgbaBuffer(rgba, width, height)
     }
 
     @Suppress("unused")
