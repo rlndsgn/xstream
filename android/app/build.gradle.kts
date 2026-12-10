@@ -11,7 +11,7 @@ android {
         applicationId = "com.xstream.quest"
         minSdk = 29
         targetSdk = 34
-        versionCode = 110
+        versionCode = System.getenv("XB_ANDROID_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(110) ?: 110
         versionName = "1.1.0"
 
         ndk {

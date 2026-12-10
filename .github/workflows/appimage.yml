@@ -255,8 +255,24 @@ jobs:
           path: /tmp/xb-android-depth-model
           key: xb-android-depth-anything-v2-small-uint8-v2
 
-      - name: Build signed Meta Quest 3 APK (zero FFmpeg, zero SDL2)
+      - name: Restore persistent Quest sideload signing keystore (preserves login across updates)
+        env:
+          XB_ANDROID_KEYSTORE_B64: ${{ secrets.XB_ANDROID_KEYSTORE_B64 }}
         run: |
+          if [ -n "${XB_ANDROID_KEYSTORE_B64}" ]; then
+            printf '%s' "${XB_ANDROID_KEYSTORE_B64}" | tr -d '\r\n' | base64 --decode > /tmp/xstream-sideload.keystore
+            chmod 600 /tmp/xstream-sideload.keystore
+            echo "Restored persistent Quest signing keystore (in-place APK upgrades preserve Xbox login)."
+          else
+            echo "No XB_ANDROID_KEYSTORE_B64 secret set; build-quest-apk.sh will generate an ephemeral keystore."
+          fi
+
+      - name: Build signed Meta Quest 3 APK (zero FFmpeg, zero SDL2)
+        env:
+          XB_ANDROID_KEYSTORE: /tmp/xstream-sideload.keystore
+        run: |
+          export XB_ANDROID_VERSION_CODE=$((110 + GITHUB_RUN_NUMBER))
+          echo "Using monotonic Android versionCode=${XB_ANDROID_VERSION_CODE}"
           chmod +x packaging/build-quest-apk.sh
           ./packaging/build-quest-apk.sh
 

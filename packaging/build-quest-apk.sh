@@ -117,8 +117,9 @@ fi
 cp -f "${DEPTH_MODEL_FILE}" "${ROOT_DIR}/android/app/src/main/assets/depth_anything_v2_small_uint8.onnx"
 echo "    Bundled AI depth model: $(du -h "${ROOT_DIR}/android/app/src/main/assets/depth_anything_v2_small_uint8.onnx" | awk '{print $1}')"
 
-# Ensure a signing keystore exists so the release APK is directly sideloadable via SideQuest / adb
-KEYSTORE_PATH="${XB_ANDROID_KEYSTORE:-/tmp/xstream-sideload.keystore}"
+# Ensure a persistent signing keystore exists so updates install in-place without wiping login tokens!
+KEYSTORE_PATH="${XB_ANDROID_KEYSTORE:-${HOME}/.config/xstream/quest-sideload.keystore}"
+mkdir -p "$(dirname "${KEYSTORE_PATH}")"
 if [[ ! -f "${KEYSTORE_PATH}" ]]; then
   echo "==> Generating sideload signing keystore at ${KEYSTORE_PATH}..."
   keytool -genkeypair -v \
@@ -130,6 +131,8 @@ if [[ ! -f "${KEYSTORE_PATH}" ]]; then
     -keysize 2048 \
     -validity 10000 \
     -dname "CN=xStream, OU=Quest, O=xStream, L=Internet, S=VR, C=US"
+else
+  echo "==> Reusing persistent sideload signing keystore at ${KEYSTORE_PATH} (in-place upgrades preserve login!)"
 fi
 export XB_ANDROID_KEYSTORE="${KEYSTORE_PATH}"
 
