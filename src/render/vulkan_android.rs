@@ -456,6 +456,9 @@ pub struct VulkanAndroidPresenter {
     pub presented_frames: u64,
     pub last_video_dims: (u32, u32),
     pub last_present_us: u64,
+    pub last_fence_us: u64,
+    pub last_acquire_us: u64,
+    pub last_submit_us: u64,
 }
 
 impl VulkanAndroidPresenter {
@@ -643,6 +646,9 @@ impl VulkanAndroidPresenter {
             presented_frames: 0,
             last_video_dims: (0, 0),
             last_present_us: 0,
+            last_fence_us: 0,
+            last_acquire_us: 0,
+            last_submit_us: 0,
         };
 
         presenter.build_swapchain_for_surface(surface_khr, init_win, init_w, init_h)?;
@@ -1214,9 +1220,12 @@ impl VulkanAndroidPresenter {
         let decode_ready = self.frames[slot_idx].decode_ready;
         let cmd = self.frames[slot_idx].cmd_buf;
 
+        let fence_t0 = Instant::now();
         unsafe {
             self.device.wait_for_fences(&[fence], true, u64::MAX)?;
         }
+        let fence_us = fence_t0.elapsed().as_micros() as u64;
+        let prep_t0 = Instant::now();
         if let Some(old_imp) = self.frames[slot_idx].uncached_video.take() {
             destroy_cached_ahb(&self.device, old_imp);
         }
@@ -1350,11 +1359,15 @@ impl VulkanAndroidPresenter {
             }
         }
 
+        let prep_us = prep_t0.elapsed().as_micros() as u64;
         let sc = self.swapchain.as_ref().expect("swapchain ready");
+        let acq_t0 = Instant::now();
         let acquire_res = unsafe {
             self.swapchain_loader
                 .acquire_next_image(sc.handle, u64::MAX, img_avail, vk::Fence::null())
         };
+        let acquire_us = acq_t0.elapsed().as_micros() as u64;
+        let rec_t0 = Instant::now();
         let (image_index, suboptimal) = match acquire_res {
             Ok(v) => v,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -1557,9 +1570,13 @@ impl VulkanAndroidPresenter {
             }
         }
 
+        let rec_us = rec_t0.elapsed().as_micros() as u64;
         self.presented_frames += 1;
         self.last_video_dims = (frame.width, frame.height);
         self.last_present_us = started.elapsed().as_micros() as u64;
+        self.last_fence_us = fence_us;
+        self.last_acquire_us = acquire_us;
+        self.last_submit_us = prep_us.saturating_add(rec_us);
         self.frame_idx = (self.frame_idx + 1) % MAX_FRAMES_IN_FLIGHT;
         Ok(())
     }

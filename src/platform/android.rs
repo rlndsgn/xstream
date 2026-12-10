@@ -57,13 +57,14 @@ const SO_PRIORITY: c_int = 12;
 
 pub fn promote_realtime_thread(role: ThreadRole) {
     unsafe {
-        // Bump thread priority onto Snapdragon XR2 Gen 2 performance cores (-8 nice)
-        let _ = libc::setpriority(libc::PRIO_PROCESS as _, 0, -8);
+        // Keep default thread nice value so Android's scheduler + ADPF can place us on
+        // Snapdragon XR2 Gen 2 efficiency cores instead of pinning high-voltage prime cores.
+        // 50 µs timer slack (matching Steam Deck) keeps pacing crisp while allowing C-state sleep.
         if role == ThreadRole::NetworkUdp {
-            let _ = libc::prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
-            debug!("[PLATFORM] Android NetworkUdp thread priority=-8, timer slack=1ns");
+            let _ = libc::prctl(PR_SET_TIMERSLACK, 50_000, 0, 0, 0);
+            debug!("[PLATFORM] Android NetworkUdp thread timer slack=50us");
         } else {
-            debug!("[PLATFORM] Android VideoDecode thread priority=-8");
+            debug!("[PLATFORM] Android VideoDecode thread using power-efficient default scheduling");
         }
     }
 }

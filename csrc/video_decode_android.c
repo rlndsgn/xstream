@@ -233,8 +233,7 @@ static int ensure_codec_started(XbVideoDecoder *dec, char *err_buf, size_t err_b
     AMediaFormat_setInt32(fmt, "max-width", 2560);
     AMediaFormat_setInt32(fmt, "max-height", 1440);
     AMediaFormat_setInt32(fmt, "low-latency", 1);
-    AMediaFormat_setInt32(fmt, "priority", 0);
-    AMediaFormat_setInt32(fmt, "operating-rate", 120);
+    AMediaFormat_setInt32(fmt, "frame-rate", 60);
     AMediaFormat_setInt32(fmt, "max-bframes", 0);
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);
     AMediaFormat_setBuffer(fmt, "csd-0", dec->sps, dec->sps_len);

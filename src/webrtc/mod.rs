@@ -937,12 +937,12 @@ async fn run_session_inner(
 
     // 7. Surgical Sans-I/O Run Loop
     // Strictly obeys str0m's single-mutation invariant: mutate -> drain poll_output() to Timeout -> wait.
-    let mut recv_buf = if cfg!(target_os = "linux") {
+    let mut recv_buf = if cfg!(any(target_os = "linux", target_os = "android")) {
         Vec::new()
     } else {
         vec![0u8; 4096]
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut batch_reader = LinuxUdpBatchReader::new();
     let mut outbound_dc_queue: VecDeque<PendingSend> = VecDeque::new();
 
@@ -1503,7 +1503,7 @@ async fn run_session_inner(
         }
 
         if fast_rx_streak < 24 {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 use std::os::unix::io::AsRawFd;
                 if let Some((pkt_bytes, source)) = batch_reader.pop_next() {
@@ -1533,7 +1533,7 @@ async fn run_session_inner(
                     }
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             match udp.try_recv_from(&mut recv_buf) {
                 Ok((n, source)) => {
                     fast_rx_streak += 1;
@@ -1636,7 +1636,7 @@ async fn run_session_inner(
             continue;
         }
         // If recvmmsg still has buffered packets in user RAM, drain them immediately without epoll sleep
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if batch_reader.has_buffered() {
             continue;
         }
@@ -1830,35 +1830,35 @@ async fn run_session_inner(
 }
 
 enum UdpWaitOutcome {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     Readable,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(any(target_os = "linux", target_os = "android"), allow(dead_code))]
     Packet(usize, SocketAddr),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn wait_udp_rx(udp: &UdpSocket, _buf: &mut [u8]) -> std::io::Result<UdpWaitOutcome> {
     udp.readable().await?;
     Ok(UdpWaitOutcome::Readable)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 async fn wait_udp_rx(udp: &UdpSocket, buf: &mut [u8]) -> std::io::Result<UdpWaitOutcome> {
     let (n, src) = udp.recv_from(buf).await?;
     Ok(UdpWaitOutcome::Packet(n, src))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const UDP_BATCH_SIZE: usize = 24;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const UDP_SLOT_SIZE: usize = 2048;
 
-/// Zero-allocation Linux `recvmmsg(2)` batch UDP receiver.
+/// Zero-allocation Linux/Android `recvmmsg(2)` batch UDP receiver.
 ///
 /// Drains up to 24 incoming WebRTC/RTP datagrams per single kernel syscall during 1440p keyframe
 /// bursts while letting the caller pop one packet at a time to uphold `str0m`'s strict
 /// single-mutation Sans-I/O invariant and allow gamepad input to preempt every packet.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct LinuxUdpBatchReader {
     bufs: Box<[[u8; UDP_SLOT_SIZE]; UDP_BATCH_SIZE]>,
     addrs: Box<[libc::sockaddr_in; UDP_BATCH_SIZE]>,
@@ -1869,7 +1869,7 @@ struct LinuxUdpBatchReader {
     len: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl LinuxUdpBatchReader {
     fn new() -> Self {
         let mut bufs = Box::new([[0u8; UDP_SLOT_SIZE]; UDP_BATCH_SIZE]);
@@ -1912,13 +1912,17 @@ impl LinuxUdpBatchReader {
             msg.msg_hdr.msg_flags = 0;
             msg.msg_len = 0;
         }
+        #[cfg(target_os = "linux")]
+        let timeout_ptr: *mut libc::timespec = std::ptr::null_mut();
+        #[cfg(target_os = "android")]
+        let timeout_ptr: *const libc::timespec = std::ptr::null();
         let n = unsafe {
             libc::recvmmsg(
                 fd,
                 self.msgs.as_mut_ptr(),
                 UDP_BATCH_SIZE as libc::c_uint,
                 libc::MSG_DONTWAIT,
-                std::ptr::null_mut(),
+                timeout_ptr,
             )
         };
         if n < 0 {

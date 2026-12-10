@@ -266,22 +266,33 @@ impl DesktopPresenter {
         sdl_cache: &mut Option<SdlTextureCache<'_>>,
         frame: DecodedFrame,
         hud_overlay: Option<(&[u8], bool)>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, u64, u64, u64)> {
         match self {
             #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(p) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     p.present_frame(cache, frame, hud_overlay)?;
-                    Ok(p.last_present_us)
+                    Ok((p.last_present_us, 0, 0, p.last_present_us))
                 } else {
-                    Ok(0)
+                    Ok((0, 0, 0, 0))
                 }
             }
-            #[cfg(any(target_os = "macos", target_os = "android"))]
+            #[cfg(target_os = "macos")]
             Self::Native(p) => {
                 let _ = sdl_cache;
                 p.present_frame(frame, hud_overlay)?;
-                Ok(p.last_present_us)
+                Ok((p.last_present_us, 0, 0, p.last_present_us))
+            }
+            #[cfg(target_os = "android")]
+            Self::Native(p) => {
+                let _ = sdl_cache;
+                p.present_frame(frame, hud_overlay)?;
+                Ok((
+                    p.last_present_us,
+                    p.last_fence_us,
+                    p.last_acquire_us,
+                    p.last_submit_us,
+                ))
             }
         }
     }
@@ -887,9 +898,6 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             .name("xstream-video-dec".into())
             .spawn(move || {
                 platform::promote_realtime_thread(ThreadRole::VideoDecode);
-                let adpf_decode = platform::FramePacingHintSession::start_for_current_thread(
-                    Duration::from_nanos(16_666_667),
-                );
                 let mut decoder = decoder;
                 let mut prev_au_assembled: Option<Instant> = None;
                 let mut prev_dec_done: Option<Instant> = None;
@@ -929,7 +937,6 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                                 .unwrap_or(0.0);
                             prev_dec_done = Some(dec_done);
                             let dec_ms = frame.decode_us as f64 / 1000.0;
-                            adpf_decode.report_work(Duration::from_micros(frame.decode_us));
                             let reasm_ms = reasm_us as f64 / 1000.0;
                             let au_gap_ms = au_gap_us.unwrap_or(0) as f64 / 1000.0;
 
@@ -1111,9 +1118,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
         while exit_reason.is_none() {
             // Sleep cleanly in OS futex (`FrameMailbox` Condvar) until a decoded frame arrives
-            // (~0.02 ms wake!) or our 4 ms gamepad/window poll cadence elapses (16 ms during boot).
-            // Eliminates SDL2's internal 1 ms `SDL_WaitEventTimeout` polling delay on every frame!
-            let wait_cap = if first_frame_presented {
+            // (~0.02 ms wake!) or our gamepad/window poll cadence elapses. On Android, both
+            // decoded frames and controller/lifecycle events wake the Condvar directly, so a
+            // 50 ms cap lets Snapdragon XR2 Gen 2 cores enter low-power sleep states cleanly.
+            let wait_cap = if cfg!(target_os = "android") {
+                Duration::from_millis(50)
+            } else if first_frame_presented {
                 Duration::from_millis(4)
             } else {
                 Duration::from_millis(16)
@@ -1761,6 +1771,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 None
             };
 
+            let pre_present_cpu_us = iter_start.elapsed().as_micros() as u64;
             let present_res = {
                 #[cfg(target_os = "linux")]
                 if let Some(ref mut vk) = vulkan_presenter {
@@ -1773,8 +1784,11 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     r
                 } else if let Some(pres) = sdl_presenter.as_mut() {
                     match pres.present_frame(&mut sdl_tex_cache, frame, hud_arg) {
-                        Ok(us) => {
-                            last_present_us = us;
+                        Ok((total_us, fence_us, acquire_us, submit_us)) => {
+                            last_present_us = total_us;
+                            last_fence_us = fence_us;
+                            last_acquire_us = acquire_us;
+                            last_submit_us = submit_us;
                             Ok(())
                         }
                         Err(e) => Err(e),
@@ -1786,11 +1800,11 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 #[cfg(not(target_os = "linux"))]
                 if let Some(pres) = sdl_presenter.as_mut() {
                     match pres.present_frame(&mut sdl_tex_cache, frame, hud_arg) {
-                        Ok(us) => {
-                            last_present_us = us;
-                            last_fence_us = 0;
-                            last_acquire_us = 0;
-                            last_submit_us = us;
+                        Ok((total_us, fence_us, acquire_us, submit_us)) => {
+                            last_present_us = total_us;
+                            last_fence_us = fence_us;
+                            last_acquire_us = acquire_us;
+                            last_submit_us = submit_us;
                             Ok(())
                         }
                         Err(e) => Err(e),
@@ -1812,7 +1826,10 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
             match present_res {
                 Ok(()) => {
-                    adpf_render.report_work(iter_start.elapsed());
+                    // Report ONLY active non-blocking CPU work (excluding VSync fence/acquire sleep)
+                    // so Android's ADPF Power HAL runs us on cool efficiency cores instead of turbo.
+                    let active_cpu_us = pre_present_cpu_us.saturating_add(last_submit_us).max(200);
+                    adpf_render.report_work(Duration::from_micros(active_cpu_us));
                     presented_in_window += 1;
                     total_presented_ok += 1;
                     // Snapshot startup drop baseline after the Gamescope launch animation settles
@@ -3874,7 +3891,13 @@ fn run_cloud_ui_screen(
             force_redraw = false;
         }
 
-        let wait_ms: u32 = if ui.is_animating() { 14 } else { 28 };
+        let wait_ms: u32 = if ui.is_animating() {
+            14
+        } else if cfg!(target_os = "android") {
+            120
+        } else {
+            28
+        };
         let mut nav = MenuNav::default();
         let mut action = CloudUiAction::None;
 

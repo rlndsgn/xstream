@@ -254,7 +254,7 @@ pub extern "C" fn xb_android_rust_on_lifecycle(going_to_sleep: i32) {
     let sleeping = going_to_sleep != 0;
     crate::power::notify_android_lifecycle(sleeping);
     let h_ref = hub();
-    if let Ok(mut g) = h_ref.state.lock() {
+    let cb = if let Ok(mut g) = h_ref.state.lock() {
         g.win_events.push_back(RawAndroidWinEvent {
             kind: if sleeping {
                 WIN_EVENT_FOCUS_LOST
@@ -264,8 +264,14 @@ pub extern "C" fn xb_android_rust_on_lifecycle(going_to_sleep: i32) {
             ..Default::default()
         });
         g.wake_seq = g.wake_seq.wrapping_add(1);
-    }
+        g.wake_cb.clone()
+    } else {
+        None
+    };
     h_ref.cvar.notify_all();
+    if let Some(f) = cb {
+        f();
+    }
 }
 
 #[unsafe(no_mangle)]
