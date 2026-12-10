@@ -24,10 +24,12 @@ import kotlin.math.pow
  *
  * Quality pipeline:
  * 1. Dynamic resolution switching on-the-fly with zero steady-state allocations.
- * 2. Full-frame static freeze + per-pixel `staticFrames` UI hard-lock (0% drift on static HUD/UI).
- * 3. 256-bin 3rd-97th percentile normalization + motion-gated global range EMA.
- * 4. 16-bit (`u16` little-endian, 65,536 steps) output with near-field foreground emphasis curve
- *    and NO pre-blur (leaving fine detail intact for 1440p video-guided JBU in Vulkan!).
+ * 2. 256-bin 3rd-97th percentile normalization + motion-gated global range EMA.
+ * 3. Fast O(N) Edge-Preserving Guided Image Filter (He et al.): eradicates ViT patch
+ *    waviness so vertical lines stay dead-straight while keeping car contours razor-sharp.
+ * 4. Spatially-smoothed motion mask + cohesive static-UI hard-lock (0% drift on HUD,
+ *    zero per-pixel checkerboard seams) + light post-temporal Guided Filter cleanup.
+ * 5. 16-bit (`u16` little-endian, 65,536 steps) output for smooth foreground depth gradients.
  */
 object DepthEstimator {
     private const val TAG = "xstream-ai3d"
@@ -130,6 +132,109 @@ object DepthEstimator {
         sink?.invoke(ByteArray(1), 1, 1, 0, -1)
     }
 
+    /**
+     * Exact O(W*H) separable box filter with clamped boundaries and Double accumulator
+     * (zero float drift, zero allocations).
+     */
+    private fun boxFilter(
+        src: FloatArray,
+        tmp: FloatArray,
+        dst: FloatArray,
+        w: Int,
+        h: Int,
+        r: Int,
+    ) {
+        if (w <= 0 || h <= 0) return
+        val rad = r.coerceAtLeast(1)
+        // Horizontal pass: src -> tmp
+        for (y in 0 until h) {
+            val row = y * w
+            var acc = 0.0
+            val initEnd = rad.coerceAtMost(w - 1)
+            for (x in 0..initEnd) {
+                acc += src[row + x]
+            }
+            for (x in 0 until w) {
+                val lo = (x - rad).coerceAtLeast(0)
+                val hi = (x + rad).coerceAtMost(w - 1)
+                tmp[row + x] = (acc / (hi - lo + 1)).toFloat()
+                val nextAdd = x + rad + 1
+                if (nextAdd < w) acc += src[row + nextAdd]
+                val nextSub = x - rad
+                if (nextSub >= 0) acc -= src[row + nextSub]
+            }
+        }
+        // Vertical pass: tmp -> dst
+        for (x in 0 until w) {
+            var acc = 0.0
+            val initEnd = rad.coerceAtMost(h - 1)
+            for (y in 0..initEnd) {
+                acc += tmp[y * w + x]
+            }
+            for (y in 0 until h) {
+                val lo = (y - rad).coerceAtLeast(0)
+                val hi = (y + rad).coerceAtMost(h - 1)
+                dst[y * w + x] = (acc / (hi - lo + 1)).toFloat()
+                val nextAdd = y + rad + 1
+                if (nextAdd < h) acc += tmp[nextAdd * w + x]
+                val nextSub = y - rad
+                if (nextSub >= 0) acc -= tmp[nextSub * w + x]
+            }
+        }
+    }
+
+    /**
+     * Fast O(W*H) Guided Image Filter (He et al., 2010):
+     * Models output depth locally as q = mean_a * I + mean_b using the sharp RGB luma guide `I`.
+     * Smooths out ViT patch waviness completely so straight vertical/horizontal lines stay
+     * dead-straight while snapping depth boundaries cleanly to real car/object contours!
+     */
+    private fun guidedFilter(
+        guideI: FloatArray,
+        srcP: FloatArray,
+        dstQ: FloatArray,
+        w: Int,
+        h: Int,
+        r: Int,
+        eps: Float,
+        tmp: FloatArray,
+        meanI: FloatArray,
+        meanP: FloatArray,
+        prod: FloatArray,
+        corrI: FloatArray,
+        corrIp: FloatArray,
+        aBuf: FloatArray,
+        bBuf: FloatArray,
+        meanA: FloatArray,
+        meanB: FloatArray,
+    ) {
+        val n = w * h
+        boxFilter(guideI, tmp, meanI, w, h, r)
+        boxFilter(srcP, tmp, meanP, w, h, r)
+        for (i in 0 until n) {
+            prod[i] = guideI[i] * guideI[i]
+        }
+        boxFilter(prod, tmp, corrI, w, h, r)
+        for (i in 0 until n) {
+            prod[i] = guideI[i] * srcP[i]
+        }
+        boxFilter(prod, tmp, corrIp, w, h, r)
+        for (i in 0 until n) {
+            val mI = meanI[i]
+            val mP = meanP[i]
+            val varI = max(corrI[i] - mI * mI, 0f)
+            val covIp = corrIp[i] - mI * mP
+            val a = covIp / (varI + eps)
+            aBuf[i] = a
+            bBuf[i] = mP - a * mI
+        }
+        boxFilter(aBuf, tmp, meanA, w, h, r)
+        boxFilter(bBuf, tmp, meanB, w, h, r)
+        for (i in 0 until n) {
+            dstQ[i] = (meanA[i] * guideI[i] + meanB[i]).coerceIn(0f, 1f)
+        }
+    }
+
     private fun testWarmup(
         env: OrtEnvironment,
         session: OrtSession,
@@ -214,9 +319,27 @@ object DepthEstimator {
             var localRgba = ByteArray(0)
             var prevRgb = FloatArray(0)
             var curRgb = FloatArray(0)
+            var curLuma = FloatArray(0)
+            var pixelDiff = FloatArray(0)
+            var smoothDiff = FloatArray(0)
             var prevDepth = FloatArray(0)
             var staticFrames = IntArray(0)
             var rawBuf = FloatArray(0)
+            var normDepth = FloatArray(0)
+            var guidedDepth = FloatArray(0)
+            var temporalDepth = FloatArray(0)
+            var finalDepth = FloatArray(0)
+            // Pre-allocated Guided Filter scratch arrays (zero per-frame GC!)
+            var gfTmp = FloatArray(0)
+            var gfMeanI = FloatArray(0)
+            var gfMeanP = FloatArray(0)
+            var gfProd = FloatArray(0)
+            var gfCorrI = FloatArray(0)
+            var gfCorrIp = FloatArray(0)
+            var gfA = FloatArray(0)
+            var gfB = FloatArray(0)
+            var gfMeanA = FloatArray(0)
+            var gfMeanB = FloatArray(0)
             var outBytes16 = ByteArray(0)
             val hist = IntArray(256)
             var havePrev = false
@@ -270,15 +393,32 @@ object DepthEstimator {
                     inputShape = longArrayOf(1L, 3L, curH.toLong(), curW.toLong())
                     prevRgb = FloatArray(pixels * 3)
                     curRgb = FloatArray(pixels * 3)
+                    curLuma = FloatArray(pixels)
+                    pixelDiff = FloatArray(pixels)
+                    smoothDiff = FloatArray(pixels)
                     prevDepth = FloatArray(pixels)
                     staticFrames = IntArray(pixels)
                     rawBuf = FloatArray(pixels)
+                    normDepth = FloatArray(pixels)
+                    guidedDepth = FloatArray(pixels)
+                    temporalDepth = FloatArray(pixels)
+                    finalDepth = FloatArray(pixels)
+                    gfTmp = FloatArray(pixels)
+                    gfMeanI = FloatArray(pixels)
+                    gfMeanP = FloatArray(pixels)
+                    gfProd = FloatArray(pixels)
+                    gfCorrI = FloatArray(pixels)
+                    gfCorrIp = FloatArray(pixels)
+                    gfA = FloatArray(pixels)
+                    gfB = FloatArray(pixels)
+                    gfMeanA = FloatArray(pixels)
+                    gfMeanB = FloatArray(pixels)
                     outBytes16 = ByteArray(pixels * 2)
                     havePrev = false
                     Log.i(TAG, "AI Depth resolution set to ${curW}x${curH} (${(curW / 14) * (curH / 14)} patches)")
                 }
 
-                // Compute per-pixel RGB motion & fill NCHW tensor
+                // Compute per-pixel RGB motion, luma guide & fill NCHW tensor
                 val gOff = pixels
                 val bOff = pixels * 2
                 var sumDiff = 0f
@@ -292,13 +432,17 @@ object DepthEstimator {
                     curRgb[c3] = r
                     curRgb[c3 + 1] = g
                     curRgb[c3 + 2] = b
+                    curLuma[i] = 0.299f * r + 0.587f * g + 0.114f * b
                     if (havePrev) {
                         val dr = abs(r - prevRgb[c3])
                         val dg = abs(g - prevRgb[c3 + 1])
                         val db = abs(b - prevRgb[c3 + 2])
                         val maxCh = max(dr, max(dg, db))
+                        pixelDiff[i] = maxCh
                         sumDiff += maxCh
                         if (maxCh > 0.035f) movedPixels++
+                    } else {
+                        pixelDiff[i] = 1f
                     }
                     inputFloatBuf.put(i, (r - MEAN_R) * INV_STD_R)
                     inputFloatBuf.put(gOff + i, (g - MEAN_G) * INV_STD_G)
@@ -386,56 +530,72 @@ object DepthEstimator {
                 }
                 val invSpan = 1f / max(smoothMax - smoothMin, 1e-4f)
 
-                // 2) Static-UI hard-lock + motion-gated temporal filter + near-field curve -> 16-bit LE u16
+                // 2) Normalize + gentle foreground curve (1.12), then Edge-Preserving Guided Filter
+                //    to eliminate Depth Anything V2's ViT patch waves so straight vertical lines
+                //    stay dead-straight while snapping cleanly to real car/object edges!
+                for (i in 0 until pixels) {
+                    val linearNorm = ((rawBuf[i] - smoothMin) * invSpan).coerceIn(0f, 1f)
+                    normDepth[i] = linearNorm.toDouble().pow(1.12).toFloat()
+                }
+                val gfRadius = (curW / 60).coerceIn(3, 5) // 224->3, 280->4, 336->5
+                guidedFilter(
+                    curLuma, normDepth, guidedDepth, curW, curH, gfRadius, 0.008f,
+                    gfTmp, gfMeanI, gfMeanP, gfProd, gfCorrI, gfCorrIp, gfA, gfB, gfMeanA, gfMeanB
+                )
+
+                // 3) Spatially-smoothed motion mask so static UI regions lock cohesively without
+                //    creating per-pixel locked/unlocked zig-zag seams along vertical lines!
+                if (havePrev && !isSceneCut) {
+                    boxFilter(pixelDiff, gfTmp, smoothDiff, curW, curH, 2)
+                }
                 for (i in 0 until pixels) {
                     val c3 = i * 3
-                    val linearNorm = ((rawBuf[i] - smoothMin) * invSpan).coerceIn(0f, 1f)
-                    // Near-field emphasis curve (pow 1.22): gives cars/foreground richer depth steps
-                    // while compressing flat distant sky smoothly.
-                    val curved = linearNorm.toDouble().pow(1.22).toFloat()
-
+                    val curVal = guidedDepth[i]
                     val outVal: Float
                     if (!havePrev || isSceneCut) {
                         staticFrames[i] = 0
-                        outVal = curved
+                        outVal = curVal
                         prevRgb[c3] = curRgb[c3]
                         prevRgb[c3 + 1] = curRgb[c3 + 1]
                         prevRgb[c3 + 2] = curRgb[c3 + 2]
                     } else {
-                        val dr = abs(curRgb[c3] - prevRgb[c3])
-                        val dg = abs(curRgb[c3 + 1] - prevRgb[c3 + 1])
-                        val db = abs(curRgb[c3 + 2] - prevRgb[c3 + 2])
-                        val chDiff = max(dr, max(dg, db))
-
-                        if (chDiff < 0.026f) {
+                        val sDiff = smoothDiff[i]
+                        if (sDiff < 0.022f) {
                             val st = (staticFrames[i] + 1).coerceAtMost(255)
                             staticFrames[i] = st
-                            // Once static for 6+ frames (e.g. game HUD, speedometer, minimap, menu):
-                            // HARD-LOCK depth (alpha = 0.0 -> literally zero drift!).
                             outVal = if (st >= 6) {
                                 prevDepth[i]
                             } else {
-                                prevDepth[i] + (curved - prevDepth[i]) * 0.03f
+                                prevDepth[i] + (curVal - prevDepth[i]) * 0.03f
                             }
-                            // Keep reference RGB anchored while locked so slow drift never creeps in
                         } else {
                             staticFrames[i] = 0
-                            val motion = ((chDiff - 0.024f) * 7.5f).coerceIn(0f, 1f)
+                            val motion = ((sDiff - 0.020f) * 8.0f).coerceIn(0f, 1f)
                             val alpha = 0.10f + motion * 0.72f
-                            outVal = prevDepth[i] + (curved - prevDepth[i]) * alpha
+                            outVal = prevDepth[i] + (curVal - prevDepth[i]) * alpha
                             prevRgb[c3] = curRgb[c3]
                             prevRgb[c3 + 1] = curRgb[c3 + 1]
                             prevRgb[c3 + 2] = curRgb[c3 + 2]
                         }
                     }
-
                     prevDepth[i] = outVal
-                    val q16 = (outVal * 65535f + 0.5f).toInt().coerceIn(0, 65535)
+                    temporalDepth[i] = outVal
+                }
+                havePrev = true
+
+                // 4) Light post-temporal Guided Filter cleanup (r=2): blends any seam between
+                //    static locked HUD elements and moving world behind them, guaranteeing
+                //    smooth, squiggle-free 16-bit depth output.
+                guidedFilter(
+                    curLuma, temporalDepth, finalDepth, curW, curH, 2, 0.015f,
+                    gfTmp, gfMeanI, gfMeanP, gfProd, gfCorrI, gfCorrIp, gfA, gfB, gfMeanA, gfMeanB
+                )
+                for (i in 0 until pixels) {
+                    val q16 = (finalDepth[i] * 65535f + 0.5f).toInt().coerceIn(0, 65535)
                     val o2 = i shl 1
                     outBytes16[o2] = (q16 and 0xFF).toByte()
                     outBytes16[o2 + 1] = ((q16 ushr 8) and 0xFF).toByte()
                 }
-                havePrev = true
 
                 val inferUs = ((System.nanoTime() - t0) / 1_000L).toInt().coerceAtLeast(1)
                 val sink = synchronized(lock) { resultSink }

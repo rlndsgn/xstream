@@ -1,12 +1,12 @@
 #version 450
 
 // Single-pass Zero-Copy Vulkan Watertight Stereo Parallax Occlusion Mapping (Stereo POM)
-// with 1440p Video-Guided Joint Bilateral Upsampling (JBU) + Subtle Foreground Micro-Relief.
+// driven by a 16-bit Guided-Filtered AI depth heightfield (zero wavy lines, zero shear).
 //
 // Modes (pc.mode):
 //   0 = 2D passthrough (direct 1:1 1440p sample)
 //   1 = Native Side-by-Side (SBS) 3D (left eye = [0..0.5], right eye = [0.5..1.0])
-//   2 = AI Stereo 3D (16-bit depth heightfield + 1440p edge-guided JBU + 24-step watertight POM)
+//   2 = AI Stereo 3D (16-bit guided depth + 24-step watertight POM + 3 binary refinement steps)
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
@@ -38,36 +38,18 @@ vec4 finalize_color(vec3 rgb) {
     return vec4(out_rgb, 1.0);
 }
 
-float luma(vec3 rgb) {
-    return dot(rgb, vec3(0.299, 0.587, 0.114));
-}
-
-// 1440p Video-Guided Joint Bilateral Upsampling (JBU) of the 16-bit AI depth map.
-// Snaps depth boundaries cleanly to razor-sharp 1440p car silhouettes (spoilers, mirrors, rims)
-// without blurring fine details into pillows!
-float sample_jbu_height(vec2 uv) {
+// Gentle sub-texel 5-tap smooth on the 16-bit guided-filtered depth map.
+// Eliminates bilinear diamond kinks so straight vertical lines stay dead-straight
+// while preserving crisp 280p/336p object boundaries.
+float sample_depth_smooth(vec2 uv) {
     vec2 c = clamp(uv, vec2(0.001), vec2(0.999));
-    vec3 center_rgb = texture(u_video, c).rgb;
-    float d_sum = texture(u_depth, c).r;
-    float w_sum = 1.0;
-
-    vec2 step_uv = vec2(pc.inv_w, pc.inv_h);
-    vec2 offs[4] = vec2[4](
-        vec2( step_uv.x, 0.0),
-        vec2(-step_uv.x, 0.0),
-        vec2(0.0,  step_uv.y),
-        vec2(0.0, -step_uv.y)
-    );
-    for (int i = 0; i < 4; ++i) {
-        vec2 suv = clamp(c + offs[i], vec2(0.001), vec2(0.999));
-        vec3 srgb = texture(u_video, suv).rgb;
-        vec3 dc = srgb - center_rgb;
-        // Tight color-distance Gaussian: drops rapidly across high-contrast object borders
-        float w = exp(-dot(dc, dc) * 44.0) * 0.55;
-        d_sum += texture(u_depth, suv).r * w;
-        w_sum += w;
-    }
-    return d_sum / w_sum;
+    vec2 d = vec2(pc.inv_w, pc.inv_h) * 0.60;
+    float s = texture(u_depth, c).r * 0.50;
+    s += texture(u_depth, clamp(c + vec2( d.x, 0.0), vec2(0.001), vec2(0.999))).r * 0.125;
+    s += texture(u_depth, clamp(c + vec2(-d.x, 0.0), vec2(0.001), vec2(0.999))).r * 0.125;
+    s += texture(u_depth, clamp(c + vec2(0.0,  d.y), vec2(0.001), vec2(0.999))).r * 0.125;
+    s += texture(u_depth, clamp(c + vec2(0.0, -d.y), vec2(0.001), vec2(0.999))).r * 0.125;
+    return s;
 }
 
 void main() {
@@ -85,15 +67,16 @@ void main() {
         return;
     }
 
-    // Mode 2: Watertight 24-step Front-to-Back Stereo POM with 1440p JBU edge refinement
-    // and subtle foreground micro-relief for smaller car/object details.
+    // Mode 2: Pure Watertight 24-step Front-to-Back Stereo POM + 3 binary-search refinement
+    // steps (1/192 effective depth precision). Zero post-POM luma warping or color-cutoff
+    // jitter so straight vertical lines stay razor-straight!
     float edge_fade = smoothstep(0.0, 0.04, v_uv.x) * smoothstep(0.0, 0.04, 1.0 - v_uv.x);
     float max_shift = pc.strength * edge_fade;
 
     const int STEPS = 24;
     float z_prev = 1.0;
     float x_prev = v_uv.x + pc.eye_sign * (z_prev - pc.convergence) * max_shift;
-    float h_prev = texture(u_depth, clamp(vec2(x_prev, v_uv.y), vec2(0.001), vec2(0.999))).r;
+    float h_prev = sample_depth_smooth(vec2(x_prev, v_uv.y));
     float hit_x = x_prev;
     bool hit = (h_prev >= z_prev);
 
@@ -101,13 +84,24 @@ void main() {
         for (int i = 1; i <= STEPS; ++i) {
             float z_cur = 1.0 - (float(i) / float(STEPS));
             float x_cur = v_uv.x + pc.eye_sign * (z_cur - pc.convergence) * max_shift;
-            float h_cur = texture(u_depth, clamp(vec2(x_cur, v_uv.y), vec2(0.001), vec2(0.999))).r;
+            float h_cur = sample_depth_smooth(vec2(x_cur, v_uv.y));
 
             if (h_cur >= z_cur) {
-                float diff_prev = z_prev - h_prev;
-                float diff_cur  = z_cur  - h_cur;
-                float frac = clamp(diff_prev / max(diff_prev - diff_cur, 1e-5), 0.0, 1.0);
-                hit_x = mix(x_prev, x_cur, frac);
+                // 3-step binary search inside [z_cur, z_prev] for exact 1/192 intersection
+                float z_hi = z_prev;
+                float z_lo = z_cur;
+                for (int b = 0; b < 3; ++b) {
+                    float z_mid = 0.5 * (z_hi + z_lo);
+                    float x_mid = v_uv.x + pc.eye_sign * (z_mid - pc.convergence) * max_shift;
+                    float h_mid = sample_depth_smooth(vec2(x_mid, v_uv.y));
+                    if (h_mid >= z_mid) {
+                        z_lo = z_mid;
+                    } else {
+                        z_hi = z_mid;
+                    }
+                }
+                float z_hit = 0.5 * (z_hi + z_lo);
+                hit_x = v_uv.x + pc.eye_sign * (z_hit - pc.convergence) * max_shift;
                 hit = true;
                 break;
             }
@@ -120,28 +114,6 @@ void main() {
         hit_x = x_prev;
     }
 
-    // Refine the hit location with 1440p video-guided JBU so fine car contours snap cleanly
-    // to full-resolution edges, plus subtle foreground local micro-relief (body lines, grilles, rims).
-    vec2 hit_uv = clamp(vec2(hit_x, v_uv.y), vec2(0.001), vec2(0.999));
-    float refined_h = sample_jbu_height(hit_uv);
-
-    // Subtle 1440p micro-relief on foreground objects only (zero noise in sky or distant road)
-    float fg_mask = smoothstep(0.42, 0.86, refined_h);
-    vec2 px2 = vec2(2.0 / 2560.0, 2.0 / 1440.0);
-    float lc = luma(texture(u_video, hit_uv).rgb);
-    float l_avg = 0.25 * (
-        luma(texture(u_video, clamp(hit_uv + vec2( px2.x, 0.0), vec2(0.001), vec2(0.999))).rgb) +
-        luma(texture(u_video, clamp(hit_uv + vec2(-px2.x, 0.0), vec2(0.001), vec2(0.999))).rgb) +
-        luma(texture(u_video, clamp(hit_uv + vec2(0.0,  px2.y), vec2(0.001), vec2(0.999))).rgb) +
-        luma(texture(u_video, clamp(hit_uv + vec2(0.0, -px2.y), vec2(0.001), vec2(0.999))).rgb)
-    );
-    float micro_relief = clamp((lc - l_avg) * 0.10, -0.020, 0.020) * fg_mask;
-    float final_h = clamp(refined_h + micro_relief, 0.0, 1.0);
-
-    // Blend smoothly between watertight POM hit and JBU+micro-relief refined coordinate
-    float refined_x = v_uv.x + pc.eye_sign * (final_h - pc.convergence) * max_shift;
-    float out_x = mix(hit_x, refined_x, 0.45);
-
-    vec2 final_uv = clamp(vec2(out_x, v_uv.y), vec2(0.001), vec2(0.999));
+    vec2 final_uv = clamp(vec2(hit_x, v_uv.y), vec2(0.001), vec2(0.999));
     out_color = finalize_color(texture(u_video, final_uv).rgb);
 }
