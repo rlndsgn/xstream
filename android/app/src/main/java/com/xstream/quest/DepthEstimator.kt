@@ -161,7 +161,8 @@ object DepthEstimator {
                 env.createSession(modelFile.absolutePath, opts)
             }
 
-            val inputName = session.inputNames.firstOrNull() ?: "pixel_values"
+            val ortSession = session ?: return
+            val inputName = ortSession.inputNames.firstOrNull() ?: "pixel_values"
             val pixels = INPUT_W * INPUT_H
             val inputByteBuf = ByteBuffer.allocateDirect(3 * pixels * 4).order(ByteOrder.nativeOrder())
             val inputFloatBuf: FloatBuffer = inputByteBuf.asFloatBuffer()
@@ -175,8 +176,10 @@ object DepthEstimator {
             var smoothMax = 1f
 
             while (true) {
-                var frameW: Int
-                var frameH: Int
+                var frameW = 0
+                var frameH = 0
+                var stopNow = false
+                var gotFrame = false
                 synchronized(lock) {
                     while (enabled && !hasNewFrame) {
                         try {
@@ -185,17 +188,23 @@ object DepthEstimator {
                             break
                         }
                     }
-                    if (!enabled) break
-                    val src = pendingRgba
-                    if (src == null || src.size < pixels * 4) {
-                        hasNewFrame = false
-                        continue
+                    if (!enabled) {
+                        stopNow = true
+                    } else {
+                        val src = pendingRgba
+                        if (src == null || src.size < pixels * 4) {
+                            hasNewFrame = false
+                        } else {
+                            System.arraycopy(src, 0, localRgba, 0, pixels * 4)
+                            frameW = pendingW
+                            frameH = pendingH
+                            hasNewFrame = false
+                            gotFrame = true
+                        }
                     }
-                    System.arraycopy(src, 0, localRgba, 0, pixels * 4)
-                    frameW = pendingW
-                    frameH = pendingH
-                    hasNewFrame = false
                 }
+                if (stopNow) break
+                if (!gotFrame) continue
 
                 if (frameW != INPUT_W || frameH != INPUT_H) {
                     continue
@@ -219,7 +228,7 @@ object DepthEstimator {
 
                 var rawDepth: FloatArray? = null
                 OnnxTensor.createTensor(env, inputFloatBuf, inputShape).use { tensor ->
-                    session.run(Collections.singletonMap(inputName, tensor)).use { results ->
+                    ortSession.run(Collections.singletonMap(inputName, tensor)).use { results ->
                         val outVal = results[0] as? OnnxTensor
                         if (outVal != null) {
                             val fb = outVal.floatBuffer
