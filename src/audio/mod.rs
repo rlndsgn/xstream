@@ -169,12 +169,25 @@ impl RtAudioPuller {
         self.callbacks_since_first_prime = self.callbacks_since_first_prime.saturating_add(1);
 
         // Shed excess latency if audio drifted above max_queued (keep aligned to stereo pairs!).
+        // Capture the first 32 stereo frames (0.67 ms) of the discarded head into a stack buffer
+        // so we can linearly crossfade into the post-trim audio with zero clicks and zero allocs.
+        let mut trim_fade_buf = [0.0f32; 64];
+        let mut trim_fade_len = 0usize;
         if available > max_queued {
             let mut to_discard = available.saturating_sub(target_trim);
             to_discard &= !1usize; // preserve L/R channel alignment
             if to_discard > 0
                 && let Ok(chunk) = self.consumer.read_chunk(to_discard)
             {
+                let (a, b) = chunk.as_slices();
+                let take_a = a.len().min(trim_fade_buf.len());
+                trim_fade_buf[..take_a].copy_from_slice(&a[..take_a]);
+                let rem = trim_fade_buf.len() - take_a;
+                let take_b = b.len().min(rem);
+                if take_b > 0 {
+                    trim_fade_buf[take_a..take_a + take_b].copy_from_slice(&b[..take_b]);
+                }
+                trim_fade_len = (take_a + take_b) & !1usize;
                 chunk.commit_all();
                 self.counters.drift_trims.fetch_add(1, Ordering::Relaxed);
             }
@@ -200,6 +213,18 @@ impl RtAudioPuller {
                     chunk.commit_all();
                 }
                 Err(_) => break,
+            }
+        }
+
+        if trim_fade_len >= 2 {
+            let cf_floats = written.min(trim_fade_len) & !1usize;
+            let cf_frames = cf_floats / 2;
+            for f in 0..cf_frames {
+                let alpha = (f + 1) as f32 / (cf_frames + 1) as f32;
+                let inv = 1.0 - alpha;
+                let idx = f * 2;
+                out[idx] = trim_fade_buf[idx] * inv + out[idx] * alpha;
+                out[idx + 1] = trim_fade_buf[idx + 1] * inv + out[idx + 1] * alpha;
             }
         }
 
@@ -588,9 +613,17 @@ impl AudioEngine {
     }
 
     /// Starts the decoupled Opus decoder thread and opens the lowest-latency OS audio backend.
+    /// On Linux with PipeWire, `sdl.audio()` is initialized LAZILY only if native PipeWire fails
+    /// (avoids spawning an unused 2nd PipeWire client + `SDLPwHotplug` thread).
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
-    pub fn start(sdl_audio: &sdl2::AudioSubsystem, audio_gain: f32) -> Result<Self> {
-        Self::start_with_opener(audio_gain, |puller| Self::open_output(sdl_audio, puller))
+    pub fn start(
+        sdl: &sdl2::Sdl,
+        sdl_audio_slot: &mut Option<sdl2::AudioSubsystem>,
+        audio_gain: f32,
+    ) -> Result<Self> {
+        Self::start_with_opener(audio_gain, |puller| {
+            Self::open_output(sdl, sdl_audio_slot, puller)
+        })
     }
 
     fn start_with_opener<F>(audio_gain: f32, open_fn: F) -> Result<Self>
@@ -635,39 +668,44 @@ impl AudioEngine {
                         break;
                     }
 
-                    // Conceal up to 2 lost consecutive Opus frames: use libopus LBRR in-band FEC
-                    // from `pkt` for the immediately preceding lost frame (falls back to PLC if no LBRR).
+                    // Drop duplicate or late/reordered packets behind `last_seq` so a single Wi-Fi
+                    // reorder never rewinds `last_seq` and double-decodes +40ms of stale PCM!
+                    // Otherwise conceal up to 2 lost consecutive Opus frames via LBRR FEC / PLC.
                     if let Some(prev) = last_seq {
-                        let gap = pkt.seq.wrapping_sub(prev);
-                        if gap > 1 && gap <= 4 {
-                            let missing = usize::from(gap - 1).min(2);
-                            for idx in 0..missing {
-                                let is_last_missing = idx + 1 == missing;
-                                let recovered = if is_last_missing && !pkt.payload.is_empty() {
-                                    decoder
-                                        .decode_fec_float(
-                                            &pkt.payload,
-                                            last_frame_samples_per_ch,
-                                            &mut pcm_buf,
-                                        )
-                                        .or_else(|_| {
-                                            decoder.decode_plc_float(
+                        match classify_opus_seq_gap(prev, pkt.seq) {
+                            OpusSeqAction::DropLateOrDup => {
+                                continue;
+                            }
+                            OpusSeqAction::ConcealMissing(missing) => {
+                                for idx in 0..missing {
+                                    let is_last_missing = idx + 1 == missing;
+                                    let recovered = if is_last_missing && !pkt.payload.is_empty() {
+                                        decoder
+                                            .decode_fec_float(
+                                                &pkt.payload,
                                                 last_frame_samples_per_ch,
                                                 &mut pcm_buf,
                                             )
-                                        })
-                                } else {
-                                    decoder.decode_plc_float(
-                                        last_frame_samples_per_ch,
-                                        &mut pcm_buf,
-                                    )
-                                };
-                                if let Ok(n) = recovered {
-                                    apply_audio_gain_and_limiter(&mut pcm_buf[..n], gain);
-                                    push_ring_samples(&mut producer, &pcm_buf[..n]);
-                                    dec_counters.plc_frames.fetch_add(1, Ordering::Relaxed);
+                                            .or_else(|_| {
+                                                decoder.decode_plc_float(
+                                                    last_frame_samples_per_ch,
+                                                    &mut pcm_buf,
+                                                )
+                                            })
+                                    } else {
+                                        decoder.decode_plc_float(
+                                            last_frame_samples_per_ch,
+                                            &mut pcm_buf,
+                                        )
+                                    };
+                                    if let Ok(n) = recovered {
+                                        apply_audio_gain_and_limiter(&mut pcm_buf[..n], gain);
+                                        push_ring_samples(&mut producer, &pcm_buf[..n]);
+                                        dec_counters.plc_frames.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                             }
+                            OpusSeqAction::InOrder | OpusSeqAction::ResetJump => {}
                         }
                     }
                     last_seq = Some(pkt.seq);
@@ -701,7 +739,8 @@ impl AudioEngine {
 
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn open_output(
-        sdl_audio: &sdl2::AudioSubsystem,
+        sdl: &sdl2::Sdl,
+        sdl_audio_slot: &mut Option<sdl2::AudioSubsystem>,
         puller: RtAudioPuller,
     ) -> Result<(AudioOutputBackend, &'static str)> {
         #[cfg(all(target_os = "linux", xb_has_pipewire))]
@@ -717,14 +756,30 @@ impl AudioEngine {
                 }
                 Err((recovered_puller, e)) => {
                     warn!("Native PipeWire audio unavailable ({e}); falling back to SDL2 audio");
-                    return Self::open_sdl_output(sdl_audio, recovered_puller);
+                    let subsys = if let Some(existing) = sdl_audio_slot.as_ref() {
+                        existing
+                    } else {
+                        let created = sdl
+                            .audio()
+                            .map_err(|se| anyhow!("SDL2 audio subsystem init failed: {se}"))?;
+                        sdl_audio_slot.insert(created)
+                    };
+                    return Self::open_sdl_output(subsys, recovered_puller);
                 }
             }
         }
 
         #[cfg(not(all(target_os = "linux", xb_has_pipewire)))]
         {
-            Self::open_sdl_output(sdl_audio, puller)
+            let subsys = if let Some(existing) = sdl_audio_slot.as_ref() {
+                existing
+            } else {
+                let created = sdl
+                    .audio()
+                    .map_err(|se| anyhow!("SDL2 audio subsystem init failed: {se}"))?;
+                sdl_audio_slot.insert(created)
+            };
+            Self::open_sdl_output(subsys, puller)
         }
     }
 
@@ -762,8 +817,8 @@ impl AudioEngine {
         if sound == UiSound::Move && queued > ms_to_stereo_floats(65) {
             return;
         }
-        let samples = synthesize_ui_sound(sound);
-        push_ring_samples(&mut prod, &samples);
+        let samples = cached_ui_sound(sound);
+        push_ring_samples(&mut prod, samples);
     }
 
     /// Returns a non-blocking sender for the `str0m` network thread.
@@ -978,9 +1033,96 @@ pub fn synthesize_ui_sound(sound: UiSound) -> Vec<f32> {
     out
 }
 
+fn cached_ui_sound(sound: UiSound) -> &'static [f32] {
+    static CACHE: std::sync::OnceLock<[Vec<f32>; 5]> = std::sync::OnceLock::new();
+    let table = CACHE.get_or_init(|| {
+        [
+            synthesize_ui_sound(UiSound::Move),
+            synthesize_ui_sound(UiSound::Tab),
+            synthesize_ui_sound(UiSound::Confirm),
+            synthesize_ui_sound(UiSound::Back),
+            synthesize_ui_sound(UiSound::Blocked),
+        ]
+    });
+    let idx = match sound {
+        UiSound::Move => 0,
+        UiSound::Tab => 1,
+        UiSound::Confirm => 2,
+        UiSound::Back => 3,
+        UiSound::Blocked => 4,
+    };
+    &table[idx]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpusSeqAction {
+    InOrder,
+    DropLateOrDup,
+    ConcealMissing(usize),
+    ResetJump,
+}
+
+fn classify_opus_seq_gap(prev: u16, curr: u16) -> OpusSeqAction {
+    let gap = curr.wrapping_sub(prev);
+    if gap == 0 || gap >= 32_768 {
+        OpusSeqAction::DropLateOrDup
+    } else if gap == 1 {
+        OpusSeqAction::InOrder
+    } else if gap <= 4 {
+        OpusSeqAction::ConcealMissing(usize::from(gap - 1).min(2))
+    } else {
+        OpusSeqAction::ResetJump
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opus_seq_classifier_drops_late_and_duplicate_packets_across_wrap() {
+        assert_eq!(classify_opus_seq_gap(100, 101), OpusSeqAction::InOrder);
+        assert_eq!(classify_opus_seq_gap(0xFFFF, 0x0000), OpusSeqAction::InOrder);
+        assert_eq!(classify_opus_seq_gap(100, 100), OpusSeqAction::DropLateOrDup);
+        assert_eq!(classify_opus_seq_gap(101, 100), OpusSeqAction::DropLateOrDup);
+        assert_eq!(classify_opus_seq_gap(0x0000, 0xFFFF), OpusSeqAction::DropLateOrDup);
+        assert_eq!(
+            classify_opus_seq_gap(100, 102),
+            OpusSeqAction::ConcealMissing(1)
+        );
+        assert_eq!(
+            classify_opus_seq_gap(0xFFFF, 0x0002),
+            OpusSeqAction::ConcealMissing(2)
+        );
+        assert_eq!(classify_opus_seq_gap(100, 110), OpusSeqAction::ResetJump);
+    }
+
+    #[test]
+    fn drift_trim_crossfades_smoothly_without_step_discontinuity() {
+        let (mut prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_FLOATS);
+        let (_ui_prod, ui_cons) = RingBuffer::<f32>::new(UI_SFX_RING_FLOATS);
+        let counters = Arc::new(AudioCounters::default());
+        let mut puller = RtAudioPuller {
+            consumer: cons,
+            ui_consumer: ui_cons,
+            counters: Arc::clone(&counters),
+            primed: true,
+            callbacks_since_first_prime: WARMUP_CALLBACKS + 1,
+        };
+
+        // First 60 ms at -0.5, next 60 ms at +0.5 -> triggers drift trim (> 85 ms)
+        let half = (OPUS_SAMPLE_RATE as usize * OPUS_CHANNELS * 60) / 1000;
+        let mut samples = vec![-0.5f32; half];
+        samples.extend(std::iter::repeat_n(0.5f32, half));
+        push_ring_samples(&mut prod, &samples);
+
+        let mut out = vec![0.0f32; AUDIO_QUANTUM_FRAMES as usize * OPUS_CHANNELS];
+        puller.pull_interleaved_f32(&mut out);
+        assert_eq!(counters.drift_trims.load(Ordering::Relaxed), 1);
+        // First sample must start near -0.5 and smoothly ramp up toward +0.5 (no hard -0.5 -> +0.5 jump!)
+        assert!(out[0] < -0.4, "expected smooth start from old audio, got {}", out[0]);
+        assert!((out[64] - 0.5).abs() < 1e-5, "expected steady new audio after crossfade");
+    }
 
     #[test]
     fn rt_puller_streams_and_trims_excess_latency() {

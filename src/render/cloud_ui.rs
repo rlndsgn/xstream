@@ -405,7 +405,7 @@ struct ArtManager {
     rt_handle: Option<tokio::runtime::Handle>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
-    wake_fn: Option<fn()>,
+    wake_fn: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Drop for ArtManager {
@@ -421,7 +421,7 @@ impl Drop for ArtManager {
 }
 
 impl ArtManager {
-    fn new(wake_fn: Option<fn()>) -> Self {
+    fn new(wake_fn: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         let cache_dir = default_art_cache_dir().unwrap_or_else(|_| PathBuf::from(".xstream_art"));
         let client = Arc::new(
             XCloudCatalogClient::new().expect("XCloudCatalogClient HTTP builder should succeed"),
@@ -502,7 +502,7 @@ impl ArtManager {
         }
         let client = Arc::clone(&self.client);
         let tx = self.meta_tx.clone();
-        let wake_fn = self.wake_fn;
+        let wake_fn = self.wake_fn.clone();
         rt_handle.spawn(async move {
             if let Ok(map) = client.hydrate_products(&needed, &market, &locale).await
                 && !map.is_empty()
@@ -531,7 +531,7 @@ impl ArtManager {
         let client = Arc::clone(&self.client);
         let sem = Arc::clone(&self.sem);
         let tx = self.tx.clone();
-        let wake_fn = self.wake_fn;
+        let wake_fn = self.wake_fn.clone();
 
         rt_handle.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
@@ -1065,6 +1065,9 @@ pub struct CloudUi {
     /// Alphabetically sorted lists for the `Your Games` and `All Games` grids (A-Z rail).
     your_games_alpha: Vec<CloudGame>,
     all_games_alpha: Vec<CloudGame>,
+    /// Cached filtered/sorted indices into the active grid slice (`your_games_alpha` or `all_games_alpha`),
+    /// rebuilt ONLY when tab/search/filter/sort/metadata changes (eliminates 60 fps deep clones!).
+    filtered_grid_indices: Vec<usize>,
     sel_row: usize,
     sel_col_per_row: Vec<usize>,
     scroll_col_per_row: Vec<usize>,
@@ -1113,7 +1116,7 @@ impl CloudUi {
         can_back_to_boot: bool,
         controller: ControllerFamily,
         initial_win_size: (u32, u32),
-        wake_fn: Option<fn()>,
+        wake_fn: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let mut rows = Vec::new();
         if !catalog.playable_now.is_empty() {
@@ -1189,6 +1192,7 @@ impl CloudUi {
             rows,
             your_games_alpha,
             all_games_alpha,
+            filtered_grid_indices: Vec::new(),
             sel_row: 0,
             sel_col_per_row: vec![0; row_count],
             scroll_col_per_row: vec![0; row_count],
@@ -1226,6 +1230,7 @@ impl CloudUi {
             pending_feedback: Vec::with_capacity(8),
             animating: false,
         };
+        ui.rebuild_filtered_grid_indices();
         ui.prefetch_visible_art();
         ui
     }
@@ -1328,7 +1333,7 @@ impl CloudUi {
                 Some((cx, cards_y_content, l.card_w as f32, l.card_h as f32))
             }
             CloudTab::YourGames | CloudTab::AllGames => {
-                let total = self.filtered_grid_games().len();
+                let total = self.filtered_grid_indices.len();
                 if total == 0 {
                     return None;
                 }
@@ -1433,6 +1438,7 @@ impl CloudUi {
                     }
                 }
             }
+            self.rebuild_filtered_grid_indices();
             self.prefetch_visible_art();
         }
 
@@ -1760,7 +1766,7 @@ impl CloudUi {
                 }
                 CloudTab::YourGames | CloudTab::AllGames => {
                     let cols = self.layout.grid_cols.max(1);
-                    let total = self.filtered_grid_games().len();
+                    let total = self.filtered_grid_indices.len();
                     if total == 0 {
                         if nav.up {
                             self.focus = FocusArea::SearchBar;
@@ -1837,6 +1843,7 @@ impl CloudUi {
             self.grid_scroll_y = 0.0;
             self.focus_ring_initialized = false;
             self.dirty = true;
+            self.rebuild_filtered_grid_indices();
             self.prefetch_visible_art();
         }
     }
@@ -1849,6 +1856,7 @@ impl CloudUi {
             self.grid_scroll_y = 0.0;
             self.focus_ring_initialized = false;
             self.dirty = true;
+            self.rebuild_filtered_grid_indices();
             self.prefetch_visible_art();
         }
     }
@@ -1867,6 +1875,7 @@ impl CloudUi {
             self.grid_scroll_y = 0.0;
             self.focus_ring_initialized = false;
             self.dirty = true;
+            self.rebuild_filtered_grid_indices();
             self.prefetch_visible_art();
         }
     }
@@ -1880,6 +1889,7 @@ impl CloudUi {
         self.grid_scroll_y = 0.0;
         self.focus_ring_initialized = false;
         self.dirty = true;
+        self.rebuild_filtered_grid_indices();
         self.prefetch_visible_art();
     }
 
@@ -1976,6 +1986,7 @@ impl CloudUi {
                 self.grid_scroll_row = 0;
                 self.grid_scroll_y = 0.0;
                 self.dirty = true;
+                self.rebuild_filtered_grid_indices();
                 self.prefetch_visible_art();
             }
         }
@@ -1988,6 +1999,7 @@ impl CloudUi {
             self.grid_scroll_row = 0;
             self.grid_scroll_y = 0.0;
             self.dirty = true;
+            self.rebuild_filtered_grid_indices();
             self.prefetch_visible_art();
             return true;
         }
@@ -2158,7 +2170,7 @@ impl CloudUi {
             }
             CloudTab::YourGames | CloudTab::AllGames => {
                 let cols = self.layout.grid_cols.max(1);
-                let total = self.filtered_grid_games().len();
+                let total = self.filtered_grid_indices.len();
                 let max_row = total.saturating_sub(1) / cols;
                 let max_scroll = max_row.saturating_sub(self.layout.visible_grid_rows().saturating_sub(1));
                 if delta_y < 0 && self.grid_scroll_row < max_scroll {
@@ -2174,12 +2186,11 @@ impl CloudUi {
     }
 
     fn jump_to_alpha_letter(&mut self, alpha_idx: usize) {
-        let target_idx = {
-            let games = self.filtered_grid_games();
-            games
-                .iter()
-                .position(|g| title_alpha_index(&g.title) == alpha_idx)
-        };
+        let base = self.grid_base();
+        let target_idx = self
+            .filtered_grid_indices
+            .iter()
+            .position(|&i| base.get(i).is_some_and(|g| title_alpha_index(&g.title) == alpha_idx));
         if let Some(idx) = target_idx {
             let cols = self.layout.grid_cols.max(1);
             self.set_search_active(false);
@@ -2216,6 +2227,7 @@ impl CloudUi {
         self.tab = tab;
         self.focus = FocusArea::Content;
         self.dirty = true;
+        self.rebuild_filtered_grid_indices();
         self.prefetch_visible_art();
     }
 
@@ -2233,73 +2245,89 @@ impl CloudUi {
         }
     }
 
-    fn filtered_grid_games(&self) -> Vec<&CloudGame> {
+    fn grid_base(&self) -> &[CloudGame] {
+        match self.tab {
+            CloudTab::YourGames => &self.your_games_alpha,
+            CloudTab::AllGames | CloudTab::Home => &self.all_games_alpha,
+        }
+    }
+
+    fn rebuild_filtered_grid_indices(&mut self) {
         let base: &[CloudGame] = match self.tab {
             CloudTab::YourGames => &self.your_games_alpha,
             CloudTab::AllGames | CloudTab::Home => &self.all_games_alpha,
         };
         let q = self.search_query.trim().to_ascii_lowercase();
         let cat_filter = self.category_filter.as_deref();
-        let mut out: Vec<&CloudGame> = base
-            .iter()
-            .filter(|g| {
-                if !q.is_empty()
-                    && !g.title.to_ascii_lowercase().contains(&q)
-                    && !g.publisher.to_ascii_lowercase().contains(&q)
-                    && !g.categories.iter().any(|c| c.to_ascii_lowercase().contains(&q))
-                {
-                    return false;
-                }
-                match self.access_filter {
-                    GridAccessFilter::All => {}
-                    GridAccessFilter::Owned => {
-                        if !g.is_owned {
-                            return false;
-                        }
-                    }
-                    GridAccessFilter::Free => {
-                        if !g.is_free_to_play {
-                            return false;
-                        }
-                    }
-                    GridAccessFilter::GamePass => {
-                        if !g.is_gamepass {
-                            return false;
-                        }
+        self.filtered_grid_indices.clear();
+        for (i, g) in base.iter().enumerate() {
+            if !q.is_empty()
+                && !g.title.to_ascii_lowercase().contains(&q)
+                && !g.publisher.to_ascii_lowercase().contains(&q)
+                && !g.categories.iter().any(|c| c.to_ascii_lowercase().contains(&q))
+            {
+                continue;
+            }
+            match self.access_filter {
+                GridAccessFilter::All => {}
+                GridAccessFilter::Owned => {
+                    if !g.is_owned {
+                        continue;
                     }
                 }
-                if let Some(target_cat) = cat_filter
-                    && !g.categories.iter().any(|c| c.eq_ignore_ascii_case(target_cat))
-                {
-                    return false;
+                GridAccessFilter::Free => {
+                    if !g.is_free_to_play {
+                        continue;
+                    }
                 }
-                true
-            })
-            .collect();
+                GridAccessFilter::GamePass => {
+                    if !g.is_gamepass {
+                        continue;
+                    }
+                }
+            }
+            if let Some(target_cat) = cat_filter
+                && !g.categories.iter().any(|c| c.eq_ignore_ascii_case(target_cat))
+            {
+                continue;
+            }
+            self.filtered_grid_indices.push(i);
+        }
 
         match self.sort_order {
             GridSortOrder::AZ => {} // base slices are already sorted A->Z
             GridSortOrder::ZA => {
-                out.reverse();
+                self.filtered_grid_indices.reverse();
             }
             GridSortOrder::Newest => {
-                out.sort_by(|a, b| match (&b.release_date, &a.release_date) {
-                    (Some(db), Some(da)) => db.cmp(da).then_with(|| sort_key_title(&a.title).cmp(&sort_key_title(&b.title))),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => sort_key_title(&a.title).cmp(&sort_key_title(&b.title)),
+                self.filtered_grid_indices.sort_by(|&ia, &ib| {
+                    let a = &base[ia];
+                    let b = &base[ib];
+                    match (&b.release_date, &a.release_date) {
+                        (Some(db), Some(da)) => db
+                            .cmp(da)
+                            .then_with(|| sort_key_title(&a.title).cmp(&sort_key_title(&b.title))),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => sort_key_title(&a.title).cmp(&sort_key_title(&b.title)),
+                    }
                 });
             }
             GridSortOrder::Oldest => {
-                out.sort_by(|a, b| match (&a.release_date, &b.release_date) {
-                    (Some(da), Some(db)) => da.cmp(db).then_with(|| sort_key_title(&a.title).cmp(&sort_key_title(&b.title))),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => sort_key_title(&a.title).cmp(&sort_key_title(&b.title)),
+                self.filtered_grid_indices.sort_by(|&ia, &ib| {
+                    let a = &base[ia];
+                    let b = &base[ib];
+                    match (&a.release_date, &b.release_date) {
+                        (Some(da), Some(db)) => da
+                            .cmp(db)
+                            .then_with(|| sort_key_title(&a.title).cmp(&sort_key_title(&b.title))),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => sort_key_title(&a.title).cmp(&sort_key_title(&b.title)),
+                    }
                 });
             }
         }
-        out
     }
 
     fn selected_game(&self) -> Option<CloudGame> {
@@ -2313,10 +2341,11 @@ impl CloudUi {
                 })
                 .cloned(),
             CloudTab::YourGames | CloudTab::AllGames => {
-                let list = self.filtered_grid_games();
-                list.get(self.grid_sel)
-                    .or_else(|| list.first())
-                    .copied()
+                let base = self.grid_base();
+                self.filtered_grid_indices
+                    .get(self.grid_sel)
+                    .or_else(|| self.filtered_grid_indices.first())
+                    .and_then(|&i| base.get(i))
                     .cloned()
             }
         }
@@ -2390,11 +2419,13 @@ impl CloudUi {
             CloudTab::YourGames | CloudTab::AllGames => {
                 let cols = self.layout.grid_cols.max(1);
                 let start_row = self.grid_scroll_row.saturating_sub(1);
+                let base = self.grid_base();
                 let visible: Vec<(String, Option<String>)> = self
-                    .filtered_grid_games()
-                    .into_iter()
+                    .filtered_grid_indices
+                    .iter()
                     .skip(start_row * cols)
                     .take(cols * 5)
+                    .filter_map(|&i| base.get(i))
                     .map(|g| (g.product_id.clone(), g.poster_url.clone()))
                     .collect();
                 let mut missing_meta = Vec::new();
@@ -2850,12 +2881,15 @@ impl CloudUi {
         if self.hero_cache_key == pid_key && self.hero_cache.len() == expected_len {
             return;
         }
-        let mut buf = self.bg_cache[..expected_len].to_vec();
+        // Reuse hero_cache allocation in-place (0 multi-MB heap alloc per card change!)
+        self.hero_cache.resize(expected_len, 0);
+        self.hero_cache.copy_from_slice(&self.bg_cache[..expected_len]);
+        let buf = &mut self.hero_cache;
         if let Some(art) = self.art.get(&format!("hero_{pid_key}")) {
-            blit_cover_rect(&mut buf, hw, hh, art);
+            blit_cover_rect(buf, hw, hh, art);
         } else {
             draw_radial_glow(
-                &mut buf,
+                buf,
                 hw,
                 hh,
                 hw as f32 * 0.74,
@@ -2884,11 +2918,11 @@ impl CloudUi {
             let v = (y - fade_start) as f32 / fade_span;
             let ease = v * v;
             let a = (ease * 255.0).round() as u8;
-            blend_rect(&mut buf, hw, hh, 0, y, hw as i32, 1, [16, 19, 24, a]);
+            blend_rect(buf, hw, hh, 0, y, hw as i32, 1, [16, 19, 24, a]);
         }
 
-        self.hero_cache = buf;
-        self.hero_cache_key = pid_key.to_string();
+        self.hero_cache_key.clear();
+        self.hero_cache_key.push_str(pid_key);
     }
 
     fn render_hero_banner(&mut self) {
@@ -3100,10 +3134,9 @@ impl CloudUi {
 
             let heading_y = row_top.round() as i32;
             let cards_y = heading_y + l.home_heading_gap;
-            let heading = self.rows[r_idx].heading.clone();
-            let games = self.rows[r_idx].games.clone();
             let sel_col = self.sel_col_per_row.get(r_idx).copied().unwrap_or(0);
             let col_scroll_px = self.home_col_scroll_x.get(r_idx).copied().unwrap_or(0.0);
+            let has_gamepass_sub = self.catalog.has_gamepass_sub;
 
             self.font.draw_clipped(
                 &mut self.rgba,
@@ -3111,7 +3144,7 @@ impl CloudUi {
                 bh,
                 l.margin_x,
                 heading_y,
-                &heading,
+                &self.rows[r_idx].heading,
                 heading_font,
                 FontWeight::Bold,
                 WHITE,
@@ -3119,14 +3152,29 @@ impl CloudUi {
                 l.home_view_bottom,
             );
 
-            for (col, game) in games.iter().enumerate() {
+            for (col, game) in self.rows[r_idx].games.iter().enumerate() {
                 let cx = (l.margin_x as f32 + (col as f32) * step_x - col_scroll_px).round() as i32;
                 if cx + (l.card_w as i32) < l.margin_x - 20 || cx > l.content_right + 12 {
                     continue;
                 }
                 let focused = self.focus == FocusArea::Content && r_idx == self.sel_row && col == sel_col;
                 let hovered = self.hover_target == Some(HitTarget::HomeCard { row: r_idx, col });
-                self.draw_game_card(cx, cards_y, game, focused, hovered, l.home_view_top, bh as i32);
+                draw_game_card_into(
+                    &mut self.rgba,
+                    &mut self.font,
+                    &self.art,
+                    l,
+                    bw,
+                    bh,
+                    has_gamepass_sub,
+                    cx,
+                    cards_y,
+                    game,
+                    focused,
+                    hovered,
+                    l.home_view_top,
+                    bh as i32,
+                );
 
                 if cards_y < l.home_view_bottom && (cards_y + l.card_h as i32) > l.home_view_top {
                     self.hit_rects.push(HitRect {
@@ -3188,7 +3236,7 @@ impl CloudUi {
         let l = self.layout;
         let bw = self.width;
         let bh = self.height;
-        let games: Vec<CloudGame> = self.filtered_grid_games().into_iter().cloned().collect();
+        let total_games = self.filtered_grid_indices.len();
 
         // Horizontally centered unified Search + Filter toolbar pair (scales cleanly on any width!)
         let active_filters = self.active_filter_count();
@@ -3474,13 +3522,19 @@ impl CloudUi {
         match self.sort_order {
             GridSortOrder::AZ | GridSortOrder::ZA => {
                 let mut present_letters = [false; 27];
-                for g in &games {
-                    present_letters[title_alpha_index(&g.title)] = true;
-                }
-                let active_letter = games
-                    .get(self.grid_sel)
-                    .or_else(|| games.first())
-                    .map(|g| title_alpha_index(&g.title));
+                let active_letter = {
+                    let base = self.grid_base();
+                    for &gi in &self.filtered_grid_indices {
+                        if let Some(g) = base.get(gi) {
+                            present_letters[title_alpha_index(&g.title)] = true;
+                        }
+                    }
+                    self.filtered_grid_indices
+                        .get(self.grid_sel)
+                        .or_else(|| self.filtered_grid_indices.first())
+                        .and_then(|&gi| base.get(gi))
+                        .map(|g| title_alpha_index(&g.title))
+                };
                 self.render_alpha_rail(
                     &present_letters,
                     active_letter,
@@ -3488,11 +3542,18 @@ impl CloudUi {
                 );
             }
             GridSortOrder::Newest | GridSortOrder::Oldest => {
-                if let Some(year) = games
-                    .get(self.grid_sel)
-                    .or_else(|| games.first())
-                    .and_then(|g| g.release_date.as_deref())
-                    .and_then(|d| d.get(..4))
+                let year_buf: Option<[u8; 4]> = {
+                    let base = self.grid_base();
+                    self.filtered_grid_indices
+                        .get(self.grid_sel)
+                        .or_else(|| self.filtered_grid_indices.first())
+                        .and_then(|&gi| base.get(gi))
+                        .and_then(|g| g.release_date.as_deref())
+                        .and_then(|d| d.as_bytes().get(..4))
+                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                };
+                if let Some(yb) = year_buf
+                    && let Ok(year) = std::str::from_utf8(&yb)
                 {
                     let pw = l.px(54.0).clamp(42.0, 56.0);
                     let ph = l.px(28.0).clamp(22.0, 30.0);
@@ -3514,7 +3575,7 @@ impl CloudUi {
             }
         }
 
-        if games.is_empty() {
+        if total_games == 0 {
             let empty_msg = if !self.search_query.is_empty() {
                 "No matching games found."
             } else if is_your_games {
@@ -3540,7 +3601,8 @@ impl CloudUi {
         let step_x = l.card_w as i32 + l.card_gap;
         let scroll_y = self.grid_scroll_y;
         let clip_top = l.grid_top - l.px(14.0).round() as i32;
-        let total_rows = games.len().div_ceil(cols);
+        let total_rows = total_games.div_ceil(cols);
+        let has_gamepass_sub = self.catalog.has_gamepass_sub;
 
         let first_vis_row = ((scroll_y - l.grid_row_stride) / l.grid_row_stride.max(1.0))
             .floor()
@@ -3551,6 +3613,10 @@ impl CloudUi {
             + 1)
             .min(total_rows);
 
+        let base: &[CloudGame] = match self.tab {
+            CloudTab::YourGames => &self.your_games_alpha,
+            CloudTab::AllGames | CloudTab::Home => &self.all_games_alpha,
+        };
         for r in first_vis_row..last_vis_row {
             let cy = (l.grid_top as f32 + (r as f32) * l.grid_row_stride - scroll_y).round() as i32;
             if (cy + l.card_h as i32) < clip_top || cy > bh as i32 {
@@ -3558,13 +3624,31 @@ impl CloudUi {
             }
             for c in 0..cols {
                 let idx = r * cols + c;
-                let Some(game) = games.get(idx) else {
+                let Some(&gi) = self.filtered_grid_indices.get(idx) else {
                     break;
+                };
+                let Some(game) = base.get(gi) else {
+                    continue;
                 };
                 let cx = l.margin_x + (c as i32) * step_x;
                 let focused = self.focus == FocusArea::Content && idx == self.grid_sel;
                 let hovered = self.hover_target == Some(HitTarget::GridCard { index: idx });
-                self.draw_game_card(cx, cy, game, focused, hovered, clip_top, bh as i32);
+                draw_game_card_into(
+                    &mut self.rgba,
+                    &mut self.font,
+                    &self.art,
+                    l,
+                    bw,
+                    bh,
+                    has_gamepass_sub,
+                    cx,
+                    cy,
+                    game,
+                    focused,
+                    hovered,
+                    clip_top,
+                    bh as i32,
+                );
 
                 if cy < l.grid_view_bottom && (cy + l.card_h as i32) > clip_top {
                     self.hit_rects.push(HitRect {
@@ -4081,214 +4165,6 @@ impl CloudUi {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_game_card(
-        &mut self,
-        x: i32,
-        y: i32,
-        game: &CloudGame,
-        focused: bool,
-        hovered: bool,
-        clip_y0: i32,
-        clip_y1: i32,
-    ) {
-        const WHITE: [u8; 4] = [255, 255, 255, 255];
-        const GREEN_BRIGHT: [u8; 4] = [46, 213, 95, 255];
-
-        let l = self.layout;
-        let bw = self.width;
-        let bh = self.height;
-
-        let lift = if focused {
-            l.px(10.0).round().max(6.0) as i32
-        } else if hovered {
-            l.px(4.0).round().max(3.0) as i32
-        } else {
-            0
-        };
-        let cy = y - lift;
-        let w = l.card_w as i32;
-        let h = l.card_h as i32;
-        let radius = l.px(14.0).clamp(10.0, 14.0);
-
-        // Soft Gaussian drop shadow (clipped cleanly to viewport)
-        draw_soft_shadow_rounded_rect_clipped(
-            &mut self.rgba,
-            bw,
-            bh,
-            x as f32,
-            (cy + if focused { l.px(13.0).round() as i32 } else { l.px(7.0).round() as i32 }) as f32,
-            w as f32,
-            h as f32,
-            radius,
-            if focused { l.px(20.0).max(12.0) } else { l.px(13.0).max(8.0) },
-            if focused { 165 } else { 112 },
-            clip_y0,
-            clip_y1,
-        );
-
-        // Cover art with true SDF sub-pixel AA corners & smooth bilinear scaling, clipped to viewport
-        let key = format!("poster_{}", game.product_id);
-        if let Some(art) = self.art.get(&key) {
-            blit_rounded_aa_scaled_clipped(
-                &mut self.rgba,
-                bw,
-                bh,
-                x,
-                cy,
-                w,
-                h,
-                art,
-                radius,
-                clip_y0,
-                clip_y1,
-            );
-        } else {
-            fill_pill_gradient_aa_clipped(
-                &mut self.rgba,
-                bw,
-                bh,
-                x as f32,
-                cy as f32,
-                w as f32,
-                h as f32,
-                radius,
-                [32, 38, 48, 255],
-                [20, 24, 32, 255],
-                clip_y0,
-                clip_y1,
-            );
-            let ecx = x as f32 + w as f32 * 0.5;
-            let ecy = cy as f32 + h as f32 * 0.45;
-            let r_outer = (w as f32 * 0.115).clamp(18.0, 30.0);
-            if ecy - r_outer >= clip_y0 as f32 && ecy + r_outer <= clip_y1 as f32 {
-                fill_circle_aa(&mut self.rgba, bw, bh, ecx, ecy, r_outer, [40, 48, 60, 255]);
-                fill_circle_aa(&mut self.rgba, bw, bh, ecx, ecy, r_outer * 0.63, [24, 112, 44, 185]);
-            }
-        }
-
-        // Smooth bottom gradient scrim masked cleanly inside the AA rounded card shape
-        let scrim_h = ((h as f32) * 0.28).round().clamp(58.0, 102.0) as i32;
-        let scrim_top = cy + h - scrim_h;
-        let half_w = w as f32 * 0.5;
-        let half_h = h as f32 * 0.5;
-        let cx_f = x as f32 + half_w;
-        let cy_f = cy as f32 + half_h;
-        let y_min = clip_y0.max(0);
-        let y_max = clip_y1.min(bh as i32);
-        for dy in 0..scrim_h {
-            let py = scrim_top + dy;
-            if py < y_min || py >= y_max {
-                continue;
-            }
-            let t = dy as f32 / scrim_h.max(1) as f32;
-            let base_a = t * t * 232.0;
-            let row_off = (py as u32 * bw) as usize;
-            let in_round_zone = py >= cy + h - (radius.ceil() as i32) - 2;
-            for dx in 0..w {
-                let px = x + dx;
-                if px < 0 || px >= bw as i32 {
-                    continue;
-                }
-                let a = if in_round_zone {
-                    let d = sdf_rounded_rect(px as f32 + 0.5, py as f32 + 0.5, cx_f, cy_f, half_w, half_h, radius);
-                    let cov = (0.5 - d).clamp(0.0, 1.0);
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    (base_a * cov).round() as u8
-                } else {
-                    base_a.round() as u8
-                };
-                let idx = (row_off + px as usize) * 4;
-                blend_pixel(&mut self.rgba[idx..idx + 4], 10, 12, 16, a);
-            }
-        }
-
-        // Minimal frosted top-left corner badge (optically vertically centered!)
-        let (badge, badge_bg): (String, [u8; 4]) = if game.is_free_to_play && game.playable {
-            match game.max_session_minutes {
-                Some(m) => (format!("FREE • {m}M"), [16, 134, 34, 225]),
-                None => ("FREE".into(), [16, 134, 34, 225]),
-            }
-        } else if game.playable && self.catalog.has_gamepass_sub {
-            match game.max_session_minutes {
-                Some(m) => (format!("CLOUD • {m}M"), [16, 124, 24, 220]),
-                None => ("CLOUD".into(), [16, 124, 24, 220]),
-            }
-        } else if game.playable {
-            match game.max_session_minutes {
-                Some(m) => (format!("{m}M FREE"), [16, 124, 24, 220]),
-                None => ("PLAYABLE".into(), [16, 124, 24, 220]),
-            }
-        } else if game.is_free_to_play {
-            ("FREE".into(), [26, 31, 40, 205])
-        } else {
-            ("GAME PASS".into(), [20, 24, 32, 195])
-        };
-        let badge_font = l.font_px(12).clamp(10, 12);
-        let b_pad = l.px(9.0).round().clamp(6.0, 9.0) as i32;
-        let b_inset = l.px(12.0).round().clamp(8.0, 12.0) as i32;
-        let badge_w = (self.font.measure(&badge, badge_font, FontWeight::Bold) + b_pad * 2).min(w - b_inset * 2);
-        let bx = (x + b_inset) as f32;
-        let by = (cy + b_inset) as f32;
-        let badge_h = l.px(24.0).clamp(19.0, 24.0);
-        if by + badge_h > clip_y0 as f32 && by < clip_y1 as f32 && badge_w > 16 {
-            fill_rounded_rect_aa_clipped(&mut self.rgba, bw, bh, bx, by, badge_w as f32, badge_h, badge_h * 0.5, badge_bg, clip_y0, clip_y1);
-            let cap = self.font.cap_height(badge_font, FontWeight::Bold);
-            let b_base = (by + badge_h * 0.5 + cap * 0.5).round() as i32;
-            self.font.draw_at_baseline_clipped(
-                &mut self.rgba,
-                bw,
-                bh,
-                x + b_inset + b_pad,
-                b_base,
-                &badge,
-                badge_font,
-                FontWeight::Bold,
-                WHITE,
-                clip_y0,
-                clip_y1,
-            );
-        }
-
-        // Single clean title caption at bottom of card
-        let title_font = ((f32::from(w as u16) / 260.0) * 18.0).round().clamp(13.0, 18.0) as u16;
-        let title_pad = l.px(15.0).round().clamp(10.0, 16.0) as i32;
-        let title_bottom = l.px(32.0).round().clamp(22.0, 34.0) as i32;
-        self.font.draw_ellipsized_clipped(
-            &mut self.rgba,
-            bw,
-            bh,
-            x + title_pad,
-            cy + h - title_bottom,
-            (w - title_pad * 2).max(40),
-            &game.title,
-            title_font,
-            if focused { FontWeight::Bold } else { FontWeight::SemiBold },
-            WHITE,
-            clip_y0,
-            clip_y1,
-        );
-
-        // Subtle glass border on all cards (the animated jumping neon focus frame renders on top!)
-        let _ = GREEN_BRIGHT;
-        stroke_rounded_rect_aa_clipped(
-            &mut self.rgba,
-            bw,
-            bh,
-            x as f32,
-            cy as f32,
-            w as f32,
-            h as f32,
-            radius,
-            1.2,
-            [255, 255, 255, if hovered { 92 } else { 32 }],
-            clip_y0,
-            clip_y1,
-        );
-    }
-
     /// Smooth full-black-to-transparent bottom gradient scrim behind the action prompts and keybinds.
     fn render_bottom_gradient_scrim(&mut self) {
         let l = self.layout;
@@ -4573,6 +4449,239 @@ impl CloudUi {
 // ============================================================================
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
+fn draw_game_card_into(
+    rgba: &mut [u8],
+    font: &mut UiFont,
+    art_mgr: &ArtManager,
+    l: UiLayout,
+    bw: u32,
+    bh: u32,
+    has_gamepass_sub: bool,
+    x: i32,
+    y: i32,
+    game: &CloudGame,
+    focused: bool,
+    hovered: bool,
+    clip_y0: i32,
+    clip_y1: i32,
+) {
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    let lift = if focused {
+        l.px(10.0).round().max(6.0) as i32
+    } else if hovered {
+        l.px(4.0).round().max(3.0) as i32
+    } else {
+        0
+    };
+    let cy = y - lift;
+    let w = l.card_w as i32;
+    let h = l.card_h as i32;
+    let radius = l.px(14.0).clamp(10.0, 14.0);
+
+    // Soft Gaussian drop shadow (clipped cleanly to viewport)
+    draw_soft_shadow_rounded_rect_clipped(
+        rgba,
+        bw,
+        bh,
+        x as f32,
+        (cy + if focused { l.px(13.0).round() as i32 } else { l.px(7.0).round() as i32 }) as f32,
+        w as f32,
+        h as f32,
+        radius,
+        if focused { l.px(20.0).max(12.0) } else { l.px(13.0).max(8.0) },
+        if focused { 165 } else { 112 },
+        clip_y0,
+        clip_y1,
+    );
+
+    // Cover art with true SDF sub-pixel AA corners & smooth bilinear scaling, clipped to viewport
+    let key = format!("poster_{}", game.product_id);
+    if let Some(art) = art_mgr.get(&key) {
+        blit_rounded_aa_scaled_clipped(
+            rgba,
+            bw,
+            bh,
+            x,
+            cy,
+            w,
+            h,
+            art,
+            radius,
+            clip_y0,
+            clip_y1,
+        );
+    } else {
+        fill_pill_gradient_aa_clipped(
+            rgba,
+            bw,
+            bh,
+            x as f32,
+            cy as f32,
+            w as f32,
+            h as f32,
+            radius,
+            [32, 38, 48, 255],
+            [20, 24, 32, 255],
+            clip_y0,
+            clip_y1,
+        );
+        let ecx = x as f32 + w as f32 * 0.5;
+        let ecy = cy as f32 + h as f32 * 0.45;
+        let r_outer = (w as f32 * 0.115).clamp(18.0, 30.0);
+        if ecy - r_outer >= clip_y0 as f32 && ecy + r_outer <= clip_y1 as f32 {
+            fill_circle_aa(rgba, bw, bh, ecx, ecy, r_outer, [40, 48, 60, 255]);
+            fill_circle_aa(rgba, bw, bh, ecx, ecy, r_outer * 0.63, [24, 112, 44, 185]);
+        }
+    }
+
+    // Smooth bottom gradient scrim masked cleanly inside the AA rounded card shape
+    let scrim_h = ((h as f32) * 0.28).round().clamp(58.0, 102.0) as i32;
+    let scrim_top = cy + h - scrim_h;
+    let half_w = w as f32 * 0.5;
+    let half_h = h as f32 * 0.5;
+    let cx_f = x as f32 + half_w;
+    let cy_f = cy as f32 + half_h;
+    let y_min = clip_y0.max(0);
+    let y_max = clip_y1.min(bh as i32);
+    for dy in 0..scrim_h {
+        let py = scrim_top + dy;
+        if py < y_min || py >= y_max {
+            continue;
+        }
+        let t = dy as f32 / scrim_h.max(1) as f32;
+        let base_a = t * t * 232.0;
+        let row_off = (py as u32 * bw) as usize;
+        let in_round_zone = py >= cy + h - (radius.ceil() as i32) - 2;
+        for dx in 0..w {
+            let px = x + dx;
+            if px < 0 || px >= bw as i32 {
+                continue;
+            }
+            let a = if in_round_zone {
+                let d = sdf_rounded_rect(
+                    px as f32 + 0.5,
+                    py as f32 + 0.5,
+                    cx_f,
+                    cy_f,
+                    half_w,
+                    half_h,
+                    radius,
+                );
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                (base_a * cov).round() as u8
+            } else {
+                base_a.round() as u8
+            };
+            let idx = (row_off + px as usize) * 4;
+            blend_pixel(&mut rgba[idx..idx + 4], 10, 12, 16, a);
+        }
+    }
+
+    // Minimal frosted top-left corner badge (optically vertically centered!)
+    let (badge, badge_bg): (String, [u8; 4]) = if game.is_free_to_play && game.playable {
+        match game.max_session_minutes {
+            Some(m) => (format!("FREE • {m}M"), [16, 134, 34, 225]),
+            None => ("FREE".into(), [16, 134, 34, 225]),
+        }
+    } else if game.playable && has_gamepass_sub {
+        match game.max_session_minutes {
+            Some(m) => (format!("CLOUD • {m}M"), [16, 124, 24, 220]),
+            None => ("CLOUD".into(), [16, 124, 24, 220]),
+        }
+    } else if game.playable {
+        match game.max_session_minutes {
+            Some(m) => (format!("{m}M FREE"), [16, 124, 24, 220]),
+            None => ("PLAYABLE".into(), [16, 124, 24, 220]),
+        }
+    } else if game.is_free_to_play {
+        ("FREE".into(), [26, 31, 40, 205])
+    } else {
+        ("GAME PASS".into(), [20, 24, 32, 195])
+    };
+    let badge_font = l.font_px(12).clamp(10, 12);
+    let b_pad = l.px(9.0).round().clamp(6.0, 9.0) as i32;
+    let b_inset = l.px(12.0).round().clamp(8.0, 12.0) as i32;
+    let badge_w =
+        (font.measure(&badge, badge_font, FontWeight::Bold) + b_pad * 2).min(w - b_inset * 2);
+    let bx = (x + b_inset) as f32;
+    let by = (cy + b_inset) as f32;
+    let badge_h = l.px(24.0).clamp(19.0, 24.0);
+    if by + badge_h > clip_y0 as f32 && by < clip_y1 as f32 && badge_w > 16 {
+        fill_rounded_rect_aa_clipped(
+            rgba,
+            bw,
+            bh,
+            bx,
+            by,
+            badge_w as f32,
+            badge_h,
+            badge_h * 0.5,
+            badge_bg,
+            clip_y0,
+            clip_y1,
+        );
+        let cap = font.cap_height(badge_font, FontWeight::Bold);
+        let b_base = (by + badge_h * 0.5 + cap * 0.5).round() as i32;
+        font.draw_at_baseline_clipped(
+            rgba,
+            bw,
+            bh,
+            x + b_inset + b_pad,
+            b_base,
+            &badge,
+            badge_font,
+            FontWeight::Bold,
+            WHITE,
+            clip_y0,
+            clip_y1,
+        );
+    }
+
+    // Single clean title caption at bottom of card
+    let title_font = ((f32::from(w as u16) / 260.0) * 18.0).round().clamp(13.0, 18.0) as u16;
+    let title_pad = l.px(15.0).round().clamp(10.0, 16.0) as i32;
+    let title_bottom = l.px(32.0).round().clamp(22.0, 34.0) as i32;
+    font.draw_ellipsized_clipped(
+        rgba,
+        bw,
+        bh,
+        x + title_pad,
+        cy + h - title_bottom,
+        (w - title_pad * 2).max(40),
+        &game.title,
+        title_font,
+        if focused {
+            FontWeight::Bold
+        } else {
+            FontWeight::SemiBold
+        },
+        WHITE,
+        clip_y0,
+        clip_y1,
+    );
+
+    // Subtle glass border on all cards (the animated jumping neon focus frame renders on top!)
+    stroke_rounded_rect_aa_clipped(
+        rgba,
+        bw,
+        bh,
+        x as f32,
+        cy as f32,
+        w as f32,
+        h as f32,
+        radius,
+        1.2,
+        [255, 255, 255, if hovered { 92 } else { 32 }],
+        clip_y0,
+        clip_y1,
+    );
+}
+
 fn blend_pixel(dst: &mut [u8], r: u8, g: u8, b: u8, a: u8) {
     if a == 0 {
         return;

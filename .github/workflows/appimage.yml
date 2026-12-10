@@ -61,7 +61,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/xb-deps
-          key: xb-deps-ffmpeg612-sdl23011-v2
+          key: xb-deps-ffmpeg612-sdl23011-v3
 
       - name: Build minimal static FFmpeg 6.1.2 (H.264 + VA-API only) & dlopen-only SDL2 2.30.11
         if: steps.cache-deps.outputs.cache-hit != 'true'
@@ -89,12 +89,16 @@ jobs:
             --disable-avfilter \
             --disable-everything \
             --disable-autodetect \
+            --disable-debug \
+            --enable-pthreads \
             --enable-avcodec \
             --enable-avutil \
             --enable-decoder=h264 \
             --enable-vaapi \
             --enable-libdrm \
-            --enable-hwaccel=h264_vaapi
+            --enable-hwaccel=h264_vaapi \
+            --extra-cflags="-O3 -march=x86-64-v3"
+          grep -q "#define HAVE_PTHREADS 1" config.h || { echo "FATAL: FFmpeg pthreads disabled!"; exit 1; }
           make -j"$(nproc)"
           make install
 
@@ -105,6 +109,7 @@ jobs:
           cmake -S SDL2-2.30.11 -B build-sdl2 -G Ninja \
             -DCMAKE_INSTALL_PREFIX="${XB_DEPS_PREFIX}" \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-O3 -march=x86-64-v3" \
             -DSDL_SHARED=ON \
             -DSDL_STATIC=OFF \
             -DSDL_TEST=OFF \

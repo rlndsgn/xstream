@@ -29,7 +29,6 @@ impl VideoAccessUnit {
 
 #[derive(Debug)]
 struct BufferedRtp {
-    seq: u16,
     rtp_timestamp: u32,
     marker: bool,
     arrival: Instant,
@@ -58,12 +57,11 @@ pub struct H264Depacketizer {
     max_reorder_wait: Duration,
     max_reorder_packets: usize,
 
-    expected_seq: Option<u16>,
+    /// Monotonically extended next expected RTP sequence number (wrap-safe across `0xFFFF -> 0x0000`).
+    expected_ext: Option<u64>,
     gap_started_at: Option<Instant>,
     /// Keyed by monotonically extended sequence number (`u64`) for wrap-safe ordering.
     reorder_buf: BTreeMap<u64, BufferedRtp>,
-    seq_cycles: u64,
-    last_raw_seq: Option<u16>,
 
     // Current Access Unit assembly state (single-copy FU-A written directly into `au_buf`)
     au_buf: Vec<u8>,
@@ -102,11 +100,9 @@ impl H264Depacketizer {
         Self {
             max_reorder_wait,
             max_reorder_packets: 48,
-            expected_seq: None,
+            expected_ext: None,
             gap_started_at: None,
             reorder_buf: BTreeMap::new(),
-            seq_cycles: 0,
-            last_raw_seq: None,
             au_buf: Vec::with_capacity(128 * 1024 + FFMPEG_INPUT_PADDING),
             free_bufs: Vec::with_capacity(8),
             au_rtp_ts: None,
@@ -184,29 +180,27 @@ impl H264Depacketizer {
             return out;
         }
 
-        match self.expected_seq {
+        match self.expected_ext {
             None => {
                 // First RTP packet of the stream
-                self.expected_seq = Some(seq.wrapping_add(1));
-                self.last_raw_seq = Some(seq);
+                self.expected_ext = Some(u64::from(seq) + 1);
                 self.process_in_order(now, rtp_timestamp, marker, payload, &mut out);
             }
-            Some(expected) => {
+            Some(expected_ext) => {
+                let expected = (expected_ext & 0xFFFF) as u16;
                 let delta = seq.wrapping_sub(expected);
                 if delta == 0 {
                     // Fast path (99.9% on LAN): exact in-order packet -> zero buffering!
-                    self.expected_seq = Some(seq.wrapping_add(1));
-                    self.update_seq_cycles(seq);
+                    self.expected_ext = Some(expected_ext + 1);
                     self.process_in_order(now, rtp_timestamp, marker, payload, &mut out);
                     self.drain_ready_buffered(now, &mut out);
                 } else if delta < 32_768 {
-                    // Ahead of expected_seq: packet arrived early (reorder or loss).
+                    // Ahead of expected_ext: packet arrived early (reorder or loss).
                     if self.gap_started_at.is_none() {
                         self.gap_started_at = Some(now);
                     }
-                    let ext = self.extend_seq(expected, seq);
+                    let ext = expected_ext + u64::from(delta);
                     self.reorder_buf.entry(ext).or_insert_with(|| BufferedRtp {
-                        seq,
                         rtp_timestamp,
                         marker,
                         arrival: now,
@@ -220,7 +214,7 @@ impl H264Depacketizer {
                         self.poll_timeout_into(now, &mut out);
                     }
                 } else {
-                    // Late duplicate / old packet behind expected_seq -> ignore cleanly.
+                    // Late duplicate / old packet behind expected_ext -> ignore cleanly.
                 }
             }
         }
@@ -250,32 +244,12 @@ impl H264Depacketizer {
         }
     }
 
-    fn update_seq_cycles(&mut self, seq: u16) {
-        if let Some(prev) = self.last_raw_seq
-            && prev > 0xC000
-            && seq < 0x4000
-        {
-            self.seq_cycles += 1;
-        }
-        self.last_raw_seq = Some(seq);
-    }
-
-    fn extend_seq(&self, expected: u16, seq: u16) -> u64 {
-        let mut cycles = self.seq_cycles;
-        if seq < expected && expected.wrapping_sub(seq) > 32_768 {
-            cycles += 1;
-        }
-        (cycles << 16) | u64::from(seq)
-    }
-
     fn drain_ready_buffered(&mut self, now: Instant, out: &mut DepacketizerOutput) {
-        while let Some(expected) = self.expected_seq {
-            let ext = self.extend_seq(expected, expected);
-            let Some(pkt) = self.reorder_buf.remove(&ext) else {
+        while let Some(expected_ext) = self.expected_ext {
+            let Some(pkt) = self.reorder_buf.remove(&expected_ext) else {
                 break;
             };
-            self.expected_seq = Some(pkt.seq.wrapping_add(1));
-            self.update_seq_cycles(pkt.seq);
+            self.expected_ext = Some(expected_ext + 1);
             self.process_in_order(pkt.arrival, pkt.rtp_timestamp, pkt.marker, &pkt.payload, out);
         }
         if self.reorder_buf.is_empty() {
@@ -297,9 +271,7 @@ impl H264Depacketizer {
         self.waiting_for_idr = true;
         self.pending_pli = true;
 
-        let next_seq = (next_ext & 0xFFFF) as u16;
-        self.seq_cycles = next_ext >> 16;
-        self.expected_seq = Some(next_seq);
+        self.expected_ext = Some(next_ext);
         self.gap_started_at = None;
 
         self.drain_ready_buffered(now, out);
@@ -657,6 +629,35 @@ mod tests {
         let o2 = dep.push_rtp(t0 + Duration::from_millis(17), 102, 2500, false, &fua_s);
         assert_eq!(o2.frames.len(), 1);
         assert!(!o2.request_pli);
+        assert_eq!(
+            o2.frames[0].payload(),
+            &[0, 0, 0, 1, 0x41, 0x11, 0x22, 0x33, 0x44]
+        );
+    }
+
+    #[test]
+    fn reorders_swapped_packet_across_u16_wraparound() {
+        let t0 = Instant::now();
+        let mut dep = H264Depacketizer::new(Duration::from_millis(7));
+
+        // Seed SPS/PPS at 0xFFFE and IDR at 0xFFFF
+        let stapa = [24, 0, 2, 0x67, 0x64, 0, 2, 0x68, 0xee];
+        dep.push_rtp(t0, 0xFFFE, 1000, false, &stapa);
+        let idr = dep.push_rtp(t0, 0xFFFF, 1000, true, &[0x65, 0x11]);
+        assert_eq!(idr.frames.len(), 1);
+
+        // Packet 0x0001 arrives BEFORE 0x0000 across the 16-bit wrap boundary!
+        let fua_e = [0x5c, 0x41, 0x33, 0x44];
+        let o1 = dep.push_rtp(t0 + Duration::from_millis(16), 0x0001, 2500, true, &fua_e);
+        assert!(o1.frames.is_empty());
+        assert!(!o1.request_pli);
+
+        // Packet 0x0000 arrives 1ms later -> MUST drain 0x0001 immediately with zero false gap/PLI!
+        let fua_s = [0x5c, 0x81, 0x11, 0x22];
+        let o2 = dep.push_rtp(t0 + Duration::from_millis(17), 0x0000, 2500, false, &fua_s);
+        assert_eq!(o2.frames.len(), 1);
+        assert!(!o2.request_pli);
+        assert_eq!(dep.total_gaps_unrecovered, 0);
         assert_eq!(
             o2.frames[0].payload(),
             &[0, 0, 0, 1, 0x41, 0x11, 0x22, 0x33, 0x44]

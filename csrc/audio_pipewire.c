@@ -174,6 +174,12 @@ XbPipeWireAudio *xb_pipewire_audio_start(
     info.format = SPA_AUDIO_FORMAT_F32;
     info.rate = sample_rate;
     info.channels = channels;
+    if (channels == 2) {
+        info.position[0] = SPA_AUDIO_CHANNEL_FL;
+        info.position[1] = SPA_AUDIO_CHANNEL_FR;
+    } else if (channels == 1) {
+        info.position[0] = SPA_AUDIO_CHANNEL_MONO;
+    }
 
     const struct spa_pod *params[1];
     params[0] = spa_format_audio_raw_build(&pod_builder, SPA_PARAM_EnumFormat, &info);

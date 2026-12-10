@@ -202,6 +202,8 @@ pub struct InputManager {
     chord_pressed_at: Option<Instant>,
     chord_long_fired: bool,
     menu_nav: MenuNavTracker,
+    rumble_active: bool,
+    trigger_rumble_active: bool,
 
     last_merged: GamepadInputFrame,
     pending_log_events: Vec<String>,
@@ -220,6 +222,8 @@ impl InputManager {
             chord_pressed_at: None,
             chord_long_fired: false,
             menu_nav: MenuNavTracker::default(),
+            rumble_active: false,
+            trigger_rumble_active: false,
             last_merged: GamepadInputFrame::neutral(0),
             pending_log_events: Vec::new(),
         };
@@ -358,17 +362,34 @@ impl InputManager {
     }
 
     fn set_active_controller(&mut self, inst_id: u32) {
-        if self.active_instance_id != Some(inst_id) {
-            let name = self
+        if self.active_instance_id == Some(inst_id) {
+            return;
+        }
+        // In SteamOS Gaming Mode, Steam Input exposes a virtual Xbox pad alongside the raw pad
+        // and both fire on the same physical press. Keep the active pad stable (preferring the
+        // Steam Virtual Gamepad if already selected) so we don't ping-pong active_instance_id!
+        if let Some(cur_id) = self.active_instance_id
+            && let Some(cur_slot) = self.controllers.get(&cur_id)
+        {
+            let cur_is_steam = cur_slot.name.contains("Steam Virtual")
+                || cur_slot.name.contains("X-Box 360");
+            let next_is_steam = self
                 .controllers
                 .get(&inst_id)
-                .map(|s| s.name.as_str())
-                .unwrap_or("unknown");
-            self.active_instance_id = Some(inst_id);
-            info!("[INPUT] Active controller -> #{inst_id}: {name}");
-            self.pending_log_events
-                .push(format!("active id={inst_id} name={name}"));
+                .is_some_and(|s| s.name.contains("Steam Virtual") || s.name.contains("X-Box 360"));
+            if cur_is_steam && !next_is_steam {
+                return;
+            }
         }
+        let name = self
+            .controllers
+            .get(&inst_id)
+            .map(|s| s.name.as_str())
+            .unwrap_or("unknown");
+        self.active_instance_id = Some(inst_id);
+        info!("[INPUT] Active controller -> #{inst_id}: {name}");
+        self.pending_log_events
+            .push(format!("active id={inst_id} name={name}"));
     }
 
     /// Processes a single SDL2 event. Returns `(AppAction, Option<GamepadInputFrame>)` where
@@ -514,6 +535,8 @@ impl InputManager {
 
     /// Immediately stops all gamepad rumble across every connected controller.
     pub fn stop_rumble(&mut self) {
+        self.rumble_active = false;
+        self.trigger_rumble_active = false;
         for slot in self.controllers.values_mut() {
             let _ = slot.controller.set_rumble(0, 0, 0);
             let _ = slot.controller.set_rumble_triggers(0, 0, 0);
@@ -546,6 +569,7 @@ impl InputManager {
         let gain = self.rumble_gain.clamp(0.0, 1.5);
         let low = ((low_pct * gain).clamp(0.0, 0.45) * 65535.0).round() as u16;
         let high = ((high_pct * gain).clamp(0.0, 0.50) * 65535.0).round() as u16;
+        self.rumble_active = true;
         let _ = slot.controller.set_rumble(low, high, dur_ms);
     }
 
@@ -571,7 +595,9 @@ impl InputManager {
             && vib.left_trigger_motor_percent <= 0.001
             && vib.right_trigger_motor_percent <= 0.001;
         if all_zero || self.rumble_gain <= 0.0 {
-            self.stop_rumble();
+            if self.rumble_active || self.trigger_rumble_active {
+                self.stop_rumble();
+            }
             return;
         }
 
@@ -624,11 +650,16 @@ impl InputManager {
         let low = shape_rumble_motor(left_raw, self.rumble_gain);
         let high = shape_rumble_motor(right_raw, self.rumble_gain);
         let _ = ctrl.set_rumble(low, high, duration_ms);
+        self.rumble_active = true;
 
         let lt = shape_rumble_motor(vib.left_trigger_motor_percent, self.rumble_gain);
         let rt = shape_rumble_motor(vib.right_trigger_motor_percent, self.rumble_gain);
         if lt > 0 || rt > 0 {
             let _ = ctrl.set_rumble_triggers(lt, rt, duration_ms);
+            self.trigger_rumble_active = true;
+        } else if self.trigger_rumble_active {
+            let _ = ctrl.set_rumble_triggers(0, 0, 0);
+            self.trigger_rumble_active = false;
         }
     }
 

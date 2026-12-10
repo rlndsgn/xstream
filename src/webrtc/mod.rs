@@ -1890,6 +1890,7 @@ struct LinuxUdpBatchReader {
     msgs: Box<[libc::mmsghdr; UDP_BATCH_SIZE]>,
     pos: usize,
     len: usize,
+    prev_len: usize,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1919,6 +1920,7 @@ impl LinuxUdpBatchReader {
             msgs,
             pos: 0,
             len: 0,
+            prev_len: 0,
         }
     }
 
@@ -1930,7 +1932,8 @@ impl LinuxUdpBatchReader {
         self.pos = 0;
         self.len = 0;
         let namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        for msg in self.msgs.iter_mut() {
+        // Only reset slots actually overwritten by the previous recvmmsg() call.
+        for msg in &mut self.msgs[..self.prev_len] {
             msg.msg_hdr.msg_namelen = namelen;
             msg.msg_hdr.msg_flags = 0;
             msg.msg_len = 0;
@@ -1949,9 +1952,11 @@ impl LinuxUdpBatchReader {
             )
         };
         if n < 0 {
+            self.prev_len = 0;
             return Err(std::io::Error::last_os_error());
         }
         self.len = (n as usize).min(UDP_BATCH_SIZE);
+        self.prev_len = self.len;
         Ok(self.len)
     }
 

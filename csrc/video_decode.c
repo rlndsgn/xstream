@@ -145,7 +145,7 @@ XbVideoDecoder *xb_video_decoder_create(
         if (ret == 0 && dec->hw_device_ctx) {
             dec->ctx->hw_device_ctx = av_buffer_ref(dec->hw_device_ctx);
             dec->ctx->get_format = select_hw_format;
-            dec->ctx->extra_hw_frames = 4;
+            dec->ctx->extra_hw_frames = 6;
             dec->hw_pix_fmt = AV_PIX_FMT_VAAPI;
             dec->backend = XB_BACKEND_VAAPI_ZEROCOPY;
             hw_ok = 1;
@@ -280,21 +280,35 @@ int32_t xb_video_decoder_decode(
     dec->pkt->dts = pts;
 
     int send_ret = avcodec_send_packet(dec->ctx, dec->pkt);
-    // Clear non-refcounted data pointer immediately so caller can safely recycle `data` right away.
-    av_packet_unref(dec->pkt);
     if (send_ret < 0 && send_ret != AVERROR(EAGAIN)) {
+        av_packet_unref(dec->pkt);
         set_av_err(err_buf, err_buf_len, "avcodec_send_packet failed", send_ret);
         return -1;
     }
 
     AVFrame *latest = NULL;
+    int need_resend = (send_ret == AVERROR(EAGAIN));
     for (;;) {
         av_frame_unref(dec->tmp_frame);
         int recv_ret = avcodec_receive_frame(dec->ctx, dec->tmp_frame);
         if (recv_ret == AVERROR(EAGAIN) || recv_ret == AVERROR_EOF) {
+            if (need_resend) {
+                need_resend = 0;
+                int retry_ret = avcodec_send_packet(dec->ctx, dec->pkt);
+                av_packet_unref(dec->pkt);
+                if (retry_ret < 0 && retry_ret != AVERROR(EAGAIN)) {
+                    if (latest) {
+                        av_frame_free(&latest);
+                    }
+                    set_av_err(err_buf, err_buf_len, "avcodec_send_packet(retry) failed", retry_ret);
+                    return -1;
+                }
+                continue;
+            }
             break;
         }
         if (recv_ret < 0) {
+            av_packet_unref(dec->pkt);
             if (latest) {
                 av_frame_free(&latest);
             }
@@ -304,6 +318,7 @@ int32_t xb_video_decoder_decode(
         if (!latest) {
             latest = av_frame_alloc();
             if (!latest) {
+                av_packet_unref(dec->pkt);
                 set_err(err_buf, err_buf_len, "Out of memory allocating output AVFrame");
                 return -1;
             }
@@ -312,6 +327,8 @@ int32_t xb_video_decoder_decode(
         }
         av_frame_move_ref(latest, dec->tmp_frame);
     }
+    // Clear non-refcounted data pointer before returning so caller can safely recycle `data`.
+    av_packet_unref(dec->pkt);
 
     if (!latest) {
         return 0;

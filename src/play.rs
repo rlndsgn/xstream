@@ -84,6 +84,22 @@ struct SessionEndedWake;
 /// Zero-sized custom SDL2 event pushed when OS suspend/resume (`systemd-logind`) fires.
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 struct PowerEventWake;
+/// Zero-sized custom SDL2 event pushed when background Cloud UI cover art or metadata arrives.
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+struct ArtReadyWake;
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+static SDL_ART_WAKE_SENDER: std::sync::OnceLock<std::sync::Mutex<sdl2::event::EventSender>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+fn wake_sdl_cloud_art() {
+    if let Some(lock) = SDL_ART_WAKE_SENDER.get()
+        && let Ok(sender) = lock.lock()
+    {
+        let _ = sender.push_custom_event(ArtReadyWake);
+    }
+}
 
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 type PlatformEventPump = sdl2::EventPump;
@@ -523,6 +539,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
         let _ = event_subsys.register_custom_event::<SessionEndedWake>();
         let _ = event_subsys.register_custom_event::<PowerEventWake>();
+        let _ = event_subsys.register_custom_event::<ArtReadyWake>();
+        let _ = SDL_ART_WAKE_SENDER.set(std::sync::Mutex::new(event_subsys.event_sender()));
 
         let power_wake_sender = event_subsys.event_sender();
         let power_monitor = PowerMonitor::start(move || {
@@ -551,27 +569,22 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         println!();
     }
 
-    // 2. Open audio subsystem once; AudioEngine itself is started per-connection so audio is
-    //    torn down cleanly before OS sleep and reopened fresh on wake.
+    // 2. Open audio engine; on Linux with PipeWire, `sdl.audio()` is initialized LAZILY only if
+    //    native PipeWire fails (avoids spawning an unused 2nd PipeWire client + hotplug thread).
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
-    let audio_subsys = if opts.enable_audio {
-        Some(
-            sdl.audio()
-                .map_err(|e| anyhow!("SDL2 audio subsystem init failed: {e}"))?,
-        )
-    } else {
-        None
-    };
+    let mut audio_subsys: Option<sdl2::AudioSubsystem> = None;
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
-    let mut initial_audio_engine = audio_subsys
-        .as_ref()
-        .and_then(|subsys| match AudioEngine::start(subsys, opts.audio_gain) {
+    let mut initial_audio_engine = if opts.enable_audio {
+        match AudioEngine::start(&sdl, &mut audio_subsys, opts.audio_gain) {
             Ok(engine) => Some(engine),
             Err(e) => {
                 warn!("Audio output initialization failed ({e}); continuing with video only");
                 None
             }
-        });
+        }
+    } else {
+        None
+    };
 
     #[cfg(any(target_os = "macos", target_os = "android"))]
     let mut initial_audio_engine = if opts.enable_audio {
@@ -943,15 +956,17 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let mut audio_engine = match initial_audio_engine.take() {
             Some(eng) => Some(eng),
-            None => audio_subsys
-                .as_ref()
-                .and_then(|subsys| match AudioEngine::start(subsys, opts.audio_gain) {
+            None => if opts.enable_audio {
+                match AudioEngine::start(&sdl, &mut audio_subsys, opts.audio_gain) {
                     Ok(engine) => Some(engine),
                     Err(e) => {
                         warn!("Audio reopen after wake failed ({e}); continuing with video only");
                         None
                     }
-                }),
+                }
+            } else {
+                None
+            },
         };
         #[cfg(any(target_os = "macos", target_os = "android"))]
         let mut audio_engine = match initial_audio_engine.take() {
@@ -1305,6 +1320,25 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                                 repeat: false,
                                 ..
                             } => qm_nav.back = true,
+                            Event::Window {
+                                win_event:
+                                    sdl2::event::WindowEvent::Resized(_, _)
+                                    | sdl2::event::WindowEvent::SizeChanged(_, _),
+                                ..
+                            } => {
+                                #[cfg(target_os = "linux")]
+                                if let Some(vk) = vulkan_presenter.as_mut() {
+                                    vk.on_resize();
+                                }
+                            }
+                            Event::User { .. } => {
+                                if ev.is_user_event()
+                                    && ev.as_user_event_type::<SessionEndedWake>().is_some()
+                                    && exit_reason.is_none()
+                                {
+                                    exit_reason = Some(SessionLoopExit::SessionEnded);
+                                }
+                            }
                             Event::ControllerButtonDown { .. }
                             | Event::ControllerButtonUp { .. }
                             | Event::ControllerAxisMotion { .. } => {
@@ -1870,6 +1904,10 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         session_started_at.elapsed().as_secs_f64()
                     ),
                 });
+                #[cfg(target_os = "linux")]
+                if let Some(ref mut vk) = vulkan_presenter {
+                    vk.release_ui_overlay();
+                }
                 if let Some(ref mut pres) = sdl_presenter {
                     pres.release_boot_texture(&mut sdl_tex_cache);
                 }
@@ -1906,15 +1944,21 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             };
 
             let pre_present_cpu_us = iter_start.elapsed().as_micros() as u64;
-            let present_res = {
+            let present_res: Result<bool> = {
                 #[cfg(target_os = "linux")]
                 if let Some(ref mut vk) = vulkan_presenter {
-                    let r = vk.present_frame(frame, hud_arg);
-                    let t: VulkanPresentTimings = vk.last_timings;
-                    last_present_us = t.total_us;
-                    last_fence_us = t.fence_us;
-                    last_acquire_us = t.acquire_us;
-                    last_submit_us = t.submit_us;
+                    let r = vk.present_frame_with_fresher(frame, hud_arg, || mailbox.take_latest());
+                    if matches!(r, Ok(true)) {
+                        let t: VulkanPresentTimings = vk.last_timings;
+                        last_present_us = t.total_us;
+                        last_fence_us = t.fence_us;
+                        last_acquire_us = t.acquire_us;
+                        last_submit_us = t.submit_us;
+                        if vk.last_video_dims.0 > 0 {
+                            last_vid_dims = vk.last_video_dims;
+                            diagnostics.video_dims = last_vid_dims;
+                        }
+                    }
                     r
                 } else if let Some(pres) = sdl_presenter.as_mut() {
                     match pres.present_frame(&mut sdl_tex_cache, frame, hud_arg) {
@@ -1923,12 +1967,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                             last_fence_us = fence_us;
                             last_acquire_us = acquire_us;
                             last_submit_us = submit_us;
-                            Ok(())
+                            Ok(true)
                         }
                         Err(e) => Err(e),
                     }
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
 
                 #[cfg(target_os = "android")]
@@ -1941,12 +1985,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                             last_fence_us = fence_us;
                             last_acquire_us = acquire_us;
                             last_submit_us = submit_us;
-                            Ok(())
+                            Ok(true)
                         }
                         Err(e) => Err(e),
                     }
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
 
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -1957,12 +2001,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                             last_fence_us = fence_us;
                             last_acquire_us = acquire_us;
                             last_submit_us = submit_us;
-                            Ok(())
+                            Ok(true)
                         }
                         Err(e) => Err(e),
                     }
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
             };
             pres_iter_ms = last_present_us as f64 / 1000.0;
@@ -1971,13 +2015,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             last_wake_us = frame_wake_us;
             last_client_cpu_us = frame_client_cpu_us;
 
-            if overlay_visible && hud_upload_dirty {
-                hud_upload_dirty = false;
-            }
-            hud_needs_present = false;
-
             match present_res {
-                Ok(()) => {
+                Ok(true) => {
+                    if overlay_visible && hud_upload_dirty {
+                        hud_upload_dirty = false;
+                    }
+                    hud_needs_present = false;
                     // Report ONLY active non-blocking CPU work (excluding VSync fence/acquire sleep)
                     // so Android's ADPF Power HAL runs us on cool efficiency cores instead of turbo.
                     let active_cpu_us = pre_present_cpu_us.saturating_add(last_submit_us).max(200);
@@ -2023,6 +2066,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         });
                     }
                 }
+                Ok(false) => {
+                    // Transient acquire skip (TIMEOUT / OUT_OF_DATE): preserve hud_upload_dirty!
+                }
                 Err(e) => {
                     warn!("Frame present error: {e}");
                 }
@@ -2045,14 +2091,14 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             } else {
                 None
             };
-            let redraw_res = {
+            let redraw_res: Result<bool> = {
                 #[cfg(target_os = "linux")]
                 if let Some(ref mut vk) = vulkan_presenter {
                     vk.present_cached_hud(hud_arg)
                 } else if let Some(pres) = sdl_presenter.as_mut() {
-                    pres.present_cached_hud(&mut sdl_tex_cache, hud_arg)
+                    pres.present_cached_hud(&mut sdl_tex_cache, hud_arg).map(|()| true)
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
 
                 #[cfg(target_os = "android")]
@@ -2060,24 +2106,31 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     pres.present_cached_hud_with_fresher(&mut sdl_tex_cache, hud_arg, || {
                         mailbox.take_latest()
                     })
+                    .map(|()| true)
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
 
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 if let Some(pres) = sdl_presenter.as_mut() {
-                    pres.present_cached_hud(&mut sdl_tex_cache, hud_arg)
+                    pres.present_cached_hud(&mut sdl_tex_cache, hud_arg).map(|()| true)
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
             };
-            if let Err(e) = redraw_res {
-                debug!("Cached HUD redraw skipped: {e}");
+            match redraw_res {
+                Ok(true) => {
+                    if overlay_visible && hud_upload_dirty {
+                        hud_upload_dirty = false;
+                    }
+                    hud_needs_present = false;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    debug!("Cached HUD redraw skipped: {e}");
+                    hud_needs_present = false;
+                }
             }
-            if overlay_visible && hud_upload_dirty {
-                hud_upload_dirty = false;
-            }
-            hud_needs_present = false;
         }
 
         let iter_ms = iter_start.elapsed().as_secs_f64() * 1000.0;
@@ -2199,6 +2252,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             .map_err(|_| anyhow!("WebRTC thread panicked"))?;
         current_rt = Some(returned_rt);
         let _ = decode_handle.join();
+        // Release VA-API DMA-BUF VkImages & pinned AVFrames right away so ~150-250 MB of VRAM
+        // and the old VADisplay aren't kept pinned across s2idle suspend or Wi-Fi reconnect!
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut vk) = vulkan_presenter {
+            vk.release_video_resources();
+        }
         let webrtc_end_kind = SessionEndKind::from_u8(end_kind.load(Ordering::Acquire));
 
         let reason_label = match &reason {
@@ -2899,6 +2958,9 @@ fn handle_quick_menu_nav(
     hud_needs_present: &mut bool,
     exit_reason: &mut Option<SessionLoopExit>,
 ) {
+    if !nav.any() {
+        return;
+    }
     let items = build_quick_menu_items(is_cloud_session, *hud_visible, has_xbox, has_xcloud);
     if items.is_empty() {
         *quick_menu_open = false;
@@ -4070,9 +4132,9 @@ fn run_cloud_ui_screen(
     }
 
     #[cfg(any(target_os = "macos", target_os = "android"))]
-    let wake_fn: Option<fn()> = Some(wake_native_window);
+    let wake_fn: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(wake_native_window));
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
-    let wake_fn: Option<fn()> = None;
+    let wake_fn: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(wake_sdl_cloud_art));
 
     let controller_family = ControllerFamily::from_name(
         &input_mgr.controller_name().unwrap_or_default(),
@@ -4103,6 +4165,7 @@ fn run_cloud_ui_screen(
         if ui.resize(cur_dw, cur_dh) {
             force_redraw = true;
         }
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         if let Some(ctrl_name) = input_mgr.controller_name() {
             ui.set_controller_family(ControllerFamily::from_name(&ctrl_name));
         }
@@ -4120,13 +4183,7 @@ fn run_cloud_ui_screen(
             force_redraw = false;
         }
 
-        let wait_ms: u32 = if ui.is_animating() {
-            14
-        } else if cfg!(target_os = "android") {
-            120
-        } else {
-            28
-        };
+        let wait_ms: u32 = if ui.is_animating() { 14 } else { 120 };
         let mut nav = MenuNav::default();
         let mut action = CloudUiAction::None;
 
@@ -4135,7 +4192,16 @@ fn run_cloud_ui_screen(
             if let Some(ev) = event_pump.wait_event_timeout(wait_ms) {
                 for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
                     update_window_focus_from_event(&e, focus_guards);
+                    let is_pad_hotplug = matches!(
+                        e,
+                        Event::ControllerDeviceAdded { .. } | Event::ControllerDeviceRemoved { .. }
+                    );
                     input_mgr.handle_hotplug_event(&e);
+                    if is_pad_hotplug
+                        && let Some(ctrl_name) = input_mgr.controller_name()
+                    {
+                        ui.set_controller_family(ControllerFamily::from_name(&ctrl_name));
+                    }
                     match e {
                         Event::Quit { .. }
                         | Event::Window {
@@ -4399,12 +4465,17 @@ fn run_cloud_ui_screen(
                     && (std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
                         || std::env::var_os("SteamDeck").is_some()
                         || std::env::var_os("STEAM_DECK").is_some())
-                {
-                    let _ = std::process::Command::new("xdg-open")
+                    && let Ok(mut child) = std::process::Command::new("xdg-open")
                         .arg("steam://open/keyboard")
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
-                        .spawn();
+                        .spawn()
+                {
+                    let _ = thread::Builder::new()
+                        .name("xstream-osk-reap".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
                 }
             }
             #[cfg(target_os = "android")]
@@ -5008,7 +5079,13 @@ fn wait_for_wifi_and_reconnect(
         let reconnect_ctx = opts.reconnect.clone();
         let res_profile = prev_cfg.resolution;
         let prev_server_id = prev_cfg.server_id.clone();
-        let wake_target = reconnect_ctx.wake_ip.or(last_xbox_ip);
+        let prev_console_name = prev_cfg.console_name.clone();
+        let is_cloud_session = prev_cfg.cloud_title_id.is_some();
+        let wake_target = if is_cloud_session {
+            None
+        } else {
+            reconnect_ctx.wake_ip.or(last_xbox_ip)
+        };
 
         let join_handle = thread::Builder::new()
             .name("xstream-reconnect".into())
@@ -5023,13 +5100,17 @@ fn wait_for_wifi_and_reconnect(
                     }
                     let mut last_err = anyhow!("Reconnect failed");
                     for attempt in 1..=5u32 {
-                        let _ = status_tx.send(BootStatusEvent::Busy(format!(
-                            "Refreshing xHome tokens (attempt {attempt}/5)..."
-                        )));
+                        let _ = status_tx.send(BootStatusEvent::Busy(if is_cloud_session {
+                            format!("Refreshing xCloud tokens (attempt {attempt}/5)...")
+                        } else {
+                            format!("Refreshing xHome tokens (attempt {attempt}/5)...")
+                        }));
                         match try_resolve_after_wake(
                             &reconnect_ctx,
                             res_profile,
+                            is_cloud_session,
                             &prev_server_id,
+                            &prev_console_name,
                             wake_target,
                         )
                         .await
@@ -5230,10 +5311,19 @@ fn pump_banner_events(
 async fn try_resolve_after_wake(
     ctx: &ReconnectContext,
     res_profile: crate::xhome::ResolutionProfile,
+    is_cloud_session: bool,
     prev_server_id: &str,
+    prev_console_name: &str,
     wake_target: Option<Ipv4Addr>,
 ) -> Result<(XHomeClient, String, String)> {
     let auth = AuthClient::new()?;
+    if is_cloud_session {
+        let creds = auth
+            .ensure_xcloud_credentials(&ctx.token_path, ctx.region.as_deref())
+            .await?;
+        let xcloud = XHomeClient::new(creds.base_uri, creds.gs_token, res_profile)?;
+        return Ok((xcloud, String::new(), prev_console_name.to_string()));
+    }
     let creds = auth
         .ensure_xhome_credentials(&ctx.token_path, ctx.region.as_deref())
         .await?;
