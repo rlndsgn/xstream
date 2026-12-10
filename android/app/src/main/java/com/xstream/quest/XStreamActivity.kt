@@ -241,7 +241,7 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (!nativeReady) return super.dispatchKeyEvent(event)
         val isGamepad = QuestServices.isGamepadSource(event.source)
-        val devName = event.device?.name ?: ""
+        val devName = QuestServices.deviceNameOnce(event.deviceId, event)
         if (isGamepad && event.deviceId > 0) {
             QuestServices.activeGamepadDeviceId = event.deviceId
         }
@@ -283,7 +283,7 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
             QuestServices.extractGamepadAxes(event, axesScratch)
             nativeOnGamepadAxes(
                 event.deviceId,
-                event.device?.name ?: "",
+                QuestServices.deviceNameOnce(event.deviceId, event),
                 axesScratch[0],
                 axesScratch[1],
                 axesScratch[2],

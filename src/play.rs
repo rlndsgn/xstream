@@ -261,6 +261,7 @@ impl DesktopPresenter {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn present_frame(
         &mut self,
         sdl_cache: &mut Option<SdlTextureCache<'_>>,
@@ -283,10 +284,24 @@ impl DesktopPresenter {
                 p.present_frame(frame, hud_overlay)?;
                 Ok((p.last_present_us, 0, 0, p.last_present_us))
             }
-            #[cfg(target_os = "android")]
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn present_frame_with_fresher<F>(
+        &mut self,
+        sdl_cache: &mut Option<SdlTextureCache<'_>>,
+        frame: DecodedFrame,
+        hud_overlay: Option<(&[u8], bool)>,
+        take_fresher: F,
+    ) -> Result<(u64, u64, u64, u64)>
+    where
+        F: FnOnce() -> Option<DecodedFrame>,
+    {
+        match self {
             Self::Native(p) => {
                 let _ = sdl_cache;
-                p.present_frame(frame, hud_overlay)?;
+                p.present_frame_with_fresher(frame, hud_overlay, take_fresher)?;
                 Ok((
                     p.last_present_us,
                     p.last_fence_us,
@@ -297,6 +312,7 @@ impl DesktopPresenter {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn present_cached_hud(
         &mut self,
         sdl_cache: &mut Option<SdlTextureCache<'_>>,
@@ -310,10 +326,28 @@ impl DesktopPresenter {
                 }
                 Ok(())
             }
-            #[cfg(any(target_os = "macos", target_os = "android"))]
+            #[cfg(target_os = "macos")]
             Self::Native(p) => {
                 let _ = sdl_cache;
                 p.present_cached_hud(hud_overlay)
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn present_cached_hud_with_fresher<F>(
+        &mut self,
+        sdl_cache: &mut Option<SdlTextureCache<'_>>,
+        hud_overlay: Option<(&[u8], bool)>,
+        take_fresher: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Option<DecodedFrame>,
+    {
+        match self {
+            Self::Native(p) => {
+                let _ = sdl_cache;
+                p.present_cached_hud_with_fresher(hud_overlay, take_fresher)
             }
         }
     }
@@ -1149,6 +1183,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut last_telemetry: Option<LiveSessionTelemetry> = None;
         let mut max_rtt_ms: Option<f64> = None;
         let mut last_gap_at: Option<Instant> = None;
+        #[cfg(not(target_os = "android"))]
         let mut last_title_update = Instant::now() - Duration::from_secs(2);
         let mut presented_in_window: u64 = 0;
         let mut total_presented_ok: u64 = 0;
@@ -1606,7 +1641,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 did_power = true;
                 last_power_sample = Instant::now();
                 #[cfg(target_os = "android")]
-                {
+                if hud_visible || quick_menu_open {
                     last_quest_power = crate::render::quest_xr::read_quest_power_telemetry();
                     if last_quest_power.charging {
                         last_power_watts = None;
@@ -1896,7 +1931,25 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     Ok(())
                 }
 
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "android")]
+                if let Some(pres) = sdl_presenter.as_mut() {
+                    match pres.present_frame_with_fresher(&mut sdl_tex_cache, frame, hud_arg, || {
+                        mailbox.take_latest()
+                    }) {
+                        Ok((total_us, fence_us, acquire_us, submit_us)) => {
+                            last_present_us = total_us;
+                            last_fence_us = fence_us;
+                            last_acquire_us = acquire_us;
+                            last_submit_us = submit_us;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                }
+
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 if let Some(pres) = sdl_presenter.as_mut() {
                     match pres.present_frame(&mut sdl_tex_cache, frame, hud_arg) {
                         Ok((total_us, fence_us, acquire_us, submit_us)) => {
@@ -2002,7 +2055,16 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     Ok(())
                 }
 
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "android")]
+                if let Some(pres) = sdl_presenter.as_mut() {
+                    pres.present_cached_hud_with_fresher(&mut sdl_tex_cache, hud_arg, || {
+                        mailbox.take_latest()
+                    })
+                } else {
+                    Ok(())
+                }
+
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 if let Some(pres) = sdl_presenter.as_mut() {
                     pres.present_cached_hud(&mut sdl_tex_cache, hud_arg)
                 } else {
@@ -2039,6 +2101,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             fps_window_start = Instant::now();
         }
 
+        #[cfg(not(target_os = "android"))]
         if last_title_update.elapsed() >= Duration::from_secs(1) {
             last_title_update = Instant::now();
             let dec_ms = decode_telemetry.last_decode_us.load(Ordering::Relaxed) as f64 / 1000.0;

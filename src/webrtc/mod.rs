@@ -147,24 +147,43 @@ impl MediaSinks {
 }
 
 #[derive(Debug)]
+enum PendingPayload {
+    Inline([u8; input::SINGLE_GAMEPAD_PACKET_LEN]),
+    Heap(Vec<u8>),
+}
+
+impl PendingPayload {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(arr) => arr.as_slice(),
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct PendingSend {
     channel_id: ChannelId,
     binary: bool,
     is_live_gamepad: bool,
-    payload: Vec<u8>,
+    payload: PendingPayload,
 }
 
-/// Replaces any still-queued older live gamepad packet in-place so SCTP never transmits stale stick samples.
-fn enqueue_live_gamepad(queue: &mut VecDeque<PendingSend>, channel_id: ChannelId, payload: Vec<u8>) {
+/// Replaces any still-queued older live gamepad packet in-place with ZERO heap allocation.
+fn enqueue_live_gamepad(
+    queue: &mut VecDeque<PendingSend>,
+    channel_id: ChannelId,
+    payload: [u8; input::SINGLE_GAMEPAD_PACKET_LEN],
+) {
     if let Some(existing) = queue.iter_mut().rev().find(|m| m.is_live_gamepad) {
-        existing.payload = payload;
+        existing.payload = PendingPayload::Inline(payload);
         return;
     }
     queue.push_back(PendingSend {
         channel_id,
         binary: true,
         is_live_gamepad: true,
-        payload,
+        payload: PendingPayload::Inline(payload),
     });
 }
 
@@ -173,7 +192,7 @@ fn enqueue_dc(queue: &mut VecDeque<PendingSend>, channel_id: ChannelId, binary: 
         channel_id,
         binary,
         is_live_gamepad: false,
-        payload,
+        payload: PendingPayload::Heap(payload),
     });
 }
 
@@ -250,11 +269,10 @@ fn apply_input_command(
                 {
                     state.input_seq = state.input_seq.wrapping_add(1);
                     let uptime_ms = session_epoch.elapsed().as_secs_f64() * 1000.0;
-                    let pkt = input::encode_gamepad_packet(
+                    let pkt = input::encode_single_gamepad_packet(
                         state.input_seq,
                         uptime_ms,
-                        &[state.live_gamepad_state],
-                        &[],
+                        &state.live_gamepad_state,
                     );
                     enqueue_live_gamepad(outbound_dc_queue, input_id, pkt);
                     state.last_gamepad_sent = Instant::now();
@@ -296,11 +314,10 @@ fn apply_input_command(
                 let uptime_ms = session_epoch.elapsed().as_secs_f64() * 1000.0;
                 let nexus_frame =
                     input::GamepadInputFrame::with_button(0, input::GamepadButtons::NEXUS);
-                let pkt = input::encode_gamepad_packet(
+                let pkt = input::encode_single_gamepad_packet(
                     state.input_seq,
                     uptime_ms,
-                    &[nexus_frame],
-                    &[],
+                    &nexus_frame,
                 );
                 enqueue_live_gamepad(outbound_dc_queue, input_id, pkt);
                 let now = Instant::now();
@@ -990,8 +1007,12 @@ async fn run_session_inner(
     let mut ice_connected_at: Option<Instant> = None;
 
     let session_deadline = cfg.duration.map(|d| Instant::now() + d);
-    let mut input_tick = tokio::time::interval(Duration::from_millis(4)); // 250 Hz analog coalesce / 125 Hz steady cadence
-    input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Split 4 ms (250 Hz active stick/edge flush) vs 8 ms (125 Hz steady hold) timers so steady
+    // holds don't wake the network thread 125 extra no-op times/sec!
+    let mut fast_input_tick = tokio::time::interval(Duration::from_millis(4));
+    fast_input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut steady_input_tick = tokio::time::interval(Duration::from_millis(8));
+    steady_input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Reusable pinned sleep timer avoids allocating & inserting a new timer wheel entry on every UDP packet.
     let mut timer_sleep = std::pin::pin!(tokio::time::sleep(Duration::from_secs(1)));
@@ -1219,11 +1240,6 @@ async fn run_session_inner(
                             );
 
                             if let Some(ref video_tx) = sinks.video_tx {
-                                if let Some(ref buf_rx) = sinks.video_buf_rx {
-                                    while let Ok(buf) = buf_rx.try_recv() {
-                                        depacketizer.recycle_buffer(buf);
-                                    }
-                                }
                                 let dep_out = depacketizer.push_rtp(
                                     pkt.timestamp,
                                     pkt.header.sequence_number,
@@ -1234,18 +1250,27 @@ async fn run_session_inner(
                                 if dep_out.request_pli {
                                     pending_pli_request = true;
                                 }
-                                for au in dep_out.frames {
-                                    match video_tx.try_send(au) {
-                                        Ok(()) => {}
-                                        Err(TrySendError::Full(dropped_au)) => {
-                                            // Decode thread fell behind: recycle buffer, drop frame & resync on IDR
-                                            depacketizer.recycle_buffer(dropped_au.annex_b);
-                                            debug!("Video decode queue full; requesting IDR resync");
-                                            depacketizer.reset_wait_for_idr();
-                                            pending_pli_request = true;
+                                if !dep_out.frames.is_empty() {
+                                    // Drain recycled decode buffers once per emitted frame (60 Hz)
+                                    // instead of on every RTP packet (~2500 Hz -> 40x fewer mpsc checks!)
+                                    if let Some(ref buf_rx) = sinks.video_buf_rx {
+                                        while let Ok(buf) = buf_rx.try_recv() {
+                                            depacketizer.recycle_buffer(buf);
                                         }
-                                        Err(TrySendError::Disconnected(_)) => {
-                                            should_exit = true;
+                                    }
+                                    for au in dep_out.frames {
+                                        match video_tx.try_send(au) {
+                                            Ok(()) => {}
+                                            Err(TrySendError::Full(dropped_au)) => {
+                                                // Decode thread fell behind: recycle buffer, drop frame & resync on IDR
+                                                depacketizer.recycle_buffer(dropped_au.annex_b);
+                                                debug!("Video decode queue full; requesting IDR resync");
+                                                depacketizer.reset_wait_for_idr();
+                                                pending_pli_request = true;
+                                            }
+                                            Err(TrySendError::Disconnected(_)) => {
+                                                should_exit = true;
+                                            }
                                         }
                                     }
                                 }
@@ -1429,7 +1454,7 @@ async fn run_session_inner(
         if let Some(msg) = outbound_dc_queue.pop_front()
             && let Some(mut ch) = rtc.channel(msg.channel_id)
         {
-            match ch.write(msg.binary, &msg.payload) {
+            match ch.write(msg.binary, msg.payload.as_slice()) {
                 Ok(true) => {}
                 Ok(false) => {
                     outbound_dc_queue.push_front(msg);
@@ -1565,11 +1590,10 @@ async fn run_session_inner(
                     if now >= release_at {
                         input_state.input_seq = input_state.input_seq.wrapping_add(1);
                         let uptime_ms = session_epoch.elapsed().as_secs_f64() * 1000.0;
-                        let pkt = input::encode_gamepad_packet(
+                        let pkt = input::encode_single_gamepad_packet(
                             input_state.input_seq,
                             uptime_ms,
-                            &[neutral_frame],
-                            &[],
+                            &neutral_frame,
                         );
                         enqueue_live_gamepad(&mut outbound_dc_queue, input_id, pkt);
                         input_state.last_gamepad_sent = now;
@@ -1585,11 +1609,10 @@ async fn run_session_inner(
                         let uptime_ms = session_epoch.elapsed().as_secs_f64() * 1000.0;
                         let nexus_frame =
                             input::GamepadInputFrame::with_button(0, input::GamepadButtons::NEXUS);
-                        let pkt = input::encode_gamepad_packet(
+                        let pkt = input::encode_single_gamepad_packet(
                             input_state.input_seq,
                             uptime_ms,
-                            &[nexus_frame],
-                            &[],
+                            &nexus_frame,
                         );
                         enqueue_live_gamepad(&mut outbound_dc_queue, input_id, pkt);
                         input_state.last_gamepad_sent = now;
@@ -1611,11 +1634,10 @@ async fn run_session_inner(
                     } else if !repeat_sent && now >= repeat_at {
                         input_state.input_seq = input_state.input_seq.wrapping_add(1);
                         let uptime_ms = session_epoch.elapsed().as_secs_f64() * 1000.0;
-                        let pkt = input::encode_gamepad_packet(
+                        let pkt = input::encode_single_gamepad_packet(
                             input_state.input_seq,
                             uptime_ms,
-                            &[neutral_frame],
-                            &[],
+                            &neutral_frame,
                         );
                         enqueue_live_gamepad(&mut outbound_dc_queue, input_id, pkt);
                         input_state.last_gamepad_sent = now;
@@ -1672,12 +1694,14 @@ async fn run_session_inner(
             .as_mut()
             .reset(tokio::time::Instant::from_std(now + wait_duration));
 
-        let need_input_tick = input_started
+        let need_fast_input_tick = input_started
             && (input_state.active_input_hold.is_some()
                 || input_state.gamepad_dirty
-                || input_state.live_gamepad_state != neutral_frame
-                || input_state.neutral_tail_sends > 0
                 || test_button_fire_at.is_some());
+        let need_steady_input_tick = input_started
+            && !need_fast_input_tick
+            && (input_state.live_gamepad_state != neutral_frame
+                || input_state.neutral_tail_sends > 0);
 
         let _ = (audio_mid, video_mid);
 
@@ -1719,9 +1743,8 @@ async fn run_session_inner(
                     }
                 }
             }
-            _ = input_tick.tick(), if need_input_tick => {
+            _ = fast_input_tick.tick(), if need_fast_input_tick => {
                 let now = Instant::now();
-                // Trigger scripted --test-input tap once ready
                 if let (Some(btn), Some(fire_at)) = (test_button_pending, test_button_fire_at)
                     && now >= fire_at
                 {
@@ -1736,11 +1759,10 @@ async fn run_session_inner(
                     let uptime_ms = session_epoch.elapsed().as_secs_f64() * 1000.0;
                     if now < release_at {
                         let frame = input::GamepadInputFrame::with_button(0, buttons);
-                        let pkt = input::encode_gamepad_packet(input_state.input_seq, uptime_ms, &[frame], &[]);
+                        let pkt = input::encode_single_gamepad_packet(input_state.input_seq, uptime_ms, &frame);
                         enqueue_live_gamepad(&mut outbound_dc_queue, input_id, pkt);
                     } else {
-                        let frame = neutral_frame;
-                        let pkt = input::encode_gamepad_packet(input_state.input_seq, uptime_ms, &[frame], &[]);
+                        let pkt = input::encode_single_gamepad_packet(input_state.input_seq, uptime_ms, &neutral_frame);
                         enqueue_live_gamepad(&mut outbound_dc_queue, input_id, pkt);
                         input_state.active_input_hold = None;
                         println!("[INPUT] Released test/interactive button (neutral frame sent).");
@@ -1749,30 +1771,32 @@ async fn run_session_inner(
                 } else if input_state.gamepad_dirty
                     && now.saturating_duration_since(input_state.last_gamepad_sent) >= Duration::from_millis(4)
                 {
-                    // Flush pending coalesced analog stick movement at up to 250 Hz
+                    // Flush pending coalesced analog stick movement at up to 250 Hz (0 heap allocs!)
                     input_state.input_seq = input_state.input_seq.wrapping_add(1);
                     let uptime_ms = session_epoch.elapsed().as_secs_f64() * 1000.0;
-                    let pkt = input::encode_gamepad_packet(
+                    let pkt = input::encode_single_gamepad_packet(
                         input_state.input_seq,
                         uptime_ms,
-                        &[input_state.live_gamepad_state],
-                        &[],
+                        &input_state.live_gamepad_state,
                     );
                     enqueue_live_gamepad(&mut outbound_dc_queue, input_id, pkt);
                     input_state.last_gamepad_sent = now;
                     input_state.last_sent_buttons = input_state.live_gamepad_state.buttons;
                     input_state.gamepad_dirty = false;
-                } else if input_state.live_gamepad_state != neutral_frame
+                }
+            }
+            _ = steady_input_tick.tick(), if need_steady_input_tick => {
+                let now = Instant::now();
+                if input_state.live_gamepad_state != neutral_frame
                     && now.saturating_duration_since(input_state.last_gamepad_sent) >= Duration::from_millis(8)
                 {
-                    // Steady 125 Hz cadence while sticks/buttons/triggers are held active (never double-sends)
+                    // Steady 125 Hz cadence while sticks/buttons/triggers are held active (0 heap allocs!)
                     input_state.input_seq = input_state.input_seq.wrapping_add(1);
                     let uptime_ms = session_epoch.elapsed().as_secs_f64() * 1000.0;
-                    let pkt = input::encode_gamepad_packet(
+                    let pkt = input::encode_single_gamepad_packet(
                         input_state.input_seq,
                         uptime_ms,
-                        &[input_state.live_gamepad_state],
-                        &[],
+                        &input_state.live_gamepad_state,
                     );
                     enqueue_live_gamepad(&mut outbound_dc_queue, input_id, pkt);
                     input_state.last_gamepad_sent = now;
@@ -1783,11 +1807,10 @@ async fn run_session_inner(
                     input_state.neutral_tail_sends -= 1;
                     input_state.input_seq = input_state.input_seq.wrapping_add(1);
                     let uptime_ms = session_epoch.elapsed().as_secs_f64() * 1000.0;
-                    let pkt = input::encode_gamepad_packet(
+                    let pkt = input::encode_single_gamepad_packet(
                         input_state.input_seq,
                         uptime_ms,
-                        &[input_state.live_gamepad_state],
-                        &[],
+                        &input_state.live_gamepad_state,
                     );
                     enqueue_live_gamepad(&mut outbound_dc_queue, input_id, pkt);
                     input_state.last_gamepad_sent = now;

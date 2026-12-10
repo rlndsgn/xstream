@@ -143,7 +143,7 @@ class XStreamXrActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val isGamepad = QuestServices.isGamepadSource(event.source)
-        val devName = event.device?.name ?: ""
+        val devName = QuestServices.deviceNameOnce(event.deviceId, event)
         if (isGamepad && event.deviceId > 0) {
             QuestServices.activeGamepadDeviceId = event.deviceId
         }
@@ -180,7 +180,7 @@ class XStreamXrActivity : Activity() {
             QuestServices.extractGamepadAxes(event, axesScratch)
             nativeOnXrGamepadAxes(
                 event.deviceId,
-                event.device?.name ?: "",
+                QuestServices.deviceNameOnce(event.deviceId, event),
                 axesScratch[0],
                 axesScratch[1],
                 axesScratch[2],

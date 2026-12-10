@@ -510,7 +510,7 @@ pub extern "C" fn xb_android_rust_on_pointer_event(
     };
     let h_ref = hub();
     if let Ok(mut g) = h_ref.state.lock() {
-        g.win_events.push_back(RawAndroidWinEvent {
+        let ev = RawAndroidWinEvent {
             kind: win_kind,
             key: scroll_y,
             mods: 0,
@@ -518,7 +518,16 @@ pub extern "C" fn xb_android_rust_on_pointer_event(
             width: norm_x.min(10_000),
             height: norm_y.min(10_000),
             char_code: 0,
-        });
+        };
+        // Coalesce rapid 72-90 Hz Quest laser hover events in-place so the queue never floods
+        if win_kind == WIN_EVENT_MOUSE_MOVE
+            && let Some(back) = g.win_events.back_mut()
+            && back.kind == WIN_EVENT_MOUSE_MOVE
+        {
+            *back = ev;
+        } else {
+            g.win_events.push_back(ev);
+        }
         g.wake_seq = g.wake_seq.wrapping_add(1);
     }
     h_ref.cvar.notify_all();
@@ -558,6 +567,7 @@ pub struct InputManager {
     chord_long_fired: bool,
     menu_nav: MenuNavTracker,
     last_pad_buttons: GamepadButtons,
+    rumble_active: bool,
     last_change_gen: u64,
     cached_pads: Vec<AndroidPadSlot>,
     last_merged: GamepadInputFrame,
@@ -573,6 +583,7 @@ impl InputManager {
             chord_long_fired: false,
             menu_nav: MenuNavTracker::default(),
             last_pad_buttons: GamepadButtons::NONE,
+            rumble_active: false,
             last_change_gen: 0,
             cached_pads: Vec::new(),
             last_merged: GamepadInputFrame::neutral(0),
@@ -619,12 +630,15 @@ impl InputManager {
         let Ok(g) = hub().state.lock() else {
             return false;
         };
-        let changed = g.change_gen != self.last_change_gen;
+        if g.change_gen == self.last_change_gen {
+            // Fast path: 0 String heap clones & 0 sorts when controller state is unchanged!
+            return false;
+        }
         self.last_change_gen = g.change_gen;
         self.cached_pads.clear();
         self.cached_pads.extend(g.pads.values().cloned());
         self.cached_pads.sort_by_key(|p| p.id);
-        changed
+        true
     }
 
     pub fn tick_chord_timer(&mut self) -> AppAction {
@@ -775,6 +789,7 @@ impl InputManager {
     }
 
     pub fn stop_rumble(&mut self) {
+        self.rumble_active = false;
         unsafe { xb_android_stop_rumble() };
     }
 
@@ -792,6 +807,7 @@ impl InputManager {
         let gain = self.rumble_gain.clamp(0.0, 1.5);
         let left = (left_pct * gain).clamp(0.0, 0.45);
         let right = (right_pct * gain).clamp(0.0, 0.50);
+        self.rumble_active = true;
         unsafe { xb_android_rumble(left, right, dur_ms) };
     }
 
@@ -804,7 +820,9 @@ impl InputManager {
             && vib.left_trigger_motor_percent <= 0.001
             && vib.right_trigger_motor_percent <= 0.001;
         if all_zero || self.rumble_gain <= 0.0 {
-            self.stop_rumble();
+            if self.rumble_active {
+                self.stop_rumble();
+            }
             return;
         }
 
@@ -830,6 +848,7 @@ impl InputManager {
                 (c.powf(0.75) * self.rumble_gain).clamp(0.0, 1.0)
             }
         };
+        self.rumble_active = true;
         unsafe { xb_android_rumble(scale(left_raw), scale(right_raw), duration_ms) };
     }
 

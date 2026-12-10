@@ -115,6 +115,9 @@ static int open_aaudio_stream(XbAAudio *aa, char *err_buf, size_t err_buf_len) {
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
     AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MOVIE);
+    /* 256 frames @ 48 kHz = 5.33 ms callback cadence (~187 Hz vs 500 Hz burst):
+     * cuts RT audio CPU wakeups ~2.5x while remaining 7x tighter than our 38 ms jitter buffer. */
+    AAudioStreamBuilder_setFramesPerDataCallback(builder, 256);
     AAudioStreamBuilder_setDataCallback(builder, aaudio_data_cb, aa);
     AAudioStreamBuilder_setErrorCallback(builder, aaudio_error_cb, aa);
 

@@ -392,7 +392,9 @@ int32_t xb_video_decoder_decode(
     }
     *out_frame = NULL;
 
-    extract_sps_pps(dec, data, len);
+    if (!dec->configured) {
+        extract_sps_pps(dec, data, len);
+    }
 
     int start_rc = ensure_codec_started(dec, err_buf, err_buf_len);
     if (start_rc < 0) {
@@ -420,6 +422,10 @@ int32_t xb_video_decoder_decode(
             snprintf(err_buf, err_buf_len, "AMediaCodec_queueInputBuffer failed (%d)", (int)qst);
             return -1;
         }
+    } else {
+        /* Never silently drop a P-frame (would corrupt reference chain until next IDR) */
+        snprintf(err_buf, err_buf_len, "AMediaCodec_dequeueInputBuffer timed out (%zd)", in_idx);
+        return -1;
     }
 
     /* Snapshot image listener generation BEFORE releasing decoded output onto AImageReader */
@@ -427,7 +433,8 @@ int32_t xb_video_decoder_decode(
     uint64_t gen_before = dec->img_avail_gen;
     pthread_mutex_unlock(&dec->img_lock);
 
-    /* Drain output buffers (first wait up to 6 ms so low-latency 1-in-1-out returns immediately) */
+    /* Drain output buffer (1-in-1-out low-latency mode: stop immediately once a frame renders
+     * to avoid a redundant 60 Hz MediaCodec Binder IPC!) */
     bool rendered_any = false;
     int64_t timeout_us = 6000;
     for (int iter = 0; iter < 8; ++iter) {
@@ -438,6 +445,7 @@ int32_t xb_video_decoder_decode(
         if (out_idx >= 0) {
             AMediaCodec_releaseOutputBuffer(dec->codec, (size_t)out_idx, true);
             rendered_any = true;
+            break;
         } else if (out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             update_output_dims_from_format(dec);
             timeout_us = 4000;
@@ -452,17 +460,20 @@ int32_t xb_video_decoder_decode(
         return 0;
     }
 
-    /* Zero-CPU-poll wait on event-driven AImageReader_ImageListener (up to 4 ms cap) */
+    /* Zero-CPU-poll wait on event-driven AImageReader_ImageListener (up to 4 ms cap,
+     * proper while-loop against spurious futex wakeups!) */
     AImage *image = NULL;
     int fence_fd = -1;
     media_status_t ist = AImageReader_acquireLatestImageAsync(dec->reader, &image, &fence_fd);
     if (ist != AMEDIA_OK || !image) {
+        struct timespec deadline;
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        add_ms_to_timespec(&deadline, 4);
         pthread_mutex_lock(&dec->img_lock);
-        if (dec->img_avail_gen == gen_before) {
-            struct timespec deadline;
-            clock_gettime(CLOCK_MONOTONIC, &deadline);
-            add_ms_to_timespec(&deadline, 4);
-            pthread_cond_timedwait(&dec->img_cond, &dec->img_lock, &deadline);
+        while (dec->img_avail_gen == gen_before) {
+            if (pthread_cond_timedwait(&dec->img_cond, &dec->img_lock, &deadline) != 0) {
+                break;
+            }
         }
         pthread_mutex_unlock(&dec->img_lock);
 
@@ -495,14 +506,8 @@ int32_t xb_video_decoder_decode(
         }
     }
 
-    AHardwareBuffer_Desc desc;
-    memset(&desc, 0, sizeof(desc));
-    AHardwareBuffer_describe(ahb, &desc);
-
-    uint32_t w = dec->out_width > 0 ? dec->out_width : desc.width;
-    uint32_t h = dec->out_height > 0 ? dec->out_height : desc.height;
-    if (w == 0) w = 1920;
-    if (h == 0) h = 1080;
+    uint32_t w = dec->out_width > 0 ? dec->out_width : 1920;
+    uint32_t h = dec->out_height > 0 ? dec->out_height : 1080;
 
     XbDecodedFrame *frame = (XbDecodedFrame *)calloc(1, sizeof(XbDecodedFrame));
     if (!frame) {

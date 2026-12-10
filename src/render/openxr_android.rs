@@ -88,6 +88,7 @@ struct CachedAhbImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    desc_set: vk::DescriptorSet,
     width: u32,
     height: u32,
 }
@@ -98,9 +99,10 @@ struct StereoYcbcrState {
     sampler: vk::Sampler,
     video_set_layout: vk::DescriptorSetLayout,
     desc_pool: vk::DescriptorPool,
-    video_desc_set: vk::DescriptorSet,
+    fallback_desc_set: vk::DescriptorSet,
     stereo_pipeline_layout: vk::PipelineLayout,
     stereo_pipeline: vk::Pipeline,
+    flat_pipeline: vk::Pipeline,
     downscale_pipeline_layout: vk::PipelineLayout,
     downscale_pipeline: vk::Pipeline,
 }
@@ -146,6 +148,7 @@ struct DownscaleTarget {
     readback_buf: vk::Buffer,
     readback_mem: vk::DeviceMemory,
     readback_ptr: *const u8,
+    readback_coherent: bool,
     pending_readback: bool,
 }
 
@@ -680,48 +683,43 @@ impl OpenXrStereoSession {
     }
 
     /// Renders a decoded zero-copy `AHardwareBuffer` Xbox video frame into our OpenXR stereo quad/cylinder.
-    pub fn present_video_frame(
+    ///
+    /// Waits on the previous GPU fence and dispatches any ready AI downscale readback BEFORE sleeping
+    /// in `xrWaitFrame()`, then calls `take_fresher()` immediately after `xrWaitFrame()` wakes so any
+    /// newly decoded frame is shown with minimum motion-to-photon latency.
+    pub fn present_video_frame<F>(
         &mut self,
-        frame: Arc<DecodedFrame>,
+        mut frame: Arc<DecodedFrame>,
         hud_overlay: Option<(&[u8], bool)>,
-    ) -> Result<XrFrameStatus> {
+        take_fresher: F,
+    ) -> Result<(XrFrameStatus, Arc<DecodedFrame>)>
+    where
+        F: FnOnce() -> Option<DecodedFrame>,
+    {
         match self.poll_xr_events()? {
-            XrFrameStatus::Exited => return Ok(XrFrameStatus::Exited),
-            XrFrameStatus::SessionIdle => return Ok(XrFrameStatus::SessionIdle),
+            XrFrameStatus::Exited => return Ok((XrFrameStatus::Exited, frame)),
+            XrFrameStatus::SessionIdle => return Ok((XrFrameStatus::SessionIdle, frame)),
             XrFrameStatus::Rendered => {}
         }
 
         let settings = quest_xr::get_settings();
         self.sync_passthrough_state(settings.environment);
 
-        let Some(ahb_void) = frame.ahardware_buffer() else {
-            return Ok(XrFrameStatus::SessionIdle);
-        };
-        let ahb_ptr = ahb_void.cast::<vk::AHardwareBuffer>();
-
-        let wait_t0 = Instant::now();
-        let frame_state = self.frame_waiter.wait().context("xrWaitFrame failed")?;
-        self.last_wait_us = wait_t0.elapsed().as_micros() as u64;
-        self.frame_stream.begin().context("xrBeginFrame failed")?;
-
-        if !frame_state.should_render {
-            self.frame_stream
-                .end(frame_state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[])
-                .context("xrEndFrame (empty) failed")?;
-            return Ok(XrFrameStatus::SessionIdle);
-        }
-
+        // Wait on previous GPU submission BEFORE xrWaitFrame() so we can immediately hand off any
+        // finished AI downscale readback to DepthEstimator.kt during the 11-14ms xrWaitFrame() sleep!
         unsafe {
             self.vk_owner.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
         }
-        // Start active CPU timer AFTER GPU fence wait so ADPF Power HAL never boosts clocks for GPU sleep!
-        let cpu_t0 = Instant::now();
-
-        // If the previous frame ran a GPU downscale for AI Stereo 3D, hand those already-ready
-        // bytes to DepthEstimator.kt on the background thread (0 ms GPU stall!).
         if self.downscale.pending_readback {
             self.downscale.pending_readback = false;
             if settings.ai_3d.is_enabled() && !settings.native_sbs {
+                if !self.downscale.readback_coherent {
+                    let range = [vk::MappedMemoryRange::default()
+                        .memory(self.downscale.readback_mem)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE)];
+                    let _ = unsafe { self.vk_owner.device.invalidate_mapped_memory_ranges(&range) };
+                }
                 let ds_w = self.downscale.width;
                 let ds_h = self.downscale.height;
                 let bytes = unsafe {
@@ -736,7 +734,32 @@ impl OpenXrStereoSession {
             }
         }
 
-        // Resize GPU downscale target cleanly when user cycles AI 3D Detail (224 / 280 / 336)
+        let wait_t0 = Instant::now();
+        let frame_state = self.frame_waiter.wait().context("xrWaitFrame failed")?;
+        self.last_wait_us = wait_t0.elapsed().as_micros() as u64;
+        self.frame_stream.begin().context("xrBeginFrame failed")?;
+
+        if !frame_state.should_render {
+            self.frame_stream
+                .end(frame_state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[])
+                .context("xrEndFrame (empty) failed")?;
+            return Ok((XrFrameStatus::SessionIdle, frame));
+        }
+
+        // Swap in a fresher frame if one finished decoding during the xrWaitFrame() compositor sleep!
+        if let Some(newer) = take_fresher() {
+            frame = Arc::new(newer);
+        }
+
+        let Some(ahb_void) = frame.ahardware_buffer() else {
+            self.frame_stream
+                .end(frame_state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[])
+                .context("xrEndFrame (no-ahb) failed")?;
+            return Ok((XrFrameStatus::SessionIdle, frame));
+        };
+        let ahb_ptr = ahb_void.cast::<vk::AHardwareBuffer>();
+
+        // Resize GPU downscale target cleanly when user cycles AI 3D Detail (224 / 280 / 336 / 448)
         let (want_ds_w, want_ds_h) = settings.ai_detail.dims();
         if self.downscale.width != want_ds_w || self.downscale.height != want_ds_h {
             unsafe {
@@ -756,15 +779,15 @@ impl OpenXrStereoSession {
         }
         self.pinned_frame = None;
 
-        // Zero-allocation AHB cache lookup / import
+        // Zero-allocation AHB cache lookup / import (with pre-bound per-AHB VkDescriptorSet!)
         let ahb_id = frame.ahardware_buffer_id();
         let cache_key = ahb_id.map(|id| (id, frame.width, frame.height));
         let cache_hit = cache_key
             .is_some_and(|k| self.ycbcr.is_some() && self.ahb_cache.contains_key(&k));
 
-        let (vid_image, vid_view, uncached_to_store) = if cache_hit {
+        let (vid_image, vid_desc_set, uncached_to_store) = if cache_hit {
             let entry = self.ahb_cache.get(&cache_key.unwrap()).unwrap();
-            (entry.image, entry.view, None)
+            (entry.image, entry.desc_set, None)
         } else {
             let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
             let (alloc_size, mem_type_bits) = {
@@ -817,8 +840,16 @@ impl OpenXrStereoSession {
                 self.clear_ahb_cache();
             }
 
-            let conv = self.ycbcr.as_ref().expect("ycbcr ready").conversion;
-            let imported = import_ahb_image(
+            let (conv, desc_pool, video_set_layout, fallback_desc_set) = {
+                let y = self.ycbcr.as_ref().expect("ycbcr ready");
+                (
+                    y.conversion,
+                    y.desc_pool,
+                    y.video_set_layout,
+                    y.fallback_desc_set,
+                )
+            };
+            let mut imported = import_ahb_image(
                 &self.vk_owner.instance,
                 self.vk_phys,
                 &self.vk_owner.device,
@@ -830,28 +861,42 @@ impl OpenXrStereoSession {
                 &fmt_props,
                 conv,
             )?;
-            if let Some(key) = cache_key {
-                let (img, view) = (imported.image, imported.view);
-                self.ahb_cache.insert(key, imported);
-                (img, view, None)
+            let desc_set = if cache_key.is_some() {
+                let layouts = [video_set_layout];
+                unsafe {
+                    self.vk_owner
+                        .device
+                        .allocate_descriptor_sets(
+                            &vk::DescriptorSetAllocateInfo::default()
+                                .descriptor_pool(desc_pool)
+                                .set_layouts(&layouts),
+                        )
+                        .map(|v| v[0])
+                        .unwrap_or(fallback_desc_set)
+                }
             } else {
-                let (img, view) = (imported.image, imported.view);
-                (img, view, Some(imported))
-            }
-        };
-
-        {
-            let ycbcr = self.ycbcr.as_ref().expect("ycbcr ready");
+                fallback_desc_set
+            };
             let img_desc = [vk::DescriptorImageInfo::default()
-                .image_view(vid_view)
+                .image_view(imported.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let writes = [vk::WriteDescriptorSet::default()
-                .dst_set(ycbcr.video_desc_set)
+                .dst_set(desc_set)
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&img_desc)];
             unsafe { self.vk_owner.device.update_descriptor_sets(&writes, &[]) };
-        }
+            imported.desc_set = desc_set;
+
+            if let Some(key) = cache_key {
+                let img = imported.image;
+                self.ahb_cache.insert(key, imported);
+                (img, desc_set, None)
+            } else {
+                let img = imported.image;
+                (img, desc_set, Some(imported))
+            }
+        };
 
         let mut has_decode_wait = false;
         if let Some(fence_fd) = frame.take_ahb_acquire_fence() {
@@ -892,7 +937,7 @@ impl OpenXrStereoSession {
             0.0
         };
 
-        // Acquire OpenXR swapchain image(s)
+        // Acquire OpenXR swapchain image(s) BEFORE starting ADPF active-CPU timer
         let left_idx = self.left_sc.swapchain.acquire_image()? as usize;
         self.left_sc.swapchain.wait_image(xr::Duration::INFINITE)?;
         let right_idx = if stereo_active {
@@ -906,6 +951,9 @@ impl OpenXrStereoSession {
         } else {
             None
         };
+
+        // Start active CPU timer AFTER swapchain waits & stop BEFORE xrEndFrame() for clean ADPF clocks!
+        let cpu_t0 = Instant::now();
 
         // Backpressure-driven GPU downscale: only downscale when the AI worker is ready for
         // its next frame (or every 120ms while static so we wake up promptly on movement).
@@ -974,7 +1022,7 @@ impl OpenXrStereoSession {
                 &[ahb_barrier],
             );
 
-            // Upload latest AI depth map (28 KB) if updated
+            // Upload latest AI depth map if updated
             if depth_upload_needed {
                 self.depth_tex.record_upload(&self.vk_owner.device, cmd);
             }
@@ -1033,7 +1081,7 @@ impl OpenXrStereoSession {
                     vk::PipelineBindPoint::GRAPHICS,
                     ycbcr.downscale_pipeline_layout,
                     0,
-                    &[ycbcr.video_desc_set],
+                    &[vid_desc_set],
                     &[],
                 );
                 let ds_push = DownscalePushConstants {
@@ -1107,6 +1155,7 @@ impl OpenXrStereoSession {
                 pw,
                 ph,
                 ycbcr,
+                vid_desc_set,
                 self.depth_tex.desc_set,
                 &self.mesh_indices,
                 &self.hud_overlay,
@@ -1133,6 +1182,7 @@ impl OpenXrStereoSession {
                     pw,
                     ph,
                     ycbcr,
+                    vid_desc_set,
                     self.depth_tex.desc_set,
                     &self.mesh_indices,
                     &self.hud_overlay,
@@ -1167,8 +1217,10 @@ impl OpenXrStereoSession {
                 .queue_submit(self.vk_queue, &submit, self.fence)?;
         }
 
+        let submit_us = cpu_t0.elapsed().as_micros() as u64;
+
         self.uncached_video = uncached_to_store;
-        self.pinned_frame = Some(frame);
+        self.pinned_frame = Some(Arc::clone(&frame));
 
         self.left_sc.swapchain.release_image()?;
         if right_idx.is_some()
@@ -1184,8 +1236,8 @@ impl OpenXrStereoSession {
         )?;
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
-        self.last_submit_us = cpu_t0.elapsed().as_micros() as u64;
-        Ok(XrFrameStatus::Rendered)
+        self.last_submit_us = submit_us;
+        Ok((XrFrameStatus::Rendered, frame))
     }
 
     /// Renders a flat 2D RGBA image (Boot Console or Cloud UI) onto our floating OpenXR screen.
@@ -1218,7 +1270,8 @@ impl OpenXrStereoSession {
             if let Some(mut old) = self.ui_overlay.take() {
                 old.destroy(&self.vk_owner.device);
             }
-            let nearest = img_w == BOOT_WIDTH && img_h == BOOT_HEIGHT;
+            // Boot/Cloud UI textures are opaque full-panel surfaces — disable alpha blending!
+            let _is_boot = img_w == BOOT_WIDTH && img_h == BOOT_HEIGHT;
             self.ui_overlay = Some(OverlayQuad::new(
                 &self.vk_owner.instance,
                 self.vk_phys,
@@ -1226,7 +1279,7 @@ impl OpenXrStereoSession {
                 self.render_pass,
                 img_w,
                 img_h,
-                !nearest,
+                false,
                 self.is_srgb_swapchain,
             )?);
         }
@@ -1385,20 +1438,29 @@ impl OpenXrStereoSession {
                     .aspect_ratio(16.0 / 9.0)
             });
 
-            let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(3);
+            let mut layers: [&xr::CompositionLayerBase<'_, xr::Vulkan>; 3] =
+                [&cyl_left, &cyl_left, &cyl_left];
+            let mut n_layers = 0usize;
             if let Some(ref pt) = pt_raw {
                 let pt_base: &xr::CompositionLayerBase<'_, xr::Vulkan> =
                     unsafe { &*(pt as *const _ as *const xr::CompositionLayerBase<'_, xr::Vulkan>) };
-                layers.push(pt_base);
+                layers[n_layers] = pt_base;
+                n_layers += 1;
             }
-            layers.push(&cyl_left);
+            layers[n_layers] = &cyl_left;
+            n_layers += 1;
             if stereo_ready
                 && let Some(ref cr) = cyl_right
             {
-                layers.push(cr);
+                layers[n_layers] = cr;
+                n_layers += 1;
             }
             self.frame_stream
-                .end(display_time, xr::EnvironmentBlendMode::OPAQUE, &layers)
+                .end(
+                    display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &layers[..n_layers],
+                )
                 .context("xrEndFrame (cylinder) failed")?;
         } else {
             // Crisp flat cinema screen 2.0m in front of the viewer (~2.6m wide x 1.46m tall)
@@ -1435,27 +1497,50 @@ impl OpenXrStereoSession {
                     .size(quad_size)
             });
 
-            let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::with_capacity(3);
+            let mut layers: [&xr::CompositionLayerBase<'_, xr::Vulkan>; 3] =
+                [&quad_left, &quad_left, &quad_left];
+            let mut n_layers = 0usize;
             if let Some(ref pt) = pt_raw {
                 let pt_base: &xr::CompositionLayerBase<'_, xr::Vulkan> =
                     unsafe { &*(pt as *const _ as *const xr::CompositionLayerBase<'_, xr::Vulkan>) };
-                layers.push(pt_base);
+                layers[n_layers] = pt_base;
+                n_layers += 1;
             }
-            layers.push(&quad_left);
+            layers[n_layers] = &quad_left;
+            n_layers += 1;
             if stereo_ready
                 && let Some(ref qr) = quad_right
             {
-                layers.push(qr);
+                layers[n_layers] = qr;
+                n_layers += 1;
             }
             self.frame_stream
-                .end(display_time, xr::EnvironmentBlendMode::OPAQUE, &layers)
+                .end(
+                    display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &layers[..n_layers],
+                )
                 .context("xrEndFrame (quad) failed")?;
         }
         Ok(())
     }
 
     fn clear_ahb_cache(&mut self) {
+        let pool_and_fallback = self
+            .ycbcr
+            .as_ref()
+            .map(|y| (y.desc_pool, y.fallback_desc_set));
         for (_, imp) in self.ahb_cache.drain() {
+            if let Some((pool, fallback)) = pool_and_fallback
+                && imp.desc_set != vk::DescriptorSet::null()
+                && imp.desc_set != fallback
+            {
+                let _ = unsafe {
+                    self.vk_owner
+                        .device
+                        .free_descriptor_sets(pool, &[imp.desc_set])
+                };
+            }
             destroy_cached_ahb(&self.vk_owner.device, imp);
         }
         if let Some(old) = self.uncached_video.take() {
@@ -1521,6 +1606,7 @@ unsafe fn record_eye_pass(
     panel_w: u32,
     panel_h: u32,
     ycbcr: &StereoYcbcrState,
+    vid_desc_set: vk::DescriptorSet,
     depth_desc_set: vk::DescriptorSet,
     mesh: &MeshIndexBuffer,
     hud: &OverlayQuad,
@@ -1563,7 +1649,16 @@ unsafe fn record_eye_pass(
     };
     unsafe {
         device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
-        device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, ycbcr.stereo_pipeline);
+        let use_3d_mesh = push.mode >= 1.5;
+        device.cmd_bind_pipeline(
+            cmd,
+            vk::PipelineBindPoint::GRAPHICS,
+            if use_3d_mesh {
+                ycbcr.stereo_pipeline
+            } else {
+                ycbcr.flat_pipeline
+            },
+        );
         device.cmd_set_viewport(cmd, 0, &[vp]);
         device.cmd_set_scissor(cmd, 0, &[sc]);
         device.cmd_bind_descriptor_sets(
@@ -1571,7 +1666,7 @@ unsafe fn record_eye_pass(
             vk::PipelineBindPoint::GRAPHICS,
             ycbcr.stereo_pipeline_layout,
             0,
-            &[ycbcr.video_desc_set, depth_desc_set],
+            &[vid_desc_set, depth_desc_set],
             &[],
         );
         let push_bytes = std::slice::from_raw_parts(
@@ -1585,8 +1680,13 @@ unsafe fn record_eye_pass(
             0,
             push_bytes,
         );
-        device.cmd_bind_index_buffer(cmd, mesh.buffer, 0, vk::IndexType::UINT32);
-        device.cmd_draw_indexed(cmd, mesh.index_count, 1, 0, 0, 0);
+        if use_3d_mesh {
+            device.cmd_bind_index_buffer(cmd, mesh.buffer, 0, vk::IndexType::UINT16);
+            device.cmd_draw_indexed(cmd, mesh.index_count, 1, 0, 0, 0);
+        } else {
+            // 2D XR Theater & Native SBS 3D: 3-vertex fullscreen triangle (0 mesh tris, 0 Z-buffer writes!)
+            device.cmd_draw(cmd, 3, 1, 0, 0);
+        }
 
         if draw_hud && hud.initialized {
             // Draw HUD / Quick Menu at zero disparity (identical physical size on 1080p & 1440p)
@@ -1780,19 +1880,39 @@ impl XrDepthBuffer {
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+                    .usage(
+                        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                            | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+                    )
                     .sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?
         };
         let req = unsafe { device.get_image_memory_requirements(image) };
+        // Prefer LAZILY_ALLOCATED memory so the D16_UNORM Z-buffer lives 100% in Adreno tile SRAM (0 RAM!).
         let mt = find_memory_type(
             instance,
             phys,
             req.memory_type_bits,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )?;
+            vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+        )
+        .or_else(|_| {
+            find_memory_type(
+                instance,
+                phys,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+            )
+        })
+        .or_else(|_| {
+            find_memory_type(
+                instance,
+                phys,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+        })?;
         let memory = unsafe {
             device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
@@ -1841,16 +1961,17 @@ impl MeshIndexBuffer {
         device: &ash::Device,
     ) -> Result<Self> {
         let stride = MESH_COLS + 1;
+        debug_assert!((MESH_COLS + 1) * (MESH_ROWS + 1) <= u32::from(u16::MAX));
         let index_count = MESH_COLS * MESH_ROWS * 6;
-        let mut indices = Vec::with_capacity(index_count as usize);
+        let mut indices: Vec<u16> = Vec::with_capacity(index_count as usize);
         for y in 0..MESH_ROWS {
             let row0 = y * stride;
             let row1 = (y + 1) * stride;
             for x in 0..MESH_COLS {
-                let i00 = row0 + x;
-                let i10 = row0 + x + 1;
-                let i01 = row1 + x;
-                let i11 = row1 + x + 1;
+                let i00 = (row0 + x) as u16;
+                let i10 = (row0 + x + 1) as u16;
+                let i01 = (row1 + x) as u16;
+                let i11 = (row1 + x + 1) as u16;
                 indices.push(i00);
                 indices.push(i10);
                 indices.push(i11);
@@ -1859,7 +1980,7 @@ impl MeshIndexBuffer {
                 indices.push(i01);
             }
         }
-        let byte_size = (indices.len() * std::mem::size_of::<u32>()) as u64;
+        let byte_size = (indices.len() * std::mem::size_of::<u16>()) as u64;
         let buffer = unsafe {
             device.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -2081,20 +2202,22 @@ fn create_stereo_ycbcr(
         )?
     };
 
+    let max_video_sets = (MAX_CACHED_AHB_IMAGES + 4) as u32;
     let pool_sizes = [vk::DescriptorPoolSize {
         ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-        descriptor_count: 1,
+        descriptor_count: max_video_sets,
     }];
     let desc_pool = unsafe {
         device.create_descriptor_pool(
             &vk::DescriptorPoolCreateInfo::default()
-                .max_sets(1)
+                .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                .max_sets(max_video_sets)
                 .pool_sizes(&pool_sizes),
             None,
         )?
     };
     let set_layouts = [video_set_layout];
-    let video_desc_set = unsafe {
+    let fallback_desc_set = unsafe {
         device.allocate_descriptor_sets(
             &vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(desc_pool)
@@ -2130,6 +2253,17 @@ fn create_stereo_ycbcr(
         false,
         Some(true),
     )?;
+    // Fast 3-vertex fullscreen triangle pipeline for 2D XR Theater & Native SBS 3D (depth test OFF)
+    let fs_vert_words = spirv::fullscreen_triangle_vert_spv();
+    let flat_pipeline = create_graphics_pipeline(
+        device,
+        xr_render_pass,
+        stereo_pipeline_layout,
+        &fs_vert_words,
+        &mesh_frag_words,
+        false,
+        Some(false),
+    )?;
 
     // Downscale pipeline: set 0 = video YCbCr -> 4x4 anti-aliased RGBA8888 target for AI depth
     let ds_sets = [video_set_layout];
@@ -2146,7 +2280,6 @@ fn create_stereo_ycbcr(
             None,
         )?
     };
-    let fs_vert_words = spirv::fullscreen_triangle_vert_spv();
     let ds_aa_words = bytes_to_u32_words(DOWNSCALE_AA_FRAG_SPV_BYTES);
     let downscale_pipeline = create_graphics_pipeline(
         device,
@@ -2164,9 +2297,10 @@ fn create_stereo_ycbcr(
         sampler,
         video_set_layout,
         desc_pool,
-        video_desc_set,
+        fallback_desc_set,
         stereo_pipeline_layout,
         stereo_pipeline,
+        flat_pipeline,
         downscale_pipeline_layout,
         downscale_pipeline,
     })
@@ -2174,6 +2308,7 @@ fn create_stereo_ycbcr(
 
 fn destroy_stereo_ycbcr(device: &ash::Device, y: &mut StereoYcbcrState) {
     unsafe {
+        device.destroy_pipeline(y.flat_pipeline, None);
         device.destroy_pipeline(y.stereo_pipeline, None);
         device.destroy_pipeline_layout(y.stereo_pipeline_layout, None);
         device.destroy_pipeline(y.downscale_pipeline, None);
@@ -2276,6 +2411,7 @@ fn import_ahb_image(
         image,
         memory,
         view,
+        desc_set: vk::DescriptorSet::null(),
         width,
         height,
     })
@@ -2454,7 +2590,7 @@ impl DepthTexture {
             .binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
         let set_layout = unsafe {
             device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -2606,7 +2742,7 @@ impl DepthTexture {
             device.cmd_pipeline_barrier(
                 cmd,
                 if self.initialized {
-                    vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
                 } else {
                     vk::PipelineStageFlags::TOP_OF_PIPE
                 },
@@ -2653,7 +2789,7 @@ impl DepthTexture {
             device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -2694,6 +2830,7 @@ impl DownscaleTarget {
         vk::Buffer,
         vk::DeviceMemory,
         *const u8,
+        bool,
     )> {
         let format = vk::Format::R8G8B8A8_UNORM;
         let image = unsafe {
@@ -2773,12 +2910,32 @@ impl DownscaleTarget {
             )?
         };
         let breq = unsafe { device.get_buffer_memory_requirements(readback_buf) };
-        let bmt = find_memory_type(
+        // Prefer HOST_CACHED for 10-30x faster CPU readback on ARM64 (invalidate before read if non-coherent).
+        let (bmt, readback_coherent) = if let Ok(mt) = find_memory_type(
             instance,
             phys,
             breq.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_CACHED
+                | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) {
+            (mt, true)
+        } else if let Ok(mt) = find_memory_type(
+            instance,
+            phys,
+            breq.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
+        ) {
+            (mt, false)
+        } else {
+            let mt = find_memory_type(
+                instance,
+                phys,
+                breq.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            (mt, true)
+        };
         let readback_mem = unsafe {
             device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
@@ -2799,6 +2956,7 @@ impl DownscaleTarget {
             readback_buf,
             readback_mem,
             readback_ptr,
+            readback_coherent,
         ))
     }
 
@@ -2840,8 +2998,16 @@ impl DownscaleTarget {
                 None,
             )?
         };
-        let (image, memory, view, framebuffer, readback_buf, readback_mem, readback_ptr) =
-            Self::alloc_backing(instance, phys, device, render_pass, width, height)?;
+        let (
+            image,
+            memory,
+            view,
+            framebuffer,
+            readback_buf,
+            readback_mem,
+            readback_ptr,
+            readback_coherent,
+        ) = Self::alloc_backing(instance, phys, device, render_pass, width, height)?;
         Ok(Self {
             width,
             height,
@@ -2853,6 +3019,7 @@ impl DownscaleTarget {
             readback_buf,
             readback_mem,
             readback_ptr,
+            readback_coherent,
             pending_readback: false,
         })
     }
@@ -2865,8 +3032,16 @@ impl DownscaleTarget {
         new_w: u32,
         new_h: u32,
     ) -> Result<()> {
-        let (image, memory, view, framebuffer, readback_buf, readback_mem, readback_ptr) =
-            Self::alloc_backing(instance, phys, device, self.render_pass, new_w, new_h)?;
+        let (
+            image,
+            memory,
+            view,
+            framebuffer,
+            readback_buf,
+            readback_mem,
+            readback_ptr,
+            readback_coherent,
+        ) = Self::alloc_backing(instance, phys, device, self.render_pass, new_w, new_h)?;
         unsafe {
             device.unmap_memory(self.readback_mem);
             device.destroy_buffer(self.readback_buf, None);
@@ -2885,6 +3060,7 @@ impl DownscaleTarget {
         self.readback_buf = readback_buf;
         self.readback_mem = readback_mem;
         self.readback_ptr = readback_ptr;
+        self.readback_coherent = readback_coherent;
         self.pending_readback = false;
         Ok(())
     }
@@ -3018,7 +3194,7 @@ impl OverlayQuad {
             .binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
         let set_layout = unsafe {
             device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -3127,7 +3303,7 @@ impl OverlayQuad {
             device.cmd_pipeline_barrier(
                 cmd,
                 if self.initialized {
-                    vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
                 } else {
                     vk::PipelineStageFlags::TOP_OF_PIPE
                 },
@@ -3174,7 +3350,7 @@ impl OverlayQuad {
             device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],

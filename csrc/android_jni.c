@@ -203,21 +203,27 @@ static JNIEnv *attach_jni_env(bool *out_detached) {
 }
 
 void xb_android_request_xr_mode(int32_t enable_xr) {
-    pthread_mutex_lock(&g_lock);
-    jobject act = g_activity;
-    jmethodID mid = g_mid_request_xr;
-    pthread_mutex_unlock(&g_lock);
-    if (!act || !mid) {
-        return;
-    }
     bool detach = false;
     JNIEnv *env = attach_jni_env(&detach);
     if (!env) {
         return;
     }
-    (*env)->CallVoidMethod(env, act, mid, (jboolean)(enable_xr != 0 ? JNI_TRUE : JNI_FALSE));
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    jobject act_local = NULL;
+    jmethodID mid = NULL;
+    pthread_mutex_lock(&g_lock);
+    if (g_activity && g_mid_request_xr) {
+        act_local = (*env)->NewLocalRef(env, g_activity);
+        mid = g_mid_request_xr;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (act_local && mid) {
+        (*env)->CallVoidMethod(env, act_local, mid, (jboolean)(enable_xr != 0 ? JNI_TRUE : JNI_FALSE));
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (act_local) {
+        (*env)->DeleteLocalRef(env, act_local);
     }
     if (detach) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
@@ -235,33 +241,39 @@ int32_t xb_android_read_power_telemetry(
     if (out_pct) *out_pct = -1;
     if (out_thermal) *out_thermal = 0;
 
-    pthread_mutex_lock(&g_lock);
-    jobject act = g_activity;
-    jmethodID mid = g_mid_read_power;
-    pthread_mutex_unlock(&g_lock);
-    if (!act || !mid) {
-        return 0;
-    }
     bool detach = false;
     JNIEnv *env = attach_jni_env(&detach);
     if (!env) {
         return 0;
     }
-    jintArray arr = (jintArray)(*env)->CallObjectMethod(env, act, mid);
-    int32_t ok = 0;
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-    } else if (arr && (*env)->GetArrayLength(env, arr) >= 4) {
-        jint vals[4] = {-1, 0, -1, 0};
-        (*env)->GetIntArrayRegion(env, arr, 0, 4, vals);
-        if (out_mw) *out_mw = (int32_t)vals[0];
-        if (out_charging) *out_charging = (int32_t)vals[1];
-        if (out_pct) *out_pct = (int32_t)vals[2];
-        if (out_thermal) *out_thermal = (int32_t)vals[3];
-        ok = 1;
+    jobject act_local = NULL;
+    jmethodID mid = NULL;
+    pthread_mutex_lock(&g_lock);
+    if (g_activity && g_mid_read_power) {
+        act_local = (*env)->NewLocalRef(env, g_activity);
+        mid = g_mid_read_power;
     }
-    if (arr) {
-        (*env)->DeleteLocalRef(env, arr);
+    pthread_mutex_unlock(&g_lock);
+    int32_t ok = 0;
+    if (act_local && mid) {
+        jintArray arr = (jintArray)(*env)->CallObjectMethod(env, act_local, mid);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        } else if (arr && (*env)->GetArrayLength(env, arr) >= 4) {
+            jint vals[4] = {-1, 0, -1, 0};
+            (*env)->GetIntArrayRegion(env, arr, 0, 4, vals);
+            if (out_mw) *out_mw = (int32_t)vals[0];
+            if (out_charging) *out_charging = (int32_t)vals[1];
+            if (out_pct) *out_pct = (int32_t)vals[2];
+            if (out_thermal) *out_thermal = (int32_t)vals[3];
+            ok = 1;
+        }
+        if (arr) {
+            (*env)->DeleteLocalRef(env, arr);
+        }
+    }
+    if (act_local) {
+        (*env)->DeleteLocalRef(env, act_local);
     }
     if (detach) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
@@ -270,21 +282,27 @@ int32_t xb_android_read_power_telemetry(
 }
 
 void xb_android_depth_set_enabled(int32_t enabled) {
-    pthread_mutex_lock(&g_lock);
-    jobject act = g_activity;
-    jmethodID mid = g_mid_depth_set_enabled;
-    pthread_mutex_unlock(&g_lock);
-    if (!act || !mid) {
-        return;
-    }
     bool detach = false;
     JNIEnv *env = attach_jni_env(&detach);
     if (!env) {
         return;
     }
-    (*env)->CallVoidMethod(env, act, mid, (jboolean)(enabled != 0 ? JNI_TRUE : JNI_FALSE));
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    jobject act_local = NULL;
+    jmethodID mid = NULL;
+    pthread_mutex_lock(&g_lock);
+    if (g_activity && g_mid_depth_set_enabled) {
+        act_local = (*env)->NewLocalRef(env, g_activity);
+        mid = g_mid_depth_set_enabled;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (act_local && mid) {
+        (*env)->CallVoidMethod(env, act_local, mid, (jboolean)(enabled != 0 ? JNI_TRUE : JNI_FALSE));
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (act_local) {
+        (*env)->DeleteLocalRef(env, act_local);
     }
     if (detach) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
@@ -330,21 +348,27 @@ void xb_android_depth_submit_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
 }
 
 void xb_android_rumble(float left, float right, uint32_t duration_ms) {
-    pthread_mutex_lock(&g_lock);
-    jobject act = g_activity;
-    jmethodID mid = g_mid_rumble;
-    pthread_mutex_unlock(&g_lock);
-    if (!act || !mid) {
-        return;
-    }
     bool detach = false;
     JNIEnv *env = attach_jni_env(&detach);
     if (!env) {
         return;
     }
-    (*env)->CallVoidMethod(env, act, mid, (jfloat)left, (jfloat)right, (jint)duration_ms);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    jobject act_local = NULL;
+    jmethodID mid = NULL;
+    pthread_mutex_lock(&g_lock);
+    if (g_activity && g_mid_rumble) {
+        act_local = (*env)->NewLocalRef(env, g_activity);
+        mid = g_mid_rumble;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (act_local && mid) {
+        (*env)->CallVoidMethod(env, act_local, mid, (jfloat)left, (jfloat)right, (jint)duration_ms);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (act_local) {
+        (*env)->DeleteLocalRef(env, act_local);
     }
     if (detach) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
@@ -352,21 +376,27 @@ void xb_android_rumble(float left, float right, uint32_t duration_ms) {
 }
 
 void xb_android_stop_rumble(void) {
-    pthread_mutex_lock(&g_lock);
-    jobject act = g_activity;
-    jmethodID mid = g_mid_stop_rumble;
-    pthread_mutex_unlock(&g_lock);
-    if (!act || !mid) {
-        return;
-    }
     bool detach = false;
     JNIEnv *env = attach_jni_env(&detach);
     if (!env) {
         return;
     }
-    (*env)->CallVoidMethod(env, act, mid);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    jobject act_local = NULL;
+    jmethodID mid = NULL;
+    pthread_mutex_lock(&g_lock);
+    if (g_activity && g_mid_stop_rumble) {
+        act_local = (*env)->NewLocalRef(env, g_activity);
+        mid = g_mid_stop_rumble;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (act_local && mid) {
+        (*env)->CallVoidMethod(env, act_local, mid);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (act_local) {
+        (*env)->DeleteLocalRef(env, act_local);
     }
     if (detach) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
@@ -374,21 +404,27 @@ void xb_android_stop_rumble(void) {
 }
 
 void xb_android_set_keyboard_visible(int32_t visible) {
-    pthread_mutex_lock(&g_lock);
-    jobject act = g_activity;
-    jmethodID mid = g_mid_set_keyboard;
-    pthread_mutex_unlock(&g_lock);
-    if (!act || !mid) {
-        return;
-    }
     bool detach = false;
     JNIEnv *env = attach_jni_env(&detach);
     if (!env) {
         return;
     }
-    (*env)->CallVoidMethod(env, act, mid, (jboolean)(visible != 0 ? JNI_TRUE : JNI_FALSE));
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    jobject act_local = NULL;
+    jmethodID mid = NULL;
+    pthread_mutex_lock(&g_lock);
+    if (g_activity && g_mid_set_keyboard) {
+        act_local = (*env)->NewLocalRef(env, g_activity);
+        mid = g_mid_set_keyboard;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (act_local && mid) {
+        (*env)->CallVoidMethod(env, act_local, mid, (jboolean)(visible != 0 ? JNI_TRUE : JNI_FALSE));
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (act_local) {
+        (*env)->DeleteLocalRef(env, act_local);
     }
     if (detach) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
@@ -543,17 +579,19 @@ void xb_jni_native_on_key_event(
     jint unicode_char
 ) {
     (void)thiz;
-    const char *c_name = device_name ? (*env)->GetStringUTFChars(env, device_name, NULL) : "";
+    const char *c_name = (device_name && (*env)->GetStringLength(env, device_name) > 0)
+        ? (*env)->GetStringUTFChars(env, device_name, NULL)
+        : NULL;
     xb_android_rust_on_key_event(
         (int32_t)device_id,
-        c_name,
+        c_name ? c_name : "",
         is_gamepad ? 1 : 0,
         (int32_t)keycode,
         is_down ? 1 : 0,
         (int32_t)repeat,
         (uint32_t)(unicode_char > 0 ? unicode_char : 0)
     );
-    if (device_name && c_name) {
+    if (c_name) {
         (*env)->ReleaseStringUTFChars(env, device_name, c_name);
     }
 }
@@ -573,10 +611,12 @@ void xb_jni_native_on_gamepad_axes(
     jfloat hat_y
 ) {
     (void)thiz;
-    const char *c_name = device_name ? (*env)->GetStringUTFChars(env, device_name, NULL) : "";
+    const char *c_name = (device_name && (*env)->GetStringLength(env, device_name) > 0)
+        ? (*env)->GetStringUTFChars(env, device_name, NULL)
+        : NULL;
     xb_android_rust_on_gamepad_axes(
         (int32_t)device_id,
-        c_name,
+        c_name ? c_name : "",
         (float)lx,
         (float)ly,
         (float)rx,
@@ -586,7 +626,7 @@ void xb_jni_native_on_gamepad_axes(
         (float)hat_x,
         (float)hat_y
     );
-    if (device_name && c_name) {
+    if (c_name) {
         (*env)->ReleaseStringUTFChars(env, device_name, c_name);
     }
 }

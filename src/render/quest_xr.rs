@@ -1,7 +1,7 @@
 //! Meta Quest 3 Hybrid 2D <-> OpenXR state, live power/thermal telemetry, and lazy AI Stereo 3D
 //! depth-map mailbox (zero overhead on macOS/Linux and zero AI overhead on Quest when OFF).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const DEPTH_INPUT_W: u32 = 224;
@@ -163,6 +163,75 @@ pub struct QuestXrSettings {
     pub screen_shape: XrScreenShape,
 }
 
+impl QuestXrSettings {
+    const fn to_bits(self) -> u32 {
+        let ai_3d = match self.ai_3d {
+            Ai3dStrength::Off => 0u32,
+            Ai3dStrength::Subtle => 1u32,
+            Ai3dStrength::Medium => 2u32,
+            Ai3dStrength::Strong => 3u32,
+        };
+        let ai_detail = match self.ai_detail {
+            Ai3dDetail::Fast => 0u32,
+            Ai3dDetail::Fine => 1u32,
+            Ai3dDetail::Ultra => 2u32,
+            Ai3dDetail::Cinema => 3u32,
+        };
+        let native_sbs = if self.native_sbs { 1u32 } else { 0u32 };
+        let env = match self.environment {
+            XrEnvironment::Passthrough => 0u32,
+            XrEnvironment::DarkTheater => 1u32,
+        };
+        let shape = match self.screen_shape {
+            XrScreenShape::Flat => 0u32,
+            XrScreenShape::Curved => 1u32,
+        };
+        ai_3d | (ai_detail << 2) | (native_sbs << 4) | (env << 5) | (shape << 6)
+    }
+
+    const fn from_bits(bits: u32) -> Self {
+        let ai_3d = match bits & 0b11 {
+            1 => Ai3dStrength::Subtle,
+            2 => Ai3dStrength::Medium,
+            3 => Ai3dStrength::Strong,
+            _ => Ai3dStrength::Off,
+        };
+        let ai_detail = match (bits >> 2) & 0b11 {
+            0 => Ai3dDetail::Fast,
+            2 => Ai3dDetail::Ultra,
+            3 => Ai3dDetail::Cinema,
+            _ => Ai3dDetail::Fine,
+        };
+        let native_sbs = ((bits >> 4) & 1) != 0;
+        let environment = if ((bits >> 5) & 1) != 0 {
+            XrEnvironment::DarkTheater
+        } else {
+            XrEnvironment::Passthrough
+        };
+        let screen_shape = if ((bits >> 6) & 1) != 0 {
+            XrScreenShape::Curved
+        } else {
+            XrScreenShape::Flat
+        };
+        Self {
+            ai_3d,
+            ai_detail,
+            native_sbs,
+            environment,
+            screen_shape,
+        }
+    }
+}
+
+const DEFAULT_SETTINGS_BITS: u32 = QuestXrSettings {
+    ai_3d: Ai3dStrength::Off,
+    ai_detail: Ai3dDetail::Fine,
+    native_sbs: false,
+    environment: XrEnvironment::Passthrough,
+    screen_shape: XrScreenShape::Flat,
+}
+.to_bits();
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QuestPowerTelemetry {
     pub watts: Option<f64>,
@@ -217,6 +286,7 @@ struct SharedQuestState {
 }
 
 static STATE: OnceLock<Mutex<SharedQuestState>> = OnceLock::new();
+static SETTINGS_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SETTINGS_BITS);
 static DEPTH_FRAMES_COMPLETED: AtomicU64 = AtomicU64::new(0);
 static DEPTH_GEN_ATOMIC: AtomicU64 = AtomicU64::new(0);
 static DEPTH_WORKER_BUSY: AtomicBool = AtomicBool::new(false);
@@ -260,14 +330,16 @@ fn state() -> &'static Mutex<SharedQuestState> {
     })
 }
 
+/// Lock-free hot-path read of `QuestXrSettings` (zero mutex contention with AI depth uploads).
 pub fn get_settings() -> QuestXrSettings {
-    state().lock().map(|g| g.settings).unwrap_or_default()
+    QuestXrSettings::from_bits(SETTINGS_BITS.load(Ordering::Acquire))
 }
 
 pub fn update_settings<F: FnOnce(&mut QuestXrSettings)>(f: F) -> QuestXrSettings {
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     f(&mut g.settings);
     let updated = g.settings;
+    SETTINGS_BITS.store(updated.to_bits(), Ordering::Release);
     drop(g);
     sync_native_ai_state(updated);
     updated
@@ -597,5 +669,41 @@ mod tests {
         assert_eq!(QuestPowerTelemetry { thermal_status: 2, ..Default::default() }.thermal_label(), "WARM");
         assert_eq!(QuestPowerTelemetry { thermal_status: 3, ..Default::default() }.thermal_label(), "HOT");
         assert_eq!(QuestPowerTelemetry { thermal_status: 5, ..Default::default() }.thermal_label(), "CRIT");
+    }
+
+    #[test]
+    fn quest_xr_settings_bitpack_roundtrips_all_combinations() {
+        assert_eq!(
+            QuestXrSettings::from_bits(DEFAULT_SETTINGS_BITS),
+            QuestXrSettings::default()
+        );
+        for ai_3d in [
+            Ai3dStrength::Off,
+            Ai3dStrength::Subtle,
+            Ai3dStrength::Medium,
+            Ai3dStrength::Strong,
+        ] {
+            for ai_detail in [
+                Ai3dDetail::Fast,
+                Ai3dDetail::Fine,
+                Ai3dDetail::Ultra,
+                Ai3dDetail::Cinema,
+            ] {
+                for native_sbs in [false, true] {
+                    for environment in [XrEnvironment::Passthrough, XrEnvironment::DarkTheater] {
+                        for screen_shape in [XrScreenShape::Flat, XrScreenShape::Curved] {
+                            let s = QuestXrSettings {
+                                ai_3d,
+                                ai_detail,
+                                native_sbs,
+                                environment,
+                                screen_shape,
+                            };
+                            assert_eq!(QuestXrSettings::from_bits(s.to_bits()), s);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

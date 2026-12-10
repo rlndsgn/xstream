@@ -5,6 +5,7 @@ use std::time::Duration;
 struct MailboxInner<T> {
     frame: Option<T>,
     wake_gen: u64,
+    waiters: u32,
 }
 
 /// 1-slot Latest-Frame Mailbox between the Video Decode Thread and the Render Thread.
@@ -42,6 +43,7 @@ impl<T> FrameMailbox<T> {
             inner: Mutex::new(MailboxInner {
                 frame: None,
                 wake_gen: 0,
+                waiters: 0,
             }),
             cvar: Condvar::new(),
             pushed: AtomicU64::new(0),
@@ -53,12 +55,15 @@ impl<T> FrameMailbox<T> {
     /// Publishes a newly decoded frame and immediately wakes any thread waiting in
     /// `wait_for_frame_or_wake`. Returns `true` if an older unpresented frame was replaced.
     pub fn publish(&self, frame: T) -> bool {
-        let replaced = {
+        let (replaced, has_waiter) = {
             let mut guard = self.inner.lock().expect("FrameMailbox mutex poisoned");
             guard.wake_gen = guard.wake_gen.wrapping_add(1);
-            guard.frame.replace(frame)
+            let old = guard.frame.replace(frame);
+            (old, guard.waiters > 0)
         };
-        self.cvar.notify_one();
+        if has_waiter {
+            self.cvar.notify_one();
+        }
 
         // Drop replaced frame outside the lock so AVFrame / CVPixelBuffer release never blocks reader.
         let was_replaced = replaced.is_some();
@@ -74,24 +79,33 @@ impl<T> FrameMailbox<T> {
     /// Wakes a waiting render thread immediately without publishing a video frame (e.g. session
     /// ended, OS sleep/wake notification, or boot console milestone).
     pub fn notify_wake(&self) {
-        {
+        let has_waiter = {
             let mut guard = self.inner.lock().expect("FrameMailbox mutex poisoned");
             guard.wake_gen = guard.wake_gen.wrapping_add(1);
+            guard.waiters > 0
+        };
+        if has_waiter {
+            self.cvar.notify_one();
         }
-        self.cvar.notify_one();
     }
 
     /// Blocks cleanly in the kernel until a frame is ready, `notify_wake()` fires, or `timeout`
     /// elapses. Returns `true` if a frame is currently available in the slot.
     pub fn wait_for_frame_or_wake(&self, timeout: Duration, last_wake_gen: &mut u64) -> bool {
-        let guard = self.inner.lock().expect("FrameMailbox mutex poisoned");
+        let mut guard = self.inner.lock().expect("FrameMailbox mutex poisoned");
         let observed = *last_wake_gen;
-        let (guard, _) = self
+        if guard.frame.is_some() || guard.wake_gen != observed {
+            *last_wake_gen = guard.wake_gen;
+            return guard.frame.is_some();
+        }
+        guard.waiters = guard.waiters.saturating_add(1);
+        let (mut guard, _) = self
             .cvar
             .wait_timeout_while(guard, timeout, |st| {
                 st.frame.is_none() && st.wake_gen == observed
             })
             .expect("FrameMailbox condvar poisoned");
+        guard.waiters = guard.waiters.saturating_sub(1);
         *last_wake_gen = guard.wake_gen;
         guard.frame.is_some()
     }

@@ -8,15 +8,26 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.CombinedVibration
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationEffect
+import android.os.VibratorManager
 import android.view.InputDevice
+import android.view.InputEvent
 import android.view.MotionEvent
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
  * Shared Meta Quest 3 platform helpers used by both the 2D panel (`XStreamActivity`)
  * and immersive OpenXR (`XStreamXrActivity`) activities in our Hybrid app.
+ *
+ * All slow Android Binder IPCs (controller rumble, battery/thermal polling) are offloaded onto a
+ * single low-priority background executor (`xstream-quest-io`) so the render/WebRTC threads never
+ * stall on system_server calls.
  */
 object QuestServices {
     @Volatile
@@ -25,9 +36,57 @@ object QuestServices {
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    private val ioExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "xstream-quest-io").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+
+    // Track which InputDevice IDs have already reported their name to Rust so hot-path 125-250 Hz
+    // gamepad motion/key events skip `event.device` (InputDevice lookup) and JNI UTF-8 conversion.
+    private val seenDeviceIds = ConcurrentHashMap.newKeySet<Int>()
+
+    // Cached active rumble device/manager (only accessed on `ioExec`).
+    private var cachedRumbleDevId: Int = -1
+    private var cachedRumbleVm: VibratorManager? = null
+    private var cachedRumbleIds: IntArray = IntArray(0)
+
+    // Coalesced latest rumble command so bursts collapse to the newest state with 0 backlog.
+    private val rumbleLock = Any()
+    private var pendingRumbleValid = false
+    private var pendingRumbleStop = false
+    private var pendingRumbleLeft = 0f
+    private var pendingRumbleRight = 0f
+    private var pendingRumbleDurMs = 0
+    private val rumbleTaskScheduled = AtomicBoolean(false)
+
+    // Cached non-blocking power/thermal telemetry snapshot (`[mW, charging, pct, thermal]`).
+    @Volatile
+    private var cachedTelemetry: IntArray = intArrayOf(-1, 0, -1, 0)
+    private val lastTelemetryRefreshMs = AtomicLong(0L)
+    private val telemetryRefreshInFlight = AtomicBoolean(false)
+    private var cachedBatteryManager: BatteryManager? = null
+    private var cachedPowerManager: PowerManager? = null
+    private val batteryIntentFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+
     fun isGamepadSource(source: Int): Boolean {
         return (source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
             (source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+    }
+
+    /**
+     * Returns the device's human-readable name on the FIRST event seen for `deviceId`, and `""`
+     * thereafter. Rust caches the name on first insert and `android_jni.c` skips `GetStringUTFChars`
+     * for empty strings, eliminating per-event Binder lookups and JNI string churn at 125-250 Hz.
+     */
+    fun deviceNameOnce(deviceId: Int, event: InputEvent): String {
+        if (deviceId <= 0) return ""
+        return if (seenDeviceIds.add(deviceId)) {
+            event.device?.name ?: ""
+        } else {
+            ""
+        }
     }
 
     @Synchronized
@@ -76,18 +135,80 @@ object QuestServices {
         }
     }
 
+    /**
+     * Non-blocking rumble dispatch: coalesces rapid Xbox vibration packets and executes the
+     * Android `VibratorManager` Binder IPC on `xstream-quest-io` so the render/input loop never stalls.
+     */
     fun rumble(left: Float, right: Float, durationMs: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        val dev = findRumbleDevice() ?: return
-        val vm = dev.vibratorManager
-        val ids = vm.vibratorIds
+        synchronized(rumbleLock) {
+            pendingRumbleValid = true
+            pendingRumbleStop = false
+            pendingRumbleLeft = left
+            pendingRumbleRight = right
+            pendingRumbleDurMs = durationMs
+        }
+        scheduleRumbleDrain()
+    }
+
+    fun stopRumble() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        synchronized(rumbleLock) {
+            pendingRumbleValid = true
+            pendingRumbleStop = true
+            pendingRumbleLeft = 0f
+            pendingRumbleRight = 0f
+            pendingRumbleDurMs = 0
+        }
+        scheduleRumbleDrain()
+    }
+
+    private fun scheduleRumbleDrain() {
+        if (!rumbleTaskScheduled.compareAndSet(false, true)) return
+        ioExec.execute {
+            while (true) {
+                var stop: Boolean
+                var left: Float
+                var right: Float
+                var durMs: Int
+                synchronized(rumbleLock) {
+                    if (!pendingRumbleValid) {
+                        rumbleTaskScheduled.set(false)
+                        // Re-check in case a producer wrote right before clearing the flag.
+                        if (!pendingRumbleValid || !rumbleTaskScheduled.compareAndSet(false, true)) {
+                            return@execute
+                        }
+                    }
+                    pendingRumbleValid = false
+                    stop = pendingRumbleStop
+                    left = pendingRumbleLeft
+                    right = pendingRumbleRight
+                    durMs = pendingRumbleDurMs
+                }
+                if (stop) {
+                    executeStopRumbleOnIo()
+                } else {
+                    executeRumbleOnIo(left, right, durMs)
+                }
+            }
+        }
+    }
+
+    private fun executeRumbleOnIo(left: Float, right: Float, durationMs: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val vm = ensureRumbleManagerOnIo() ?: return
+        val ids = cachedRumbleIds
         if (ids.isEmpty()) return
 
         val dur = durationMs.coerceIn(14, 2500).toLong()
         val lAmp = (left.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
         val rAmp = (right.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
         if (lAmp == 0 && rAmp == 0) {
-            vm.cancel()
+            try {
+                vm.cancel()
+            } catch (_: Throwable) {
+                invalidateRumbleCacheOnIo()
+            }
             return
         }
 
@@ -114,15 +235,27 @@ object QuestServices {
                 vm.vibrate(builder.combine())
             }
         } catch (_: Throwable) {
+            invalidateRumbleCacheOnIo()
         }
     }
 
-    fun stopRumble() {
+    private fun executeStopRumbleOnIo() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val vm = cachedRumbleVm
+        if (vm != null) {
+            try {
+                vm.cancel()
+                return
+            } catch (_: Throwable) {
+                invalidateRumbleCacheOnIo()
+            }
+        }
+        // Fallback only if no cached controller existed yet.
         try {
-            for (id in InputDevice.getDeviceIds()) {
-                val dev = InputDevice.getDevice(id) ?: continue
-                if (dev.vibratorManager.vibratorIds.isNotEmpty()) {
+            val curId = activeGamepadDeviceId
+            if (curId > 0) {
+                val dev = InputDevice.getDevice(curId)
+                if (dev != null && dev.vibratorManager.vibratorIds.isNotEmpty()) {
                     dev.vibratorManager.cancel()
                 }
             }
@@ -130,39 +263,84 @@ object QuestServices {
         }
     }
 
-    private fun findRumbleDevice(): InputDevice? {
+    private fun invalidateRumbleCacheOnIo() {
+        cachedRumbleDevId = -1
+        cachedRumbleVm = null
+        cachedRumbleIds = IntArray(0)
+    }
+
+    private fun ensureRumbleManagerOnIo(): VibratorManager? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
         val curId = activeGamepadDeviceId
+        val existingVm = cachedRumbleVm
+        if (existingVm != null && cachedRumbleIds.isNotEmpty() && (curId <= 0 || curId == cachedRumbleDevId)) {
+            return existingVm
+        }
         if (curId > 0) {
             val dev = InputDevice.getDevice(curId)
-            if (dev != null && dev.vibratorManager.vibratorIds.isNotEmpty()) {
-                return dev
+            if (dev != null) {
+                val vm = dev.vibratorManager
+                val ids = vm.vibratorIds
+                if (ids.isNotEmpty()) {
+                    cachedRumbleDevId = curId
+                    cachedRumbleVm = vm
+                    cachedRumbleIds = ids
+                    return vm
+                }
             }
         }
         for (id in InputDevice.getDeviceIds()) {
             val dev = InputDevice.getDevice(id) ?: continue
-            if (isGamepadSource(dev.sources) && dev.vibratorManager.vibratorIds.isNotEmpty()) {
-                return dev
+            if (isGamepadSource(dev.sources)) {
+                val vm = dev.vibratorManager
+                val ids = vm.vibratorIds
+                if (ids.isNotEmpty()) {
+                    cachedRumbleDevId = id
+                    cachedRumbleVm = vm
+                    cachedRumbleIds = ids
+                    return vm
+                }
             }
         }
+        invalidateRumbleCacheOnIo()
         return null
     }
 
     /**
-     * Reads live Quest 3 battery wattage (mW), charging flag, battery percentage, and Android
-     * thermal headroom status (`0=COOL, 1=LIGHT, 2=WARM, 3=HOT, 4+=CRIT`).
-     * Returns `[milliwatts, charging (0/1), batteryPct (-1 if unknown), thermalStatus]`.
+     * Returns the latest cached Quest 3 battery wattage (mW), charging flag, battery percentage,
+     * and Android thermal status (`[milliwatts, charging, batteryPct, thermalStatus]`) with ZERO
+     * Binder IPCs on the caller's thread, triggering an asynchronous refresh at most once per second.
      */
     fun readPowerTelemetry(context: Context): IntArray {
-        val appCtx = context.applicationContext
+        val now = SystemClock.elapsedRealtime()
+        val last = lastTelemetryRefreshMs.get()
+        if (now - last >= 1000L && telemetryRefreshInFlight.compareAndSet(false, true)) {
+            val appCtx = context.applicationContext
+            ioExec.execute {
+                try {
+                    cachedTelemetry = pollPowerTelemetryOnIo(appCtx)
+                    lastTelemetryRefreshMs.set(SystemClock.elapsedRealtime())
+                } catch (_: Throwable) {
+                } finally {
+                    telemetryRefreshInFlight.set(false)
+                }
+            }
+        }
+        return cachedTelemetry
+    }
+
+    private fun pollPowerTelemetryOnIo(appCtx: Context): IntArray {
         var milliwatts = -1
         var charging = 0
         var batteryPct = -1
         var thermalStatus = 0
 
         try {
-            val bm = appCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-            val intent = appCtx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val bm = cachedBatteryManager
+                ?: (appCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager)?.also {
+                    cachedBatteryManager = it
+                }
+            val intent = appCtx.registerReceiver(null, batteryIntentFilter)
             val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
             if (status == BatteryManager.BATTERY_STATUS_CHARGING ||
                 status == BatteryManager.BATTERY_STATUS_FULL
@@ -176,13 +354,11 @@ object QuestServices {
             }
             val voltageMv = intent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) ?: -1
             if (bm != null && voltageMv > 0) {
-                // BATTERY_PROPERTY_CURRENT_NOW is in microamperes (µA) on Android/Quest 3.
                 var currentUa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
                 if (currentUa == Int.MIN_VALUE || currentUa == 0) {
                     currentUa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
                 }
                 if (currentUa != Int.MIN_VALUE && currentUa != 0) {
-                    // Some kernels report mA instead of µA; Quest 3 reports µA (~1_500_000 for 6W).
                     val amps = if (abs(currentUa) > 10_000) {
                         abs(currentUa) / 1_000_000.0
                     } else {
@@ -199,7 +375,10 @@ object QuestServices {
         }
 
         try {
-            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val pm = cachedPowerManager
+                ?: (appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.also {
+                    cachedPowerManager = it
+                }
             if (pm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 thermalStatus = pm.currentThermalStatus
             }

@@ -77,6 +77,7 @@ struct CachedAhbImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    desc_set: vk::DescriptorSet,
     width: u32,
     height: u32,
 }
@@ -129,9 +130,9 @@ struct SwapchainResources {
 }
 
 struct RgbaOverlay {
-    staging_buffer: vk::Buffer,
-    staging_memory: vk::DeviceMemory,
-    staging_ptr: *mut u8,
+    staging_buffers: [vk::Buffer; MAX_FRAMES_IN_FLIGHT],
+    staging_memories: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
+    staging_ptrs: [*mut u8; MAX_FRAMES_IN_FLIGHT],
     image: vk::Image,
     image_memory: vk::DeviceMemory,
     view: vk::ImageView,
@@ -163,26 +164,36 @@ impl RgbaOverlay {
             .size(byte_size)
             .usage(vk::BufferUsageFlags::TRANSFER_SRC)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let staging_buffer = unsafe { device.create_buffer(&buf_info, None)? };
-        let buf_req = unsafe { device.get_buffer_memory_requirements(staging_buffer) };
-        let host_mem_type = find_memory_type_with_flags(
-            &mem_props,
-            buf_req.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )
-        .ok_or_else(|| anyhow!("No HOST_VISIBLE|HOST_COHERENT Vulkan memory for RGBA staging"))?;
-        let staging_memory = unsafe {
-            device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(buf_req.size)
-                    .memory_type_index(host_mem_type),
-                None,
-            )?
-        };
-        unsafe { device.bind_buffer_memory(staging_buffer, staging_memory, 0)? };
-        let staging_ptr = unsafe {
-            device.map_memory(staging_memory, 0, byte_size, vk::MemoryMapFlags::empty())? as *mut u8
-        };
+        let mut staging_buffers = [vk::Buffer::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut staging_memories = [vk::DeviceMemory::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut staging_ptrs = [std::ptr::null_mut::<u8>(); MAX_FRAMES_IN_FLIGHT];
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let buf = unsafe { device.create_buffer(&buf_info, None)? };
+            let buf_req = unsafe { device.get_buffer_memory_requirements(buf) };
+            let host_mem_type = find_memory_type_with_flags(
+                &mem_props,
+                buf_req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .ok_or_else(|| {
+                anyhow!("No HOST_VISIBLE|HOST_COHERENT Vulkan memory for RGBA staging")
+            })?;
+            let mem = unsafe {
+                device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(buf_req.size)
+                        .memory_type_index(host_mem_type),
+                    None,
+                )?
+            };
+            unsafe { device.bind_buffer_memory(buf, mem, 0)? };
+            let ptr = unsafe {
+                device.map_memory(mem, 0, byte_size, vk::MemoryMapFlags::empty())? as *mut u8
+            };
+            staging_buffers[i] = buf;
+            staging_memories[i] = mem;
+            staging_ptrs[i] = ptr;
+        }
 
         let img_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -294,9 +305,9 @@ impl RgbaOverlay {
         let (pipeline_layout, pipeline) = create_graphics_pipeline(device, render_pass, ds_layout, true)?;
 
         Ok(Self {
-            staging_buffer,
-            staging_memory,
-            staging_ptr,
+            staging_buffers,
+            staging_memories,
+            staging_ptrs,
             image,
             image_memory,
             view,
@@ -312,13 +323,20 @@ impl RgbaOverlay {
         })
     }
 
-    fn record_upload(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, rgba: &[u8]) {
+    fn record_upload(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        slot_idx: usize,
+        rgba: &[u8],
+    ) {
         let expected = (self.width as usize) * (self.height as usize) * 4;
         if rgba.len() != expected {
             return;
         }
+        let s = slot_idx % MAX_FRAMES_IN_FLIGHT;
         unsafe {
-            std::ptr::copy_nonoverlapping(rgba.as_ptr(), self.staging_ptr, expected);
+            std::ptr::copy_nonoverlapping(rgba.as_ptr(), self.staging_ptrs[s], expected);
         }
         let old_layout = if self.initialized {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
@@ -372,7 +390,7 @@ impl RgbaOverlay {
                 });
             device.cmd_copy_buffer_to_image(
                 cmd,
-                self.staging_buffer,
+                self.staging_buffers[s],
                 self.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
@@ -415,9 +433,11 @@ impl RgbaOverlay {
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
             device.free_memory(self.image_memory, None);
-            device.unmap_memory(self.staging_memory);
-            device.destroy_buffer(self.staging_buffer, None);
-            device.free_memory(self.staging_memory, None);
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                device.unmap_memory(self.staging_memories[i]);
+                device.destroy_buffer(self.staging_buffers[i], None);
+                device.free_memory(self.staging_memories[i], None);
+            }
         }
     }
 }
@@ -691,6 +711,14 @@ impl VulkanAndroidPresenter {
     }
 
     pub fn drawable_size(&self) -> (u32, u32) {
+        // Fast path: when surface generation is unchanged, return cached dimensions with 0 JNI/lock calls!
+        let cur_gen = unsafe { xb_android_surface_generation() };
+        if cur_gen == self.surface_gen
+            && self.last_drawable_size.0 > 0
+            && self.last_drawable_size.1 > 0
+        {
+            return self.last_drawable_size;
+        }
         let mut w = 0u32;
         let mut h = 0u32;
         let mut surf_gen = 0u64;
@@ -721,21 +749,17 @@ impl VulkanAndroidPresenter {
         F: FnMut(u32, u32, &mut dyn FnMut(&[u8], u32, u32)),
     {
         android_input::wait_window_events(timeout_ms, out);
-        // If panel was resized, immediately invoke callback for fluid reflow
+        // If panel was resized, immediately invoke callback directly into present_rgba (0 Vec clone!)
         if let Some(ev) = out.iter().rev().find(|e| e.kind == WIN_EVENT_RESIZED)
             && ev.width > 0
             && ev.height > 0
         {
             let dw = ev.width;
             let dh = ev.height;
-            let mut pending: Option<(Vec<u8>, u32, u32)> = None;
-            let mut capture = |rgba: &[u8], w: u32, h: u32| {
-                pending = Some((rgba.to_vec(), w, h));
+            let mut present = |rgba: &[u8], w: u32, h: u32| {
+                let _ = self.present_rgba(rgba, w, h);
             };
-            on_resize(dw, dh, &mut capture);
-            if let Some((rgba, w, h)) = pending {
-                let _ = self.present_rgba(&rgba, w, h);
-            }
+            on_resize(dw, dh, &mut present);
         }
     }
 
@@ -984,7 +1008,17 @@ impl VulkanAndroidPresenter {
     }
 
     fn clear_ahb_cache(&mut self) {
+        let pool_and_fallback = self
+            .ycbcr
+            .as_ref()
+            .map(|y| (y.ds_pool, y.descriptor_sets));
         for (_, imp) in self.ahb_cache.drain() {
+            if let Some((pool, fallbacks)) = pool_and_fallback
+                && imp.desc_set != vk::DescriptorSet::null()
+                && !fallbacks.contains(&imp.desc_set)
+            {
+                let _ = unsafe { self.device.free_descriptor_sets(pool, &[imp.desc_set]) };
+            }
             destroy_cached_ahb(&self.device, imp);
         }
     }
@@ -1164,7 +1198,7 @@ impl VulkanAndroidPresenter {
         } else {
             self.ui_overlay.as_mut().expect("ui overlay")
         };
-        overlay.record_upload(&self.device, cmd, rgba);
+        overlay.record_upload(&self.device, cmd, slot_idx, rgba);
 
         let clear = [vk::ClearValue {
             color: vk::ClearColorValue {
@@ -1252,37 +1286,65 @@ impl VulkanAndroidPresenter {
         frame: DecodedFrame,
         hud_overlay: Option<(&[u8], bool)>,
     ) -> Result<()> {
+        self.present_frame_with_fresher(frame, hud_overlay, || None)
+    }
+
+    pub fn present_frame_with_fresher<F>(
+        &mut self,
+        frame: DecodedFrame,
+        hud_overlay: Option<(&[u8], bool)>,
+        take_fresher: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Option<DecodedFrame>,
+    {
         let arc_frame = Arc::new(frame);
         self.last_frame = Some(Arc::clone(&arc_frame));
-        self.present_arc_frame(arc_frame, hud_overlay)
+        self.present_arc_frame(arc_frame, hud_overlay, take_fresher)
     }
 
     pub fn present_cached_hud(&mut self, hud_overlay: Option<(&[u8], bool)>) -> Result<()> {
+        self.present_cached_hud_with_fresher(hud_overlay, || None)
+    }
+
+    pub fn present_cached_hud_with_fresher<F>(
+        &mut self,
+        hud_overlay: Option<(&[u8], bool)>,
+        take_fresher: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Option<DecodedFrame>,
+    {
         let Some(frame) = self.last_frame.clone() else {
             return Ok(());
         };
-        self.present_arc_frame(frame, hud_overlay)
+        self.present_arc_frame(frame, hud_overlay, take_fresher)
     }
 
-    fn present_arc_frame(
+    fn present_arc_frame<F>(
         &mut self,
         frame: Arc<DecodedFrame>,
         hud_overlay: Option<(&[u8], bool)>,
-    ) -> Result<()> {
+        take_fresher: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Option<DecodedFrame>,
+    {
         let started = Instant::now();
         if self.sync_hybrid_xr_mode() {
             if let Some(xr) = self.xr_session.as_mut() {
-                match xr.present_video_frame(Arc::clone(&frame), hud_overlay) {
-                    Ok(XrFrameStatus::Rendered) => {
+                match xr.present_video_frame(Arc::clone(&frame), hud_overlay, take_fresher) {
+                    Ok((XrFrameStatus::Rendered, used_frame)) => {
                         self.presented_frames += 1;
-                        self.last_video_dims = (frame.width, frame.height);
+                        self.last_video_dims = (used_frame.width, used_frame.height);
+                        self.last_frame = Some(used_frame);
                         self.last_present_us = started.elapsed().as_micros() as u64;
                         self.last_fence_us = 0;
                         self.last_acquire_us = xr.last_wait_us;
                         self.last_submit_us = xr.last_submit_us;
                     }
-                    Ok(XrFrameStatus::SessionIdle) => {}
-                    Ok(XrFrameStatus::Exited) => {
+                    Ok((XrFrameStatus::SessionIdle, _)) => {}
+                    Ok((XrFrameStatus::Exited, _)) => {
                         self.xr_session = None;
                         quest_xr::request_xr_mode(false);
                     }
@@ -1324,15 +1386,21 @@ impl VulkanAndroidPresenter {
         }
         self.frames[slot_idx].pinned_frame = None;
 
-        // Zero-allocation fast path: look up cached VkImage/VkDeviceMemory/VkImageView by AHB ID!
+        // Zero-allocation fast path: look up cached VkImage + pre-bound VkDescriptorSet by AHB ID!
         let ahb_id = frame.ahardware_buffer_id();
         let cache_key = ahb_id.map(|id| (id, frame.width, frame.height));
         let cache_hit = cache_key
             .is_some_and(|k| self.ycbcr.is_some() && self.ahb_cache.contains_key(&k));
 
-        let (vid_image, vid_view, vid_w, vid_h, uncached_to_store) = if cache_hit {
+        let (vid_image, vid_descriptor_set, vid_w, vid_h, uncached_to_store) = if cache_hit {
             let entry = self.ahb_cache.get(&cache_key.unwrap()).unwrap();
-            (entry.image, entry.view, entry.width, entry.height, None)
+            (
+                entry.image,
+                entry.desc_set,
+                entry.width,
+                entry.height,
+                None,
+            )
         } else {
             // Cache miss (first 6 frames or format change): query AHB properties & import once
             let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
@@ -1384,8 +1452,16 @@ impl VulkanAndroidPresenter {
                 self.clear_ahb_cache();
             }
 
-            let ycbcr_conv = self.ycbcr.as_ref().expect("ycbcr ready").conversion;
-            let imported = import_ahb_image(
+            let (ycbcr_conv, ds_pool, ds_layout, fallback_ds) = {
+                let y = self.ycbcr.as_ref().expect("ycbcr ready");
+                (
+                    y.conversion,
+                    y.ds_pool,
+                    y.ds_layout,
+                    y.descriptor_sets[slot_idx % MAX_FRAMES_IN_FLIGHT],
+                )
+            };
+            let mut imported = import_ahb_image(
                 &self.instance,
                 self.physical_device,
                 &self.device,
@@ -1397,37 +1473,43 @@ impl VulkanAndroidPresenter {
                 &fmt_props,
                 ycbcr_conv,
             )?;
-            if let Some(key) = cache_key {
-                let (img, view, w, h) = (
-                    imported.image,
-                    imported.view,
-                    imported.width,
-                    imported.height,
-                );
-                self.ahb_cache.insert(key, imported);
-                (img, view, w, h, None)
+            let desc_set = if cache_key.is_some() {
+                let layouts = [ds_layout];
+                unsafe {
+                    self.device
+                        .allocate_descriptor_sets(
+                            &vk::DescriptorSetAllocateInfo::default()
+                                .descriptor_pool(ds_pool)
+                                .set_layouts(&layouts),
+                        )
+                        .map(|v| v[0])
+                        .unwrap_or(fallback_ds)
+                }
             } else {
-                let (img, view, w, h) = (
-                    imported.image,
-                    imported.view,
-                    imported.width,
-                    imported.height,
-                );
-                (img, view, w, h, Some(imported))
+                fallback_ds
+            };
+            let img_desc = [vk::DescriptorImageInfo::default()
+                .image_view(imported.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_desc)];
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+            imported.desc_set = desc_set;
+
+            if let Some(key) = cache_key {
+                let (img, w, h) = (imported.image, imported.width, imported.height);
+                self.ahb_cache.insert(key, imported);
+                (img, desc_set, w, h, None)
+            } else {
+                let (img, w, h) = (imported.image, imported.width, imported.height);
+                (img, desc_set, w, h, Some(imported))
             }
         };
 
         let ycbcr = self.ycbcr.as_ref().expect("ycbcr pipeline ready");
-        let vid_descriptor_set = ycbcr.descriptor_sets[slot_idx % MAX_FRAMES_IN_FLIGHT];
-        let img_desc = [vk::DescriptorImageInfo::default()
-            .image_view(vid_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let writes = [vk::WriteDescriptorSet::default()
-            .dst_set(vid_descriptor_set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&img_desc)];
-        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
 
         // Import Qualcomm Venus hardware decode fence as a Vulkan SYNC_FD wait semaphore (0ms CPU wait!)
         let mut has_decode_wait = false;
@@ -1526,7 +1608,7 @@ impl VulkanAndroidPresenter {
             && dirty
             && let Some(hud) = self.hud_overlay.as_mut()
         {
-            hud.record_upload(&self.device, cmd, hud_rgba);
+            hud.record_upload(&self.device, cmd, slot_idx, hud_rgba);
         }
 
         let clear = [vk::ClearValue {
@@ -1642,6 +1724,8 @@ impl VulkanAndroidPresenter {
                 .command_buffers(&cmds)
                 .signal_semaphores(&sig_sems)];
             self.device.queue_submit(self.queue, &submit, fence)?;
+            // Capture CPU record+submit duration BEFORE queue_present/swapchain recreate for accurate ADPF!
+            let rec_us = rec_t0.elapsed().as_micros() as u64;
 
             let swapchains = [sc_handle];
             let indices = [image_index];
@@ -1661,16 +1745,16 @@ impl VulkanAndroidPresenter {
             } else if let Err(e) = present_res {
                 warn!("Vulkan Android video present error: {e:?}");
             }
+
+            self.presented_frames += 1;
+            self.last_video_dims = (frame.width, frame.height);
+            self.last_present_us = started.elapsed().as_micros() as u64;
+            self.last_fence_us = fence_us;
+            self.last_acquire_us = acquire_us;
+            self.last_submit_us = prep_us.saturating_add(rec_us);
+            self.frame_idx = (self.frame_idx + 1) % MAX_FRAMES_IN_FLIGHT;
         }
 
-        let rec_us = rec_t0.elapsed().as_micros() as u64;
-        self.presented_frames += 1;
-        self.last_video_dims = (frame.width, frame.height);
-        self.last_present_us = started.elapsed().as_micros() as u64;
-        self.last_fence_us = fence_us;
-        self.last_acquire_us = acquire_us;
-        self.last_submit_us = prep_us.saturating_add(rec_us);
-        self.frame_idx = (self.frame_idx + 1) % MAX_FRAMES_IN_FLIGHT;
         Ok(())
     }
 }
@@ -1758,14 +1842,16 @@ fn create_ycbcr_pipeline_state(
         )?
     };
 
+    let max_sets = (MAX_CACHED_AHB_IMAGES + MAX_FRAMES_IN_FLIGHT + 4) as u32;
     let pool_sizes = [vk::DescriptorPoolSize {
         ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-        descriptor_count: MAX_FRAMES_IN_FLIGHT as u32,
+        descriptor_count: max_sets,
     }];
     let ds_pool = unsafe {
         device.create_descriptor_pool(
             &vk::DescriptorPoolCreateInfo::default()
-                .max_sets(MAX_FRAMES_IN_FLIGHT as u32)
+                .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                .max_sets(max_sets)
                 .pool_sizes(&pool_sizes),
             None,
         )?
@@ -1901,6 +1987,7 @@ fn import_ahb_image(
         image,
         memory,
         view,
+        desc_set: vk::DescriptorSet::null(),
         width: width.max(1),
         height: height.max(1),
     })

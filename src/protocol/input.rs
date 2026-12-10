@@ -175,6 +175,32 @@ pub fn encode_client_metadata(sequence: u32, uptime_ms: f64, max_touch_points: u
     buf
 }
 
+pub const SINGLE_GAMEPAD_PACKET_LEN: usize = HEADER_SIZE + 1 + GAMEPAD_FRAME_SIZE; // 38 bytes
+
+/// Zero-allocation stack encoder for a single live gamepad report (38 bytes, 125-250 Hz hot path).
+pub fn encode_single_gamepad_packet(
+    sequence: u32,
+    uptime_ms: f64,
+    f: &GamepadInputFrame,
+) -> [u8; SINGLE_GAMEPAD_PACKET_LEN] {
+    let mut out = [0u8; SINGLE_GAMEPAD_PACKET_LEN];
+    out[0..2].copy_from_slice(&ReportType::GAMEPAD.0.to_le_bytes());
+    out[2..6].copy_from_slice(&sequence.to_le_bytes());
+    out[6..14].copy_from_slice(&uptime_ms.to_le_bytes());
+    out[14] = 1; // 1 gamepad frame
+    out[15] = f.gamepad_index;
+    out[16..18].copy_from_slice(&f.buttons.0.to_le_bytes());
+    out[18..20].copy_from_slice(&normalize_axis(f.left_thumb_x).to_le_bytes());
+    out[20..22].copy_from_slice(&normalize_axis(-f.left_thumb_y).to_le_bytes());
+    out[22..24].copy_from_slice(&normalize_axis(f.right_thumb_x).to_le_bytes());
+    out[24..26].copy_from_slice(&normalize_axis(-f.right_thumb_y).to_le_bytes());
+    out[26..28].copy_from_slice(&normalize_trigger(f.left_trigger).to_le_bytes());
+    out[28..30].copy_from_slice(&normalize_trigger(f.right_trigger).to_le_bytes());
+    out[30..34].copy_from_slice(&1u32.to_le_bytes());
+    out[34..38].copy_from_slice(&1u32.to_be_bytes());
+    out
+}
+
 /// Builds a binary gamepad (+ optional timing metadata) input packet matching `xbox-xcloud-player`.
 pub fn encode_gamepad_packet(
     sequence: u32,
@@ -283,6 +309,25 @@ mod tests {
         assert_eq!(u32::from_le_bytes([pkt[2], pkt[3], pkt[4], pkt[5]]), 1);
         assert_eq!(f64::from_le_bytes(pkt[6..14].try_into().unwrap()), 1000.0);
         assert_eq!(pkt[14], 1);
+    }
+
+    #[test]
+    fn single_gamepad_stack_encoder_matches_vec_encoder_byte_for_byte() {
+        let frame = GamepadInputFrame {
+            gamepad_index: 0,
+            buttons: GamepadButtons::A
+                .union(GamepadButtons::RIGHT_SHOULDER)
+                .union(GamepadButtons::DPAD_UP),
+            left_thumb_x: -0.75,
+            left_thumb_y: 0.42,
+            right_thumb_x: 1.0,
+            right_thumb_y: -1.0,
+            left_trigger: 0.33,
+            right_trigger: 0.98,
+        };
+        let fast = encode_single_gamepad_packet(42, 12345.678, &frame);
+        let vec = encode_gamepad_packet(42, 12345.678, &[frame], &[]);
+        assert_eq!(fast.as_slice(), vec.as_slice());
     }
 
     #[test]
