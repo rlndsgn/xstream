@@ -336,6 +336,8 @@ enum QuickMenuChoice {
     #[cfg(target_os = "android")]
     QuestCycleAi3d,
     #[cfg(target_os = "android")]
+    QuestCycleAiDetail,
+    #[cfg(target_os = "android")]
     QuestToggleDisplayMode,
     #[cfg(target_os = "android")]
     QuestToggleEnvironment,
@@ -372,6 +374,12 @@ fn build_quick_menu_items(
             format!("AI STEREO 3D: {} (CYCLE)", q.ai_3d.label()),
             QuickMenuChoice::QuestCycleAi3d,
         ));
+        if q.ai_3d.is_enabled() || in_xr {
+            items.push((
+                format!("AI 3D DETAIL: {} (CYCLE)", q.ai_detail.label()),
+                QuickMenuChoice::QuestCycleAiDetail,
+            ));
+        }
         items.push((
             if in_xr {
                 "DISPLAY: XR MODE -> 2D MULTITASK".into()
@@ -2863,6 +2871,15 @@ fn handle_quick_menu_nav(
                 if updated.ai_3d.is_enabled() && !crate::render::quest_xr::is_in_xr_mode() {
                     crate::render::quest_xr::request_xr_mode(true);
                 }
+                *quick_menu_dirty = true;
+                *hud_needs_redraw = *hud_visible;
+                *hud_needs_present = true;
+            }
+            #[cfg(target_os = "android")]
+            QuickMenuChoice::QuestCycleAiDetail => {
+                let _ = crate::render::quest_xr::update_settings(|s| {
+                    s.ai_detail = s.ai_detail.next();
+                });
                 *quick_menu_dirty = true;
                 *hud_needs_redraw = *hud_visible;
                 *hud_needs_present = true;

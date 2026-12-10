@@ -56,7 +56,8 @@ extern void xb_android_rust_on_gamepad_axes(
 extern void xb_android_rust_on_pointer_event(int32_t kind, uint32_t norm_x, uint32_t norm_y, int32_t scroll_y);
 extern void xb_android_rust_on_text_input(const char *utf8_text);
 extern void xb_android_rust_on_depth_map(
-    const uint8_t *depth_u8,
+    const uint8_t *depth_bytes,
+    uint32_t byte_len,
     uint32_t width,
     uint32_t height,
     uint32_t infer_us,
@@ -621,6 +622,7 @@ void xb_jni_native_submit_depth_map(
     if (ptr) {
         xb_android_rust_on_depth_map(
             (const uint8_t *)ptr,
+            (uint32_t)len,
             (uint32_t)width,
             (uint32_t)height,
             (uint32_t)(infer_us > 0 ? infer_us : 0),

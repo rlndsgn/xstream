@@ -9,9 +9,7 @@
 //!   Vulkan Joint Bilateral + Epipolar Disocclusion DIBR shader into stereo Left/Right swapchains!)
 
 use crate::render::hud::{BOOT_HEIGHT, BOOT_WIDTH, HUD_HEIGHT, HUD_WIDTH};
-use crate::render::quest_xr::{
-    self, DEPTH_INPUT_H, DEPTH_INPUT_W, XrEnvironment, XrScreenShape,
-};
+use crate::render::quest_xr::{self, XrEnvironment, XrScreenShape};
 use crate::render::spirv;
 use crate::video::decoder::DecodedFrame;
 use anyhow::{Context, Result, anyhow, bail};
@@ -91,6 +89,9 @@ struct StereoYcbcrState {
 }
 
 struct DepthTexture {
+    width: u32,
+    height: u32,
+    use_16bit: bool,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
@@ -104,9 +105,12 @@ struct DepthTexture {
     initialized: bool,
     last_gen: u64,
     scratch: Vec<u8>,
+    scratch_is_16bit: bool,
 }
 
 struct DownscaleTarget {
+    width: u32,
+    height: u32,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
@@ -460,8 +464,9 @@ impl OpenXrStereoSession {
         let decode_ready_sem =
             unsafe { vk_device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? };
 
-        let depth_tex = DepthTexture::new(&vk_instance, vk_phys, &vk_device)?;
-        let downscale = DownscaleTarget::new(&vk_instance, vk_phys, &vk_device)?;
+        let (init_dw, init_dh) = quest_xr::get_settings().ai_detail.dims();
+        let depth_tex = DepthTexture::new(&vk_instance, vk_phys, &vk_device, init_dw, init_dh)?;
+        let downscale = DownscaleTarget::new(&vk_instance, vk_phys, &vk_device, init_dw, init_dh)?;
         let is_srgb_swapchain = color_format == vk::Format::R8G8B8A8_SRGB;
         let hud_overlay = OverlayQuad::new(
             &vk_instance,
@@ -616,19 +621,36 @@ impl OpenXrStereoSession {
             self.vk_owner.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
         }
 
-        // If the previous frame ran a 224x126 GPU downscale for AI Stereo 3D, hand those already-ready
+        // If the previous frame ran a GPU downscale for AI Stereo 3D, hand those already-ready
         // bytes to DepthEstimator.kt on the background thread (0 ms GPU stall!).
         if self.downscale.pending_readback {
             self.downscale.pending_readback = false;
             if settings.ai_3d.is_enabled() && !settings.native_sbs {
+                let ds_w = self.downscale.width;
+                let ds_h = self.downscale.height;
                 let bytes = unsafe {
                     std::slice::from_raw_parts(
                         self.downscale.readback_ptr,
-                        (DEPTH_INPUT_W * DEPTH_INPUT_H * 4) as usize,
+                        (ds_w * ds_h * 4) as usize,
                     )
                 };
-                quest_xr::submit_depth_rgba(bytes, DEPTH_INPUT_W, DEPTH_INPUT_H);
+                quest_xr::submit_depth_rgba(bytes, ds_w, ds_h);
             }
+        }
+
+        // Resize GPU downscale target cleanly when user cycles AI 3D Detail (224 / 280 / 336)
+        let (want_ds_w, want_ds_h) = settings.ai_detail.dims();
+        if self.downscale.width != want_ds_w || self.downscale.height != want_ds_h {
+            unsafe {
+                let _ = self.vk_owner.device.device_wait_idle();
+            }
+            self.downscale.resize(
+                &self.vk_owner.instance,
+                self.vk_phys,
+                &self.vk_owner.device,
+                want_ds_w,
+                want_ds_h,
+            )?;
         }
 
         if let Some(old) = self.uncached_video.take() {
@@ -776,14 +798,29 @@ impl OpenXrStereoSession {
 
         let want_downscale =
             settings.ai_3d.is_enabled() && !settings.native_sbs && (self.frame_counter % 2 == 0);
-        let depth_upload_needed = !self.depth_tex.initialized
-            || (settings.ai_3d.is_enabled()
-                && !settings.native_sbs
-                && quest_xr::copy_latest_depth_if_newer(
-                    &mut self.depth_tex.last_gen,
-                    &mut self.depth_tex.scratch,
-                )
-                .is_some());
+        let mut depth_upload_needed = !self.depth_tex.initialized;
+        if settings.ai_3d.is_enabled()
+            && !settings.native_sbs
+            && let Some((dw, dh, is_16bit)) = quest_xr::copy_latest_depth_if_newer(
+                &mut self.depth_tex.last_gen,
+                &mut self.depth_tex.scratch,
+            )
+        {
+            self.depth_tex.scratch_is_16bit = is_16bit;
+            if self.depth_tex.width != dw || self.depth_tex.height != dh {
+                unsafe {
+                    let _ = self.vk_owner.device.device_wait_idle();
+                }
+                self.depth_tex.resize(
+                    &self.vk_owner.instance,
+                    self.vk_phys,
+                    &self.vk_owner.device,
+                    dw,
+                    dh,
+                )?;
+            }
+            depth_upload_needed = true;
+        }
 
         let cmd = self.cmd_buf;
         unsafe {
@@ -834,8 +871,10 @@ impl OpenXrStereoSession {
                 self.hud_overlay.record_upload(&self.vk_owner.device, cmd, hud_rgba);
             }
 
-            // Pass 0 (optional, ~30 Hz when AI 3D ON): GPU-downscale AHB video to 224x126 RGBA + copy to host buffer
+            // Pass 0 (optional, ~30 Hz when AI 3D ON): GPU-downscale AHB video to active AI detail res
             if want_downscale {
+                let ds_w = self.downscale.width;
+                let ds_h = self.downscale.height;
                 let clear = [vk::ClearValue {
                     color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
                 }];
@@ -845,24 +884,24 @@ impl OpenXrStereoSession {
                     .render_area(vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: vk::Extent2D {
-                            width: DEPTH_INPUT_W,
-                            height: DEPTH_INPUT_H,
+                            width: ds_w,
+                            height: ds_h,
                         },
                     })
                     .clear_values(&clear);
                 let vp_ds = vk::Viewport {
                     x: 0.0,
                     y: 0.0,
-                    width: DEPTH_INPUT_W as f32,
-                    height: DEPTH_INPUT_H as f32,
+                    width: ds_w as f32,
+                    height: ds_h as f32,
                     min_depth: 0.0,
                     max_depth: 1.0,
                 };
                 let sc_ds = vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: vk::Extent2D {
-                        width: DEPTH_INPUT_W,
-                        height: DEPTH_INPUT_H,
+                        width: ds_w,
+                        height: ds_h,
                     },
                 };
                 self.vk_owner.device
@@ -893,8 +932,8 @@ impl OpenXrStereoSession {
                         layer_count: 1,
                     })
                     .image_extent(vk::Extent3D {
-                        width: DEPTH_INPUT_W,
-                        height: DEPTH_INPUT_H,
+                        width: ds_w,
+                        height: ds_h,
                         depth: 1,
                     });
                 self.vk_owner.device.cmd_copy_image_to_buffer(
@@ -925,6 +964,8 @@ impl OpenXrStereoSession {
             }
 
             let srgb_out = if self.is_srgb_swapchain { 1.0 } else { 0.0 };
+            let inv_dw = 1.0 / (self.depth_tex.width.max(1) as f32);
+            let inv_dh = 1.0 / (self.depth_tex.height.max(1) as f32);
             // Pass 1: Left Eye (or Mono 2D when stereo_active == false)
             record_eye_pass(
                 &self.vk_owner.device,
@@ -940,8 +981,8 @@ impl OpenXrStereoSession {
                     strength: strength_uv,
                     convergence: 0.62,
                     mode: shader_mode,
-                    inv_w: 1.0 / (DEPTH_INPUT_W as f32),
-                    inv_h: 1.0 / (DEPTH_INPUT_H as f32),
+                    inv_w: inv_dw,
+                    inv_h: inv_dh,
                     srgb_out,
                     _pad: 0.0,
                 },
@@ -963,8 +1004,8 @@ impl OpenXrStereoSession {
                         strength: strength_uv,
                         convergence: 0.62,
                         mode: shader_mode,
-                        inv_w: 1.0 / (DEPTH_INPUT_W as f32),
-                        inv_h: 1.0 / (DEPTH_INPUT_H as f32),
+                        inv_w: inv_dw,
+                        inv_h: inv_dh,
                         srgb_out,
                         _pad: 0.0,
                     },
@@ -1894,19 +1935,44 @@ fn wait_and_close_sync_fd(fd: i32) {
 }
 
 impl DepthTexture {
-    fn new(
+    fn supports_r16_linear(instance: &ash::Instance, phys: vk::PhysicalDevice) -> bool {
+        let props =
+            unsafe { instance.get_physical_device_format_properties(phys, vk::Format::R16_UNORM) };
+        let req = vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+            | vk::FormatFeatureFlags::TRANSFER_DST;
+        props.optimal_tiling_features.contains(req)
+    }
+
+    fn alloc_backing(
         instance: &ash::Instance,
         phys: vk::PhysicalDevice,
         device: &ash::Device,
-    ) -> Result<Self> {
+        width: u32,
+        height: u32,
+        use_16bit: bool,
+    ) -> Result<(
+        vk::Image,
+        vk::DeviceMemory,
+        vk::ImageView,
+        vk::Buffer,
+        vk::DeviceMemory,
+        *mut u8,
+    )> {
+        let format = if use_16bit {
+            vk::Format::R16_UNORM
+        } else {
+            vk::Format::R8_UNORM
+        };
+        let bpp = if use_16bit { 2u64 } else { 1u64 };
         let image = unsafe {
             device.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(vk::Format::R8_UNORM)
+                    .format(format)
                     .extent(vk::Extent3D {
-                        width: DEPTH_INPUT_W,
-                        height: DEPTH_INPUT_H,
+                        width,
+                        height,
                         depth: 1,
                     })
                     .mip_levels(1)
@@ -1941,7 +2007,7 @@ impl DepthTexture {
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(vk::Format::R8_UNORM)
+                    .format(format)
                     .subresource_range(vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         base_mip_level: 0,
@@ -1952,19 +2018,8 @@ impl DepthTexture {
                 None,
             )?
         };
-        let sampler = unsafe {
-            device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .mag_filter(vk::Filter::LINEAR)
-                    .min_filter(vk::Filter::LINEAR)
-                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
-                None,
-            )?
-        };
 
-        let byte_size = u64::from(DEPTH_INPUT_W) * u64::from(DEPTH_INPUT_H);
+        let byte_size = u64::from(width) * u64::from(height) * bpp;
         let staging_buf = unsafe {
             device.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -1993,6 +2048,37 @@ impl DepthTexture {
         let staging_ptr =
             unsafe { device.map_memory(staging_mem, 0, byte_size, vk::MemoryMapFlags::empty())? }
                 .cast::<u8>();
+        Ok((image, memory, view, staging_buf, staging_mem, staging_ptr))
+    }
+
+    fn new(
+        instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        device: &ash::Device,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let use_16bit = Self::supports_r16_linear(instance, phys);
+        info!(
+            "[OPENXR] AI depth texture format: {} ({}x{})",
+            if use_16bit { "R16_UNORM (65536 steps)" } else { "R8_UNORM (256 steps)" },
+            width,
+            height
+        );
+        let (image, memory, view, staging_buf, staging_mem, staging_ptr) =
+            Self::alloc_backing(instance, phys, device, width, height, use_16bit)?;
+
+        let sampler = unsafe {
+            device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?
+        };
 
         let bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -2036,8 +2122,17 @@ impl DepthTexture {
             .image_info(&info)];
         unsafe { device.update_descriptor_sets(&writes, &[]) };
 
-        let scratch = vec![128u8; byte_size as usize];
+        let pixels = (width * height) as usize;
+        let mut scratch = vec![0u8; pixels * 2];
+        let mid = 32768u16.to_le_bytes();
+        for c in scratch.chunks_exact_mut(2) {
+            c[0] = mid[0];
+            c[1] = mid[1];
+        }
         Ok(Self {
+            width,
+            height,
+            use_16bit,
             image,
             memory,
             view,
@@ -2051,14 +2146,75 @@ impl DepthTexture {
             initialized: false,
             last_gen: 0,
             scratch,
+            scratch_is_16bit: true,
         })
     }
 
+    fn resize(
+        &mut self,
+        instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        device: &ash::Device,
+        new_w: u32,
+        new_h: u32,
+    ) -> Result<()> {
+        let (image, memory, view, staging_buf, staging_mem, staging_ptr) =
+            Self::alloc_backing(instance, phys, device, new_w, new_h, self.use_16bit)?;
+        unsafe {
+            device.unmap_memory(self.staging_mem);
+            device.destroy_buffer(self.staging_buf, None);
+            device.free_memory(self.staging_mem, None);
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+        self.width = new_w;
+        self.height = new_h;
+        self.image = image;
+        self.memory = memory;
+        self.view = view;
+        self.staging_buf = staging_buf;
+        self.staging_mem = staging_mem;
+        self.staging_ptr = staging_ptr;
+        self.initialized = false;
+
+        let info = [vk::DescriptorImageInfo::default()
+            .sampler(self.sampler)
+            .image_view(self.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(self.desc_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&info)];
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+        Ok(())
+    }
+
     unsafe fn record_upload(&mut self, device: &ash::Device, cmd: vk::CommandBuffer) {
-        let len = (DEPTH_INPUT_W * DEPTH_INPUT_H) as usize;
-        if self.scratch.len() >= len {
+        let pixels = (self.width * self.height) as usize;
+        if self.use_16bit {
+            if self.scratch_is_16bit && self.scratch.len() >= pixels * 2 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.scratch.as_ptr(), self.staging_ptr, pixels * 2);
+                }
+            } else if !self.scratch_is_16bit && self.scratch.len() >= pixels {
+                let dst = unsafe { std::slice::from_raw_parts_mut(self.staging_ptr, pixels * 2) };
+                for (i, &b) in self.scratch[..pixels].iter().enumerate() {
+                    let v16 = (u16::from(b) << 8) | u16::from(b);
+                    let le = v16.to_le_bytes();
+                    dst[i * 2] = le[0];
+                    dst[i * 2 + 1] = le[1];
+                }
+            }
+        } else if self.scratch_is_16bit && self.scratch.len() >= pixels * 2 {
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.staging_ptr, pixels) };
+            for i in 0..pixels {
+                dst[i] = self.scratch[i * 2 + 1];
+            }
+        } else if !self.scratch_is_16bit && self.scratch.len() >= pixels {
             unsafe {
-                std::ptr::copy_nonoverlapping(self.scratch.as_ptr(), self.staging_ptr, len);
+                std::ptr::copy_nonoverlapping(self.scratch.as_ptr(), self.staging_ptr, pixels);
             }
         }
         let to_dst = vk::ImageMemoryBarrier::default()
@@ -2106,8 +2262,8 @@ impl DepthTexture {
                     layer_count: 1,
                 })
                 .image_extent(vk::Extent3D {
-                    width: DEPTH_INPUT_W,
-                    height: DEPTH_INPUT_H,
+                    width: self.width,
+                    height: self.height,
                     depth: 1,
                 });
             device.cmd_copy_buffer_to_image(
@@ -2161,11 +2317,22 @@ impl DepthTexture {
 }
 
 impl DownscaleTarget {
-    fn new(
+    fn alloc_backing(
         instance: &ash::Instance,
         phys: vk::PhysicalDevice,
         device: &ash::Device,
-    ) -> Result<Self> {
+        render_pass: vk::RenderPass,
+        width: u32,
+        height: u32,
+    ) -> Result<(
+        vk::Image,
+        vk::DeviceMemory,
+        vk::ImageView,
+        vk::Framebuffer,
+        vk::Buffer,
+        vk::DeviceMemory,
+        *const u8,
+    )> {
         let format = vk::Format::R8G8B8A8_UNORM;
         let image = unsafe {
             device.create_image(
@@ -2173,8 +2340,8 @@ impl DownscaleTarget {
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(vk::Extent3D {
-                        width: DEPTH_INPUT_W,
-                        height: DEPTH_INPUT_H,
+                        width,
+                        height,
                         depth: 1,
                     })
                     .mip_levels(1)
@@ -2220,7 +2387,67 @@ impl DownscaleTarget {
                 None,
             )?
         };
+        let atts = [view];
+        let framebuffer = unsafe {
+            device.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(render_pass)
+                    .attachments(&atts)
+                    .width(width)
+                    .height(height)
+                    .layers(1),
+                None,
+            )?
+        };
 
+        let byte_size = u64::from(width) * u64::from(height) * 4;
+        let readback_buf = unsafe {
+            device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(byte_size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?
+        };
+        let breq = unsafe { device.get_buffer_memory_requirements(readback_buf) };
+        let bmt = find_memory_type(
+            instance,
+            phys,
+            breq.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let readback_mem = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(breq.size)
+                    .memory_type_index(bmt),
+                None,
+            )?
+        };
+        unsafe { device.bind_buffer_memory(readback_buf, readback_mem, 0)? };
+        let readback_ptr =
+            unsafe { device.map_memory(readback_mem, 0, byte_size, vk::MemoryMapFlags::empty())? }
+                .cast::<u8>() as *const u8;
+        Ok((
+            image,
+            memory,
+            view,
+            framebuffer,
+            readback_buf,
+            readback_mem,
+            readback_ptr,
+        ))
+    }
+
+    fn new(
+        instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        device: &ash::Device,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let format = vk::Format::R8G8B8A8_UNORM;
         let att = [vk::AttachmentDescription::default()
             .format(format)
             .samples(vk::SampleCountFlags::TYPE_1)
@@ -2251,50 +2478,11 @@ impl DownscaleTarget {
                 None,
             )?
         };
-        let atts = [view];
-        let framebuffer = unsafe {
-            device.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(render_pass)
-                    .attachments(&atts)
-                    .width(DEPTH_INPUT_W)
-                    .height(DEPTH_INPUT_H)
-                    .layers(1),
-                None,
-            )?
-        };
-
-        let byte_size = u64::from(DEPTH_INPUT_W) * u64::from(DEPTH_INPUT_H) * 4;
-        let readback_buf = unsafe {
-            device.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(byte_size)
-                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?
-        };
-        let breq = unsafe { device.get_buffer_memory_requirements(readback_buf) };
-        let bmt = find_memory_type(
-            instance,
-            phys,
-            breq.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
-        let readback_mem = unsafe {
-            device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(breq.size)
-                    .memory_type_index(bmt),
-                None,
-            )?
-        };
-        unsafe { device.bind_buffer_memory(readback_buf, readback_mem, 0)? };
-        let readback_ptr =
-            unsafe { device.map_memory(readback_mem, 0, byte_size, vk::MemoryMapFlags::empty())? }
-                .cast::<u8>() as *const u8;
-
+        let (image, memory, view, framebuffer, readback_buf, readback_mem, readback_ptr) =
+            Self::alloc_backing(instance, phys, device, render_pass, width, height)?;
         Ok(Self {
+            width,
+            height,
             image,
             memory,
             view,
@@ -2305,6 +2493,38 @@ impl DownscaleTarget {
             readback_ptr,
             pending_readback: false,
         })
+    }
+
+    fn resize(
+        &mut self,
+        instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        device: &ash::Device,
+        new_w: u32,
+        new_h: u32,
+    ) -> Result<()> {
+        let (image, memory, view, framebuffer, readback_buf, readback_mem, readback_ptr) =
+            Self::alloc_backing(instance, phys, device, self.render_pass, new_w, new_h)?;
+        unsafe {
+            device.unmap_memory(self.readback_mem);
+            device.destroy_buffer(self.readback_buf, None);
+            device.free_memory(self.readback_mem, None);
+            device.destroy_framebuffer(self.framebuffer, None);
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+        self.width = new_w;
+        self.height = new_h;
+        self.image = image;
+        self.memory = memory;
+        self.view = view;
+        self.framebuffer = framebuffer;
+        self.readback_buf = readback_buf;
+        self.readback_mem = readback_mem;
+        self.readback_ptr = readback_ptr;
+        self.pending_readback = false;
+        Ok(())
     }
 
     fn destroy(&mut self, device: &ash::Device) {

@@ -1,13 +1,12 @@
 #version 450
 
 // Single-pass Zero-Copy Vulkan Watertight Stereo Parallax Occlusion Mapping (Stereo POM)
-// + Native SBS Fragment Shader for Meta Quest 3.
+// with 1440p Video-Guided Joint Bilateral Upsampling (JBU) + Subtle Foreground Micro-Relief.
 //
 // Modes (pc.mode):
 //   0 = 2D passthrough (direct 1:1 1440p sample)
 //   1 = Native Side-by-Side (SBS) 3D (left eye = [0..0.5], right eye = [0.5..1.0])
-//   2 = AI Stereo 3D via continuous 24-step front-to-back Stereo POM raymarch
-//       (physically correct crossed/uncrossed disparity, zero multi-copy edge ghosting!)
+//   2 = AI Stereo 3D (16-bit depth heightfield + 1440p edge-guided JBU + 24-step watertight POM)
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
@@ -20,8 +19,8 @@ layout(push_constant) uniform StereoPush {
     float strength;    // calibrated cinema IPD parallax in UV units (0.008 / 0.014 / 0.022)
     float convergence; // zero-parallax screen plane depth [0..1] (0.62 = comfortable window-into-world)
     float mode;        // 0.0 = 2D, 1.0 = SBS, 2.0 = AI Stereo POM
-    float inv_w;       // 1.0 / depth_width  (1/224)
-    float inv_h;       // 1.0 / depth_height (1/126)
+    float inv_w;       // 1.0 / depth_width
+    float inv_h;       // 1.0 / depth_height
     float srgb_out;    // 1.0 when rendering into VK_FORMAT_R8G8B8A8_SRGB
     float _pad;
 } pc;
@@ -39,15 +38,36 @@ vec4 finalize_color(vec3 rgb) {
     return vec4(out_rgb, 1.0);
 }
 
-// Smooth 5-tap depth heightfield sample (prevents stair-stepping along car silhouettes).
-float sample_height(vec2 uv) {
+float luma(vec3 rgb) {
+    return dot(rgb, vec3(0.299, 0.587, 0.114));
+}
+
+// 1440p Video-Guided Joint Bilateral Upsampling (JBU) of the 16-bit AI depth map.
+// Snaps depth boundaries cleanly to razor-sharp 1440p car silhouettes (spoilers, mirrors, rims)
+// without blurring fine details into pillows!
+float sample_jbu_height(vec2 uv) {
     vec2 c = clamp(uv, vec2(0.001), vec2(0.999));
-    float d0 = texture(u_depth, c).r * 0.40;
-    float d1 = texture(u_depth, clamp(c + vec2( pc.inv_w, 0.0), vec2(0.001), vec2(0.999))).r * 0.15;
-    float d2 = texture(u_depth, clamp(c + vec2(-pc.inv_w, 0.0), vec2(0.001), vec2(0.999))).r * 0.15;
-    float d3 = texture(u_depth, clamp(c + vec2(0.0,  pc.inv_h), vec2(0.001), vec2(0.999))).r * 0.15;
-    float d4 = texture(u_depth, clamp(c + vec2(0.0, -pc.inv_h), vec2(0.001), vec2(0.999))).r * 0.15;
-    return d0 + d1 + d2 + d3 + d4;
+    vec3 center_rgb = texture(u_video, c).rgb;
+    float d_sum = texture(u_depth, c).r;
+    float w_sum = 1.0;
+
+    vec2 step_uv = vec2(pc.inv_w, pc.inv_h);
+    vec2 offs[4] = vec2[4](
+        vec2( step_uv.x, 0.0),
+        vec2(-step_uv.x, 0.0),
+        vec2(0.0,  step_uv.y),
+        vec2(0.0, -step_uv.y)
+    );
+    for (int i = 0; i < 4; ++i) {
+        vec2 suv = clamp(c + offs[i], vec2(0.001), vec2(0.999));
+        vec3 srgb = texture(u_video, suv).rgb;
+        vec3 dc = srgb - center_rgb;
+        // Tight color-distance Gaussian: drops rapidly across high-contrast object borders
+        float w = exp(-dot(dc, dc) * 44.0) * 0.55;
+        d_sum += texture(u_depth, suv).r * w;
+        w_sum += w;
+    }
+    return d_sum / w_sum;
 }
 
 void main() {
@@ -65,25 +85,15 @@ void main() {
         return;
     }
 
-    // Mode 2: Watertight 24-step Front-to-Back Stereo Parallax Occlusion Mapping (Stereo POM).
-    //
-    // Physically verified stereo geometry:
-    //   - Near object (depth = 1.0 > convergence): crossed disparity (pops out toward viewer)
-    //     -> Left eye (eye_sign = -1) sees it shifted RIGHT on screen -> samples LEFT  (x_src = v_uv.x - d)
-    //     -> Right eye (eye_sign = +1) sees it shifted LEFT on screen -> samples RIGHT (x_src = v_uv.x + d)
-    //   - Far object (depth = 0.0 < convergence): uncrossed disparity (recedes deep into screen)
-    //     -> Left eye samples RIGHT, Right eye samples LEFT.
-    //   Unified exact formula: x_src(z) = v_uv.x + eye_sign * (z - convergence) * max_shift.
-    //
-    // Marching z monotonically from 1.0 (front) -> 0.0 (back) guarantees a single smooth, watertight
-    // first crossing with the sculpted 3D surface — ZERO multi-copy edge echoes and ZERO holes!
+    // Mode 2: Watertight 24-step Front-to-Back Stereo POM with 1440p JBU edge refinement
+    // and subtle foreground micro-relief for smaller car/object details.
     float edge_fade = smoothstep(0.0, 0.04, v_uv.x) * smoothstep(0.0, 0.04, 1.0 - v_uv.x);
     float max_shift = pc.strength * edge_fade;
 
     const int STEPS = 24;
     float z_prev = 1.0;
     float x_prev = v_uv.x + pc.eye_sign * (z_prev - pc.convergence) * max_shift;
-    float h_prev = sample_height(vec2(x_prev, v_uv.y));
+    float h_prev = texture(u_depth, clamp(vec2(x_prev, v_uv.y), vec2(0.001), vec2(0.999))).r;
     float hit_x = x_prev;
     bool hit = (h_prev >= z_prev);
 
@@ -91,10 +101,9 @@ void main() {
         for (int i = 1; i <= STEPS; ++i) {
             float z_cur = 1.0 - (float(i) / float(STEPS));
             float x_cur = v_uv.x + pc.eye_sign * (z_cur - pc.convergence) * max_shift;
-            float h_cur = sample_height(vec2(x_cur, v_uv.y));
+            float h_cur = texture(u_depth, clamp(vec2(x_cur, v_uv.y), vec2(0.001), vec2(0.999))).r;
 
             if (h_cur >= z_cur) {
-                // Exact linear interpolation of the continuous heightfield intersection
                 float diff_prev = z_prev - h_prev;
                 float diff_cur  = z_cur  - h_cur;
                 float frac = clamp(diff_prev / max(diff_prev - diff_cur, 1e-5), 0.0, 1.0);
@@ -107,11 +116,32 @@ void main() {
             h_prev = h_cur;
         }
     }
-
     if (!hit) {
         hit_x = x_prev;
     }
 
-    vec2 final_uv = clamp(vec2(hit_x, v_uv.y), vec2(0.001), vec2(0.999));
+    // Refine the hit location with 1440p video-guided JBU so fine car contours snap cleanly
+    // to full-resolution edges, plus subtle foreground local micro-relief (body lines, grilles, rims).
+    vec2 hit_uv = clamp(vec2(hit_x, v_uv.y), vec2(0.001), vec2(0.999));
+    float refined_h = sample_jbu_height(hit_uv);
+
+    // Subtle 1440p micro-relief on foreground objects only (zero noise in sky or distant road)
+    float fg_mask = smoothstep(0.42, 0.86, refined_h);
+    vec2 px2 = vec2(2.0 / 2560.0, 2.0 / 1440.0);
+    float lc = luma(texture(u_video, hit_uv).rgb);
+    float l_avg = 0.25 * (
+        luma(texture(u_video, clamp(hit_uv + vec2( px2.x, 0.0), vec2(0.001), vec2(0.999))).rgb) +
+        luma(texture(u_video, clamp(hit_uv + vec2(-px2.x, 0.0), vec2(0.001), vec2(0.999))).rgb) +
+        luma(texture(u_video, clamp(hit_uv + vec2(0.0,  px2.y), vec2(0.001), vec2(0.999))).rgb) +
+        luma(texture(u_video, clamp(hit_uv + vec2(0.0, -px2.y), vec2(0.001), vec2(0.999))).rgb)
+    );
+    float micro_relief = clamp((lc - l_avg) * 0.10, -0.020, 0.020) * fg_mask;
+    float final_h = clamp(refined_h + micro_relief, 0.0, 1.0);
+
+    // Blend smoothly between watertight POM hit and JBU+micro-relief refined coordinate
+    float refined_x = v_uv.x + pc.eye_sign * (final_h - pc.convergence) * max_shift;
+    float out_x = mix(hit_x, refined_x, 0.45);
+
+    vec2 final_uv = clamp(vec2(out_x, v_uv.y), vec2(0.001), vec2(0.999));
     out_color = finalize_color(texture(u_video, final_uv).rgb);
 }

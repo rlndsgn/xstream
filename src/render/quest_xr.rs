@@ -107,8 +107,52 @@ impl XrScreenShape {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ai3dDetail {
+    #[default]
+    Fast,
+    Fine,
+    Ultra,
+}
+
+impl Ai3dDetail {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fast => Self::Fine,
+            Self::Fine => Self::Ultra,
+            Self::Ultra => Self::Fast,
+        }
+    }
+
+    /// Exact 16:9-friendly multiples of 14 (Depth Anything V2 DINOv2 patch size).
+    pub fn dims(self) -> (u32, u32) {
+        match self {
+            Self::Fast => (224, 126),
+            Self::Fine => (280, 154),
+            Self::Ultra => (336, 196),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "FAST (224P)",
+            Self::Fine => "FINE (280P)",
+            Self::Ultra => "ULTRA (336P)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Fast => "224",
+            Self::Fine => "280",
+            Self::Ultra => "336",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QuestXrSettings {
     pub ai_3d: Ai3dStrength,
+    pub ai_detail: Ai3dDetail,
     pub native_sbs: bool,
     pub environment: XrEnvironment,
     pub screen_shape: XrScreenShape,
@@ -156,9 +200,11 @@ impl Ai3dRuntimeStats {
 
 struct SharedQuestState {
     settings: QuestXrSettings,
+    /// Little-endian 16-bit (`u16` per pixel, `2 * w * h` bytes) normalized depth map (`0..=65535`).
     depth_bytes: Vec<u8>,
     depth_w: u32,
     depth_h: u32,
+    depth_is_16bit: bool,
     depth_gen: u64,
     ai_stats: Ai3dRuntimeStats,
 }
@@ -166,13 +212,26 @@ struct SharedQuestState {
 static STATE: OnceLock<Mutex<SharedQuestState>> = OnceLock::new();
 static DEPTH_FRAMES_COMPLETED: AtomicU64 = AtomicU64::new(0);
 
+fn fill_neutral_depth_u16(buf: &mut Vec<u8>, w: u32, h: u32) {
+    let pixels = (w as usize).saturating_mul(h as usize);
+    buf.resize(pixels * 2, 0);
+    let mid = 32768u16.to_le_bytes();
+    for chunk in buf.chunks_exact_mut(2) {
+        chunk[0] = mid[0];
+        chunk[1] = mid[1];
+    }
+}
+
 fn state() -> &'static Mutex<SharedQuestState> {
     STATE.get_or_init(|| {
+        let mut depth_bytes = Vec::new();
+        fill_neutral_depth_u16(&mut depth_bytes, DEPTH_INPUT_W, DEPTH_INPUT_H);
         Mutex::new(SharedQuestState {
             settings: QuestXrSettings::default(),
-            depth_bytes: vec![128u8; (DEPTH_INPUT_W * DEPTH_INPUT_H) as usize],
+            depth_bytes,
             depth_w: DEPTH_INPUT_W,
             depth_h: DEPTH_INPUT_H,
+            depth_is_16bit: true,
             depth_gen: 0,
             ai_stats: Ai3dRuntimeStats::default(),
         })
@@ -199,7 +258,8 @@ pub fn ai_stats() -> Ai3dRuntimeStats {
 }
 
 /// Copies the latest AI depth map if its generation is newer than `last_gen`.
-pub fn copy_latest_depth_if_newer(last_gen: &mut u64, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+/// Returns `Some((width, height, is_16bit))`.
+pub fn copy_latest_depth_if_newer(last_gen: &mut u64, out: &mut Vec<u8>) -> Option<(u32, u32, bool)> {
     let g = state().lock().ok()?;
     if g.depth_gen == *last_gen || g.depth_bytes.is_empty() {
         return None;
@@ -207,7 +267,7 @@ pub fn copy_latest_depth_if_newer(last_gen: &mut u64, out: &mut Vec<u8>) -> Opti
     *last_gen = g.depth_gen;
     out.clear();
     out.extend_from_slice(&g.depth_bytes);
-    Some((g.depth_w, g.depth_h))
+    Some((g.depth_w, g.depth_h, g.depth_is_16bit))
 }
 
 #[cfg(target_os = "android")]
@@ -237,7 +297,11 @@ fn sync_native_ai_state(s: QuestXrSettings) {
         DEPTH_FRAMES_COMPLETED.store(0, Ordering::Relaxed);
         if let Ok(mut g) = state().lock() {
             g.ai_stats = Ai3dRuntimeStats::default();
-            g.depth_bytes.fill(128);
+            let (dw, dh) = s.ai_detail.dims();
+            fill_neutral_depth_u16(&mut g.depth_bytes, dw, dh);
+            g.depth_w = dw;
+            g.depth_h = dh;
+            g.depth_is_16bit = true;
             g.depth_gen = g.depth_gen.wrapping_add(1);
         }
     }
@@ -350,8 +414,9 @@ pub fn format_quest_hud_line(power: QuestPowerTelemetry) -> String {
         } else {
             let ai_ms = ai.infer_us as f64 / 1000.0;
             format!(
-                "XR AI3D:{} ({ep} {ai_ms:.0}ms #{}) | {therm} | {bat}",
+                "XR AI3D:{} {} ({ep} {ai_ms:.0}ms #{}) | {therm} | {bat}",
                 settings.ai_3d.short_label(),
+                settings.ai_detail.short_label(),
                 ai.frames_completed % 1000
             )
         }
@@ -370,7 +435,8 @@ pub fn format_quest_hud_line(power: QuestPowerTelemetry) -> String {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xb_android_rust_on_depth_map(
-    depth_u8: *const u8,
+    depth_bytes: *const u8,
+    byte_len: u32,
     width: u32,
     height: u32,
     infer_us: u32,
@@ -382,19 +448,29 @@ pub unsafe extern "C" fn xb_android_rust_on_depth_map(
         }
         return;
     }
-    if depth_u8.is_null() || width == 0 || height == 0 {
+    if depth_bytes.is_null() || width == 0 || height == 0 {
         return;
     }
-    let len = (width as usize).saturating_mul(height as usize);
-    if len > 1_048_576 {
+    let pixels = (width as usize).saturating_mul(height as usize);
+    let len = byte_len as usize;
+    let is_16bit = if len >= pixels.saturating_mul(2) {
+        true
+    } else if len >= pixels {
+        false
+    } else {
+        return;
+    };
+    let copy_len = if is_16bit { pixels * 2 } else { pixels };
+    if copy_len > 2_097_152 {
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts(depth_u8, len) };
+    let slice = unsafe { std::slice::from_raw_parts(depth_bytes, copy_len) };
     if let Ok(mut g) = state().lock() {
         g.depth_bytes.clear();
         g.depth_bytes.extend_from_slice(slice);
         g.depth_w = width;
         g.depth_h = height;
+        g.depth_is_16bit = is_16bit;
         g.depth_gen = g.depth_gen.wrapping_add(1);
         g.ai_stats.infer_us = infer_us;
         g.ai_stats.ep_code = ep_code;
@@ -415,6 +491,18 @@ mod tests {
         assert_eq!(Ai3dStrength::Off.parallax_uv(), 0.0);
         assert!(Ai3dStrength::Subtle.parallax_uv() < Ai3dStrength::Medium.parallax_uv());
         assert!(Ai3dStrength::Medium.parallax_uv() < Ai3dStrength::Strong.parallax_uv());
+    }
+
+    #[test]
+    fn ai3d_detail_presets_are_exact_vit_patch_multiples() {
+        for detail in [Ai3dDetail::Fast, Ai3dDetail::Fine, Ai3dDetail::Ultra] {
+            let (w, h) = detail.dims();
+            assert_eq!(w % 14, 0, "width {w} must be multiple of 14");
+            assert_eq!(h % 14, 0, "height {h} must be multiple of 14");
+        }
+        assert_eq!(Ai3dDetail::Fast.next(), Ai3dDetail::Fine);
+        assert_eq!(Ai3dDetail::Fine.next(), Ai3dDetail::Ultra);
+        assert_eq!(Ai3dDetail::Ultra.next(), Ai3dDetail::Fast);
     }
 
     #[test]
