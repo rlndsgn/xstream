@@ -513,7 +513,8 @@ impl VulkanAndroidPresenter {
         let queue_ci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&queue_priorities)];
-        let dev_ext_ptrs: Vec<*const i8> = required_dev_exts.iter().map(|s| s.as_ptr()).collect();
+        let dev_ext_ptrs: Vec<*const std::ffi::c_char> =
+            required_dev_exts.iter().map(|s| s.as_ptr()).collect();
         let mut ycbcr_feat =
             vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
         let device = unsafe {
@@ -632,8 +633,8 @@ impl VulkanAndroidPresenter {
     pub fn drawable_size(&self) -> (u32, u32) {
         let mut w = 0u32;
         let mut h = 0u32;
-        let mut gen = 0u64;
-        let win = unsafe { xb_android_acquire_native_window(&mut w, &mut h, &mut gen) };
+        let mut surf_gen = 0u64;
+        let win = unsafe { xb_android_acquire_native_window(&mut w, &mut h, &mut surf_gen) };
         if !win.is_null() {
             unsafe { xb_android_release_native_window(win) };
             if w > 0 && h > 0 {
@@ -695,9 +696,9 @@ impl VulkanAndroidPresenter {
 
         let mut w = 0u32;
         let mut h = 0u32;
-        let mut gen = 0u64;
-        let win = unsafe { xb_android_acquire_native_window(&mut w, &mut h, &mut gen) };
-        self.surface_gen = gen;
+        let mut surf_gen = 0u64;
+        let win = unsafe { xb_android_acquire_native_window(&mut w, &mut h, &mut surf_gen) };
+        self.surface_gen = surf_gen;
         if win.is_null() {
             return Ok(false);
         }
@@ -1163,13 +1164,16 @@ impl VulkanAndroidPresenter {
 
         // Query AHardwareBuffer Vulkan properties & ensure matching YCbCr pipeline exists
         let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
-        let mut ahb_props =
-            vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut fmt_props);
-        unsafe {
-            self.ahb_loader
-                .get_android_hardware_buffer_properties(ahb_ptr, &mut ahb_props)
-                .context("vkGetAndroidHardwareBufferPropertiesANDROID failed")?;
-        }
+        let (ahb_alloc_size, ahb_mem_type_bits) = {
+            let mut ahb_props =
+                vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut fmt_props);
+            unsafe {
+                self.ahb_loader
+                    .get_android_hardware_buffer_properties(ahb_ptr, &mut ahb_props)
+                    .context("vkGetAndroidHardwareBufferPropertiesANDROID failed")?;
+            }
+            (ahb_props.allocation_size, ahb_props.memory_type_bits)
+        };
 
         let linear_filter = fmt_props
             .format_features
@@ -1219,7 +1223,8 @@ impl VulkanAndroidPresenter {
             ahb_ptr,
             frame.width,
             frame.height,
-            &ahb_props,
+            ahb_alloc_size,
+            ahb_mem_type_bits,
             &fmt_props,
             ycbcr,
             slot_idx,
@@ -1566,7 +1571,8 @@ fn import_ahb_image(
     ahb: *mut vk::AHardwareBuffer,
     width: u32,
     height: u32,
-    ahb_props: &vk::AndroidHardwareBufferPropertiesANDROID<'_>,
+    ahb_alloc_size: vk::DeviceSize,
+    ahb_mem_type_bits: u32,
     fmt_props: &vk::AndroidHardwareBufferFormatPropertiesANDROID<'_>,
     ycbcr: &YcbcrPipelineState,
     slot_idx: usize,
@@ -1597,12 +1603,12 @@ fn import_ahb_image(
     let image = unsafe { device.create_image(&img_ci, None)? };
 
     let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-    let mem_type = find_memory_type(&mem_props, ahb_props.memory_type_bits)
+    let mem_type = find_memory_type(&mem_props, ahb_mem_type_bits)
         .ok_or_else(|| anyhow!("No compatible Vulkan memory type for AHardwareBuffer"))?;
     let mut import_info = vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(ahb);
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
     let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(ahb_props.allocation_size)
+        .allocation_size(ahb_alloc_size)
         .memory_type_index(mem_type)
         .push_next(&mut import_info)
         .push_next(&mut dedicated);

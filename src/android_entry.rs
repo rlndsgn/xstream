@@ -104,7 +104,6 @@ fn run_android_app() -> anyhow::Result<()> {
     }
 
     let resolution = match cfg.resolution.to_ascii_lowercase().as_str() {
-        "720p" => ResolutionProfile::P720,
         "1080p" => ResolutionProfile::P1080,
         _ => ResolutionProfile::P1440,
     };
@@ -117,17 +116,22 @@ fn run_android_app() -> anyhow::Result<()> {
     let opts = PlayOptions {
         session: SessionRunConfig {
             server_id: String::new(),
+            cloud_title_id: None,
+            fallback_regions: Vec::new(),
+            msa_refresh_token: None,
             console_name: cfg
                 .console
                 .clone()
                 .unwrap_or_else(|| "Xbox".to_string()),
-            cloud_title_id: None,
-            cloud_offering: None,
             resolution,
             max_video_bitrate_kbps: cfg.bitrate_kbps,
             strict_lan: cfg.strict_lan,
             bind_ip: cfg.bind_ip,
             locale: cfg.locale.clone(),
+            duration: None,
+            test_button: None,
+            interactive: true,
+            quiet_live_stdout: true,
         },
         boot_mode: BootModePreference::Auto,
         present_mode,
