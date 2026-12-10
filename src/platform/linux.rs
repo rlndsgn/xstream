@@ -25,7 +25,6 @@ pub fn promote_realtime_thread(role: ThreadRole) {
     let target_nice: i32 = match role {
         ThreadRole::NetworkUdp => -10,
         ThreadRole::VideoDecode => -5,
-        ThreadRole::MainRender => return,
     };
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i64;
     if tid <= 0 {
@@ -35,7 +34,6 @@ pub fn promote_realtime_thread(role: ThreadRole) {
     let role_name = match role {
         ThreadRole::NetworkUdp => "NetworkUdp",
         ThreadRole::VideoDecode => "VideoDecode",
-        ThreadRole::MainRender => "MainRender",
     };
     let _ = std::thread::Builder::new()
         .name("xstream-rtkit".into())

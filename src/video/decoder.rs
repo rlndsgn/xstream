@@ -571,7 +571,8 @@ mod tests {
     #[test]
     fn initializes_hardware_h264_decoder() {
         let dec = VideoDecoder::new(None, true).expect("H.264 decoder should initialize");
+        let _backend = dec.backend();
         #[cfg(target_os = "macos")]
-        assert_eq!(dec.backend(), DecodeBackend::VideoToolboxHw);
+        assert_eq!(_backend, DecodeBackend::VideoToolboxHw);
     }
 }
