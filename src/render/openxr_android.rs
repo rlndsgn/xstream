@@ -840,16 +840,18 @@ impl OpenXrStereoSession {
             }
         };
 
-        let ycbcr = self.ycbcr.as_ref().expect("ycbcr ready");
-        let img_desc = [vk::DescriptorImageInfo::default()
-            .image_view(vid_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let writes = [vk::WriteDescriptorSet::default()
-            .dst_set(ycbcr.video_desc_set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&img_desc)];
-        unsafe { self.vk_owner.device.update_descriptor_sets(&writes, &[]) };
+        {
+            let ycbcr = self.ycbcr.as_ref().expect("ycbcr ready");
+            let img_desc = [vk::DescriptorImageInfo::default()
+                .image_view(vid_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(ycbcr.video_desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_desc)];
+            unsafe { self.vk_owner.device.update_descriptor_sets(&writes, &[]) };
+        }
 
         let mut has_decode_wait = false;
         if let Some(fence_fd) = frame.take_ahb_acquire_fence() {
@@ -929,18 +931,12 @@ impl OpenXrStereoSession {
                     dh,
                 )?;
             }
-            let staging_bytes = self.depth_tex.staging_slice_mut();
-            if quest_xr::copy_latest_depth_into_staging(
-                &mut self.depth_tex.last_gen,
-                staging_bytes,
-                self.depth_tex.use_16bit,
-                dw,
-                dh,
-            ) {
+            if self.depth_tex.copy_from_quest_state(dw, dh) {
                 depth_upload_needed = true;
             }
         }
 
+        let ycbcr = self.ycbcr.as_ref().expect("ycbcr ready");
         let cmd = self.cmd_buf;
         unsafe {
             self.vk_owner.device.reset_fences(&[self.fence])?;
@@ -1128,7 +1124,7 @@ impl OpenXrStereoSession {
             );
 
             // Pass 2: Right Eye (only when SBS or AI Stereo 3D is active!)
-            if let (Some(r_idx), Some(ref right_sc)) = (right_idx, &self.right_sc) {
+            if let (Some(r_idx), Some(right_sc)) = (right_idx, &self.right_sc) {
                 record_eye_pass(
                     &self.vk_owner.device,
                     cmd,
@@ -2527,10 +2523,17 @@ impl DepthTexture {
         })
     }
 
-    fn staging_slice_mut(&mut self) -> &mut [u8] {
+    fn copy_from_quest_state(&mut self, dw: u32, dh: u32) -> bool {
         let bpp = if self.use_16bit { 2usize } else { 1usize };
         let len = (self.width as usize) * (self.height as usize) * bpp;
-        unsafe { std::slice::from_raw_parts_mut(self.staging_ptr, len) }
+        let staging_bytes = unsafe { std::slice::from_raw_parts_mut(self.staging_ptr, len) };
+        quest_xr::copy_latest_depth_into_staging(
+            &mut self.last_gen,
+            staging_bytes,
+            self.use_16bit,
+            dw,
+            dh,
+        )
     }
 
     fn resize(
