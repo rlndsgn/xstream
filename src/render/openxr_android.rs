@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
-const XR_PANEL_W: u32 = 1920;
-const XR_PANEL_H: u32 = 1080;
+const XR_PANEL_W: u32 = 2560;
+const XR_PANEL_H: u32 = 1440;
 const MAX_CACHED_AHB_IMAGES: usize = 24;
 
 // Compiled from shaders/stereo_dibr.frag by build.rs via Android NDK glslc
@@ -47,6 +47,8 @@ struct StereoPushConstants {
     mode: f32,
     inv_w: f32,
     inv_h: f32,
+    srgb_out: f32,
+    _pad: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +181,7 @@ pub struct OpenXrStereoSession {
     vk_queue: vk::Queue,
     ahb_loader: ext_ahb::Device,
     ext_sem_fd: Option<external_semaphore_fd::Device>,
+    is_srgb_swapchain: bool,
     render_pass: vk::RenderPass,
     command_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
@@ -459,6 +462,7 @@ impl OpenXrStereoSession {
 
         let depth_tex = DepthTexture::new(&vk_instance, vk_phys, &vk_device)?;
         let downscale = DownscaleTarget::new(&vk_instance, vk_phys, &vk_device)?;
+        let is_srgb_swapchain = color_format == vk::Format::R8G8B8A8_SRGB;
         let hud_overlay = OverlayQuad::new(
             &vk_instance,
             vk_phys,
@@ -467,11 +471,14 @@ impl OpenXrStereoSession {
             HUD_WIDTH,
             HUD_HEIGHT,
             true,
+            is_srgb_swapchain,
         )?;
 
         info!(
             "[OPENXR] Stereo theater ready ({XR_PANEL_W}x{XR_PANEL_H} fmt={color_format:?} passthrough={passthrough_active} cylinder={has_cylinder_ext})"
         );
+        // Ensure AI depth engine is started with XStreamXrActivity's result sink if AI 3D is already ON
+        quest_xr::sync_ai_depth_engine();
 
         Ok(Self {
             passthrough_layer,
@@ -497,6 +504,7 @@ impl OpenXrStereoSession {
             vk_queue,
             ahb_loader,
             ext_sem_fd,
+            is_srgb_swapchain,
             render_pass,
             command_pool,
             cmd_buf,
@@ -896,9 +904,27 @@ impl OpenXrStereoSession {
                     self.downscale.readback_buf,
                     &[copy_region],
                 );
+                let host_barrier = vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(self.downscale.readback_buf)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE);
+                self.vk_owner.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[host_barrier],
+                    &[],
+                );
                 self.downscale.pending_readback = true;
             }
 
+            let srgb_out = if self.is_srgb_swapchain { 1.0 } else { 0.0 };
             // Pass 1: Left Eye (or Mono 2D when stereo_active == false)
             record_eye_pass(
                 &self.vk_owner.device,
@@ -912,10 +938,12 @@ impl OpenXrStereoSession {
                 StereoPushConstants {
                     eye_sign: if stereo_active { -1.0 } else { 0.0 },
                     strength: strength_uv,
-                    convergence: 0.45,
+                    convergence: 0.50,
                     mode: shader_mode,
                     inv_w: 1.0 / (DEPTH_INPUT_W as f32),
                     inv_h: 1.0 / (DEPTH_INPUT_H as f32),
+                    srgb_out,
+                    _pad: 0.0,
                 },
             );
 
@@ -933,10 +961,12 @@ impl OpenXrStereoSession {
                     StereoPushConstants {
                         eye_sign: 1.0,
                         strength: strength_uv,
-                        convergence: 0.45,
+                        convergence: 0.50,
                         mode: shader_mode,
                         inv_w: 1.0 / (DEPTH_INPUT_W as f32),
                         inv_h: 1.0 / (DEPTH_INPUT_H as f32),
+                        srgb_out,
+                        _pad: 0.0,
                     },
                 );
             }
@@ -1016,6 +1046,7 @@ impl OpenXrStereoSession {
                 img_w,
                 img_h,
                 !nearest,
+                self.is_srgb_swapchain,
             )?);
         }
 
@@ -1141,6 +1172,7 @@ impl OpenXrStereoSession {
                 },
             };
             let cyl_left = xr::CompositionLayerCylinderKHR::new()
+                .layer_flags(xr::CompositionLayerFlags::CORRECT_CHROMATIC_ABERRATION)
                 .space(&self.local_space)
                 .eye_visibility(if stereo {
                     xr::EyeVisibility::LEFT
@@ -1153,6 +1185,7 @@ impl OpenXrStereoSession {
                 .central_angle(1.22)
                 .aspect_ratio(16.0 / 9.0);
             let cyl_right = xr::CompositionLayerCylinderKHR::new()
+                .layer_flags(xr::CompositionLayerFlags::CORRECT_CHROMATIC_ABERRATION)
                 .space(&self.local_space)
                 .eye_visibility(xr::EyeVisibility::RIGHT)
                 .sub_image(right_sub)
@@ -1189,6 +1222,7 @@ impl OpenXrStereoSession {
                 height: 1.4625,
             };
             let quad_left = xr::CompositionLayerQuad::new()
+                .layer_flags(xr::CompositionLayerFlags::CORRECT_CHROMATIC_ABERRATION)
                 .space(&self.local_space)
                 .eye_visibility(if stereo {
                     xr::EyeVisibility::LEFT
@@ -1199,6 +1233,7 @@ impl OpenXrStereoSession {
                 .pose(quad_pose)
                 .size(quad_size);
             let quad_right = xr::CompositionLayerQuad::new()
+                .layer_flags(xr::CompositionLayerFlags::CORRECT_CHROMATIC_ABERRATION)
                 .space(&self.local_space)
                 .eye_visibility(xr::EyeVisibility::RIGHT)
                 .sub_image(right_sub)
@@ -1345,8 +1380,8 @@ unsafe fn record_eye_pass(
 
         if draw_hud && hud.initialized {
             // Draw HUD / Quick Menu at zero disparity (identical screen-plane position in both eyes)
-            let pad = 28i32;
-            let hud_w = 780u32;
+            let pad = 36i32;
+            let hud_w = 1040u32;
             let hud_h = ((hud_w as u64 * u64::from(HUD_HEIGHT)) / u64::from(HUD_WIDTH)) as u32;
             let hud_vp = vk::Viewport {
                 x: pad as f32,
@@ -2200,11 +2235,19 @@ impl DownscaleTarget {
         let sub = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&cref)];
+        let dep = [vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
         let render_pass = unsafe {
             device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
                     .attachments(&att)
-                    .subpasses(&sub),
+                    .subpasses(&sub)
+                    .dependencies(&dep),
                 None,
             )?
         };
@@ -2279,6 +2322,7 @@ impl DownscaleTarget {
 }
 
 impl OverlayQuad {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         instance: &ash::Instance,
         phys: vk::PhysicalDevice,
@@ -2287,8 +2331,13 @@ impl OverlayQuad {
         width: u32,
         height: u32,
         alpha_blend: bool,
+        srgb_source: bool,
     ) -> Result<Self> {
-        let format = vk::Format::R8G8B8A8_UNORM;
+        let format = if srgb_source {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
         let image = unsafe {
             device.create_image(
                 &vk::ImageCreateInfo::default()

@@ -244,11 +244,11 @@ jobs:
           path: /tmp/xb-android-opus-arm64
           key: xb-android-opus-152-arm64-v1
 
-      - name: Cache Depth Anything V2 Small INT8 ONNX model
+      - name: Cache Depth Anything V2 Small UINT8 ONNX model
         uses: actions/cache@v4
         with:
           path: /tmp/xb-android-depth-model
-          key: xb-android-depth-anything-v2-small-int8-v1
+          key: xb-android-depth-anything-v2-small-uint8-v2
 
       - name: Build signed Meta Quest 3 APK (zero FFmpeg, zero SDL2)
         run: |

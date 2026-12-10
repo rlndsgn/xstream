@@ -34,9 +34,9 @@ impl Ai3dStrength {
     pub fn parallax_uv(self) -> f32 {
         match self {
             Self::Off => 0.0,
-            Self::Subtle => 0.009,
-            Self::Medium => 0.016,
-            Self::Strong => 0.024,
+            Self::Subtle => 0.014,
+            Self::Medium => 0.024,
+            Self::Strong => 0.036,
         }
     }
 
@@ -147,7 +147,8 @@ impl Ai3dRuntimeStats {
         match self.ep_code {
             2 => "NPU",
             1 => "CPU",
-            _ => "...",
+            -1 => "ERR",
+            _ => "LOAD",
         }
     }
 }
@@ -223,13 +224,20 @@ unsafe extern "C" {
     fn xb_android_depth_submit_rgba(rgba: *const u8, w: u32, h: u32);
 }
 
+pub fn sync_ai_depth_engine() {
+    sync_native_ai_state(get_settings());
+}
+
 #[cfg(target_os = "android")]
 fn sync_native_ai_state(s: QuestXrSettings) {
     let want_ai = s.ai_3d.is_enabled() && !s.native_sbs;
     unsafe { xb_android_depth_set_enabled(i32::from(want_ai)) };
     if !want_ai {
+        DEPTH_FRAMES_COMPLETED.store(0, Ordering::Relaxed);
         if let Ok(mut g) = state().lock() {
             g.ai_stats = Ai3dRuntimeStats::default();
+            g.depth_bytes.fill(128);
+            g.depth_gen = g.depth_gen.wrapping_add(1);
         }
     }
 }
@@ -330,12 +338,22 @@ pub fn format_quest_hud_line(power: QuestPowerTelemetry) -> String {
         format!("XR SBS 3D | {therm} | {bat}")
     } else if in_xr && settings.ai_3d.is_enabled() {
         let ai = ai_stats();
-        let ai_ms = ai.infer_us as f64 / 1000.0;
         let ep = ai.ep_label();
-        format!(
-            "XR AI3D:{} ({ep} {ai_ms:.1}ms) | {therm} | {bat}",
-            settings.ai_3d.short_label()
-        )
+        if ai.ep_code < 0 {
+            format!("XR AI3D:ERR (MODEL FAIL) | {therm} | {bat}")
+        } else if ai.frames_completed == 0 {
+            format!(
+                "XR AI3D:{} (LOADING...) | {therm} | {bat}",
+                settings.ai_3d.short_label()
+            )
+        } else {
+            let ai_ms = ai.infer_us as f64 / 1000.0;
+            format!(
+                "XR AI3D:{} ({ep} {ai_ms:.0}ms #{}) | {therm} | {bat}",
+                settings.ai_3d.short_label(),
+                ai.frames_completed % 1000
+            )
+        }
     } else if in_xr {
         let env = match settings.environment {
             XrEnvironment::Passthrough => "PT",
@@ -357,6 +375,12 @@ pub unsafe extern "C" fn xb_android_rust_on_depth_map(
     infer_us: u32,
     ep_code: i32,
 ) {
+    if ep_code < 0 {
+        if let Ok(mut g) = state().lock() {
+            g.ai_stats.ep_code = ep_code;
+        }
+        return;
+    }
     if depth_u8.is_null() || width == 0 || height == 0 {
         return;
     }

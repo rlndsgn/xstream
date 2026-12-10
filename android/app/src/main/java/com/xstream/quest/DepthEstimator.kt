@@ -18,15 +18,16 @@ import kotlin.math.min
 
 /**
  * Lazy-loaded, zero-overhead-when-OFF monocular AI depth estimator powered by ONNX Runtime Android
- * running quantized INT8 Depth Anything V2 Small (`224x126` exact 16:9, 14x14 ViT patches).
+ * running ARM64-compatible UINT8 Depth Anything V2 Small (`224x126` exact 16:9, 14x14 ViT patches).
  *
  * - Uses 0 MB RAM and 0% CPU/NPU until the user turns AI Stereo 3D ON in the Quick Menu.
+ * - Verifies NNAPI with a live warmup inference and cleanly falls back to 4-thread ARM64 CPU/XNNPACK
+ *   if NNAPI rejects any dynamic ViT op (never silently exits!).
  * - Drops stale incoming frames automatically so the 60 fps video path never stalls.
- * - Applies smooth temporal EMA on normalized depth and min/max range to prevent flicker.
  */
 object DepthEstimator {
     private const val TAG = "xstream-ai3d"
-    private const val MODEL_ASSET_NAME = "depth_anything_v2_small_int8.onnx"
+    private const val MODEL_ASSET_NAME = "depth_anything_v2_small_uint8.onnx"
     private const val INPUT_W = 224
     private const val INPUT_H = 126
 
@@ -48,7 +49,6 @@ object DepthEstimator {
     private var pendingH: Int = 0
     private var hasNewFrame = false
 
-    // Callback wired to nativeSubmitDepthMap in XStreamActivity / XStreamXrActivity
     private var resultSink: ((ByteArray, Int, Int, Int, Int) -> Unit)? = null
 
     fun setResultSink(sink: (ByteArray, Int, Int, Int, Int) -> Unit) {
@@ -60,14 +60,16 @@ object DepthEstimator {
     fun setEnabled(context: Context, enable: Boolean) {
         val appCtx = context.applicationContext
         synchronized(lock) {
-            if (enable == enabled) return
-            enabled = enable
             if (enable) {
-                hasNewFrame = false
-                val t = Thread({ runWorker(appCtx) }, "xstream-ai-depth")
-                worker = t
-                t.start()
+                enabled = true
+                if (worker == null || !worker!!.isAlive) {
+                    hasNewFrame = false
+                    val t = Thread({ runWorker(appCtx) }, "xstream-ai-depth")
+                    worker = t
+                    t.start()
+                }
             } else {
+                enabled = false
                 hasNewFrame = false
                 pendingRgba = null
                 lock.notifyAll()
@@ -92,7 +94,7 @@ object DepthEstimator {
 
     private fun extractModelIfNeeded(context: Context): File? {
         val dst = File(context.filesDir, MODEL_ASSET_NAME)
-        if (dst.exists() && dst.length() > 1_000_000L) {
+        if (dst.exists() && dst.length() > 10_000_000L) {
             return dst
         }
         return try {
@@ -102,7 +104,7 @@ object DepthEstimator {
                     input.copyTo(output, bufferSize = 64 * 1024)
                 }
             }
-            if (tmp.length() > 1_000_000L) {
+            if (tmp.length() > 10_000_000L) {
                 if (dst.exists()) dst.delete()
                 tmp.renameTo(dst)
                 dst
@@ -117,6 +119,30 @@ object DepthEstimator {
         }
     }
 
+    private fun reportError() {
+        val sink = synchronized(lock) { resultSink }
+        sink?.invoke(ByteArray(1), 1, 1, 0, -1)
+    }
+
+    private fun testWarmup(
+        env: OrtEnvironment,
+        session: OrtSession,
+        inputName: String,
+        inputFloatBuf: FloatBuffer,
+        inputShape: LongArray,
+    ) {
+        inputFloatBuf.rewind()
+        OnnxTensor.createTensor(env, inputFloatBuf, inputShape).use { tensor ->
+            session.run(Collections.singletonMap(inputName, tensor)).use { results ->
+                val outVal = results[0] as? OnnxTensor
+                    ?: throw IllegalStateException("Depth model did not return OnnxTensor")
+                if (outVal.floatBuffer.remaining() < INPUT_W * INPUT_H) {
+                    throw IllegalStateException("Unexpected depth output element count")
+                }
+            }
+        }
+    }
+
     private fun runWorker(context: Context) {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
@@ -126,9 +152,15 @@ object DepthEstimator {
         val modelFile = extractModelIfNeeded(context)
         if (modelFile == null) {
             Log.e(TAG, "AI Stereo 3D unavailable: depth model asset missing")
+            reportError()
             synchronized(lock) { enabled = false; worker = null }
             return
         }
+
+        val pixels = INPUT_W * INPUT_H
+        val inputByteBuf = ByteBuffer.allocateDirect(3 * pixels * 4).order(ByteOrder.nativeOrder())
+        val inputFloatBuf: FloatBuffer = inputByteBuf.asFloatBuffer()
+        val inputShape = longArrayOf(1L, 3L, INPUT_H.toLong(), INPUT_W.toLong())
 
         var env: OrtEnvironment? = null
         var session: OrtSession? = null
@@ -136,37 +168,44 @@ object DepthEstimator {
 
         try {
             env = OrtEnvironment.getEnvironment()
-            // Try NNAPI FP16 first (offloads supported ops to Quest 3 GPU/Hexagon NPU),
-            // cleanly falling back to tuned 4-thread ARM64 NEON/XNNPACK CPU if rejected.
-            session = try {
+            // Try NNAPI FP16 + live warmup first; if NNAPI fails either at session creation
+            // OR on dynamic ViT execution, cleanly fall back to 4-thread ARM64 CPU/XNNPACK!
+            var nnapiSession: OrtSession? = null
+            try {
                 val opts = OrtSession.SessionOptions().apply {
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     setIntraOpNumThreads(4)
                     setInterOpNumThreads(1)
                     addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
                 }
-                val s = env.createSession(modelFile.absolutePath, opts)
+                val candidate = env.createSession(modelFile.absolutePath, opts)
+                val candInput = candidate.inputNames.firstOrNull() ?: "pixel_values"
+                testWarmup(env, candidate, candInput, inputFloatBuf, inputShape)
+                nnapiSession = candidate
                 epCode = 2
-                Log.i(TAG, "Depth Anything V2 Small INT8 loaded with NNAPI EP")
-                s
+                Log.i(TAG, "Depth Anything V2 Small UINT8 verified with NNAPI EP")
             } catch (nnapiErr: Throwable) {
-                Log.w(TAG, "NNAPI EP fallback to ARM64 CPU: ${nnapiErr.message}")
+                Log.w(TAG, "NNAPI EP failed (${nnapiErr.message}); falling back to ARM64 CPU")
+                try { nnapiSession?.close() } catch (_: Throwable) {}
+                nnapiSession = null
+            }
+
+            session = nnapiSession ?: run {
                 val opts = OrtSession.SessionOptions().apply {
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     setIntraOpNumThreads(4)
                     setInterOpNumThreads(1)
                 }
+                val cpuSess = env.createSession(modelFile.absolutePath, opts)
+                val cpuInput = cpuSess.inputNames.firstOrNull() ?: "pixel_values"
+                testWarmup(env, cpuSess, cpuInput, inputFloatBuf, inputShape)
                 epCode = 1
-                Log.i(TAG, "Depth Anything V2 Small INT8 loaded with ARM64 CPU/XNNPACK EP")
-                env.createSession(modelFile.absolutePath, opts)
+                Log.i(TAG, "Depth Anything V2 Small UINT8 verified with ARM64 CPU/XNNPACK EP")
+                cpuSess
             }
 
             val ortSession = session ?: return
             val inputName = ortSession.inputNames.firstOrNull() ?: "pixel_values"
-            val pixels = INPUT_W * INPUT_H
-            val inputByteBuf = ByteBuffer.allocateDirect(3 * pixels * 4).order(ByteOrder.nativeOrder())
-            val inputFloatBuf: FloatBuffer = inputByteBuf.asFloatBuffer()
-            val inputShape = longArrayOf(1L, 3L, INPUT_H.toLong(), INPUT_W.toLong())
 
             val localRgba = ByteArray(pixels * 4)
             val prevDepth = FloatArray(pixels)
@@ -273,8 +312,7 @@ object DepthEstimator {
                         norm
                     } else {
                         val delta = kotlin.math.abs(norm - prevDepth[i])
-                        // Fast response on big motion/cuts, smooth damping on subtle shimmer
-                        val alpha = min(1f, 0.34f + delta * 1.6f)
+                        val alpha = min(1f, 0.38f + delta * 1.6f)
                         prevDepth[i] + (norm - prevDepth[i]) * alpha
                     }
                     prevDepth[i] = blended
@@ -288,6 +326,7 @@ object DepthEstimator {
             }
         } catch (t: Throwable) {
             Log.e(TAG, "DepthEstimator worker failed", t)
+            reportError()
         } finally {
             try { session?.close() } catch (_: Throwable) {}
             try { env?.close() } catch (_: Throwable) {}
