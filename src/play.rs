@@ -3,7 +3,7 @@ use crate::auth::{AuthClient, BootCapabilities, XCloudCredentials, XHomeCredenti
 use crate::awdl::AwdlSuppressor;
 use crate::config::{is_always_remote_stamped, save_always_remote_stamp};
 use crate::diagnose::{
-    FlightEvent, SessionDiagnostics, SessionFlightHeader, SessionFlightRecorder,
+    FlightEvent, FrameTraceSample, SessionDiagnostics, SessionFlightHeader, SessionFlightRecorder,
 };
 use crate::input::{AppAction, InputManager, MenuNav, UiHaptic};
 use crate::platform::{self, StreamingActivityGuard, ThreadRole};
@@ -700,6 +700,19 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             String::new()
         }
     };
+    let display_mode_info: String = {
+        #[cfg(target_os = "linux")]
+        {
+            vulkan_presenter
+                .as_ref()
+                .map(VulkanLinuxPresenter::display_mode_summary)
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            String::new()
+        }
+    };
 
     let controller_label = input_mgr
         .controller_name()
@@ -893,6 +906,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             decode_backend: decode_backend.label().to_string(),
             render_backend: presenter_label.clone(),
             swapchain_info,
+            display_mode: display_mode_info.clone(),
             audio_backend: audio_label.to_string(),
             controller_name: controller_label.clone(),
         })
@@ -906,10 +920,16 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     println!("  Console:      {}", active_session_cfg.console_name);
     println!("  Video Decode: {}", decode_backend.label());
     println!("  Video Render: {presenter_label}");
+    if !display_mode_info.is_empty() {
+        println!("  Display Mode: {display_mode_info}");
+    }
     println!("  Audio Output: {audio_label}");
     println!("  Controller:   {controller_label}");
     if let Some(log_path) = flight_recorder.path() {
         println!("  Session Log:  {}", log_path.display());
+    }
+    if let Some(csv_path) = flight_recorder.csv_path() {
+        println!("  Frametime CSV:{}", csv_path.display());
     }
     println!(
         "  Controls:     Arrows=D-Pad | WASD=LStick | IJKL=RStick | Enter/Space=A | Esc/Bksp=B | X/Y | Q/E=LB/RB | 1/3=LT/RT | P/G=Guide | Tab=View | M=Menu"
@@ -925,6 +945,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         presenter_label.clone(),
         audio_label.to_string(),
     );
+    diagnostics.display_mode = display_mode_info;
 
     let mut hud_visible = opts.show_hud;
     let mut hud_canvas = HudCanvas::new();
@@ -1039,7 +1060,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     // Return buffer to depacketizer pool immediately (libavcodec already finished reading it)
                     let _ = video_buf_tx.try_send(au.annex_b);
                     match dec_res {
-                        Ok(Some(frame)) => {
+                        Ok(Some(mut frame)) => {
+                            frame.au_gap_us = au_gap_us.unwrap_or(0);
                             let dec_done = Instant::now();
                             let dec_gap_ms = prev_dec_done
                                 .map(|p| {
@@ -1211,6 +1233,16 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut last_fence_us: u64 = 0;
         let mut last_acquire_us: u64 = 0;
         let mut last_submit_us: u64 = 0;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut last_present_call_us: u64 = 0;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut last_img_idx: u32 = 0;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut last_vcn_gpu_sync_ok = false;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut last_fresher_swap = false;
+        let mut last_present_done_at: Option<Instant> = None;
+        let mut prev_presented_rtp_ts: Option<u32> = None;
         let mut last_vid_dims: (u32, u32) = (0, 0);
         let mut mailbox_wake_gen: u64 = 0;
 
@@ -1892,7 +1924,22 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 .saturating_duration_since(frame.decoded_at)
                 .as_micros() as u64;
             let frame_wake_ms = frame_wake_us as f64 / 1000.0;
+            let frame_first_packet_at = frame.first_packet_at;
             let frame_assembled_at = frame.assembled_at;
+            let frame_rtp_ts = frame.rtp_timestamp;
+            let frame_is_idr = frame.is_keyframe;
+            let frame_vcn_busy = frame.vcn_was_busy();
+            let frame_au_bytes = frame.au_bytes.min(u32::MAX as usize) as u32;
+            let frame_au_gap_us = if frame.au_gap_us > 0 {
+                frame.au_gap_us
+            } else {
+                decode_telemetry.last_au_gap_us.load(Ordering::Relaxed)
+            };
+            let frame_dec_us = frame.decode_us;
+            let frame_reasm_us = frame
+                .assembled_at
+                .saturating_duration_since(frame.first_packet_at)
+                .as_micros() as u64;
             if !first_frame_presented {
                 first_frame_presented = true;
                 first_frame_at = Some(taken_at);
@@ -1954,6 +2001,10 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         last_fence_us = t.fence_us;
                         last_acquire_us = t.acquire_us;
                         last_submit_us = t.submit_us;
+                        last_present_call_us = t.present_call_us;
+                        last_img_idx = t.image_index;
+                        last_vcn_gpu_sync_ok = t.vcn_gpu_sync_ok;
+                        last_fresher_swap = t.swapped_fresher;
                         if vk.last_video_dims.0 > 0 {
                             last_vid_dims = vk.last_video_dims;
                             diagnostics.video_dims = last_vid_dims;
@@ -2017,6 +2068,19 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
             match present_res {
                 Ok(true) => {
+                    let present_done_at = Instant::now();
+                    let present_dt_us = last_present_done_at
+                        .map(|prev| present_done_at.saturating_duration_since(prev).as_micros() as u64)
+                        .unwrap_or(0);
+                    last_present_done_at = Some(present_done_at);
+                    let rtp_dt_ms = prev_presented_rtp_ts
+                        .map(|prev| frame_rtp_ts.wrapping_sub(prev) as f32 / 90.0)
+                        .unwrap_or(0.0);
+                    prev_presented_rtp_ts = Some(frame_rtp_ts);
+                    let frame_e2e_us = present_done_at
+                        .saturating_duration_since(frame_first_packet_at)
+                        .as_micros() as u64;
+
                     if overlay_visible && hud_upload_dirty {
                         hud_upload_dirty = false;
                     }
@@ -2031,6 +2095,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     // (3rd presented frame) so HUD DROP reflects gameplay drops, not launch transition.
                     if total_presented_ok == 3 && startup_drop_baseline.is_none() {
                         startup_drop_baseline = Some(mailbox.stats().dropped_stale);
+                    }
+                    if present_dt_us > 0 {
+                        SessionDiagnostics::push_sample(
+                            &mut diagnostics.present_dt_ms,
+                            present_dt_us as f64 / 1000.0,
+                        );
                     }
                     SessionDiagnostics::push_sample(&mut diagnostics.reasm_ms, frame_reasm_ms);
                     SessionDiagnostics::push_sample(&mut diagnostics.decode_ms, frame_dec_ms);
@@ -2054,6 +2124,38 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                             &mut diagnostics.submit_ms,
                             last_submit_us as f64 / 1000.0,
                         );
+                        SessionDiagnostics::push_sample(
+                            &mut diagnostics.present_call_ms,
+                            last_present_call_us as f64 / 1000.0,
+                        );
+                    }
+                    if flight_handle.is_enabled() {
+                        flight_handle.record(FlightEvent::FrameTrace(FrameTraceSample {
+                            frame_idx: total_presented_ok,
+                            t_us: flight_handle.elapsed_us(),
+                            rtp_ts: frame_rtp_ts,
+                            rtp_dt_ms,
+                            au_gap_us: frame_au_gap_us,
+                            present_dt_us,
+                            e2e_us: frame_e2e_us,
+                            reasm_us: frame_reasm_us,
+                            dec_us: frame_dec_us,
+                            wake_us: frame_wake_us,
+                            loop_ev_us: pre_present_cpu_us,
+                            fence_us: last_fence_us,
+                            acq_us: last_acquire_us,
+                            submit_us: last_submit_us,
+                            present_call_us: last_present_call_us,
+                            present_total_us: last_present_us,
+                            vcn_busy: frame_vcn_busy,
+                            gpu_sync_ok: last_vcn_gpu_sync_ok,
+                            fresher_swap: last_fresher_swap,
+                            hud_upload: hud_will_upload,
+                            is_idr: frame_is_idr,
+                            img_idx: last_img_idx,
+                            stale_drops: mailbox.stats().dropped_stale,
+                            au_bytes: frame_au_bytes,
+                        }));
                     }
                     if pres_iter_ms > 4.0 {
                         flight_handle.record_anomaly(FlightEvent::PresentSlow {

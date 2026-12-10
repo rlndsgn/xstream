@@ -38,6 +38,10 @@ pub struct VulkanPresentTimings {
     pub fence_us: u64,
     pub acquire_us: u64,
     pub submit_us: u64,
+    pub present_call_us: u64,
+    pub image_index: u32,
+    pub vcn_gpu_sync_ok: bool,
+    pub swapped_fresher: bool,
 }
 
 struct CachedVaapiImage {
@@ -781,6 +785,18 @@ impl VulkanLinuxPresenter {
         )
     }
 
+    pub fn display_mode_summary(&self) -> String {
+        let idx = self.window.display_index().unwrap_or(0);
+        if let Ok(m) = self.window.subsystem().current_display_mode(idx) {
+            format!("{}x{}@{}Hz", m.w, m.h, m.refresh_rate)
+        } else if let Ok(m) = self.window.display_mode() {
+            format!("{}x{}@{}Hz", m.w, m.h, m.refresh_rate)
+        } else {
+            let (w, h) = self.window.size();
+            format!("{w}x{h}@?Hz")
+        }
+    }
+
     pub fn set_window_title(&mut self, title: &str) {
         let _ = self.window.set_title(title);
     }
@@ -1203,8 +1219,10 @@ impl VulkanLinuxPresenter {
         };
 
         // Swap in a fresher frame if one finished decoding while waiting on fence/acquire!
+        let mut swapped_fresher = false;
         if let Some(newer) = take_fresher() {
             frame = newer;
+            swapped_fresher = true;
         }
 
         let surface_id = frame
@@ -1256,7 +1274,7 @@ impl VulkanLinuxPresenter {
         }
 
         let shared_frame = Arc::new(frame);
-        let submit_us = self.record_and_submit_surface(
+        let (submit_us, present_call_us, vcn_gpu_sync_ok) = self.record_and_submit_surface(
             slot,
             image_index,
             cache_key,
@@ -1276,6 +1294,10 @@ impl VulkanLinuxPresenter {
             fence_us,
             acquire_us,
             submit_us,
+            present_call_us,
+            image_index,
+            vcn_gpu_sync_ok,
+            swapped_fresher,
         };
         Ok(true)
     }
@@ -1357,7 +1379,7 @@ impl VulkanLinuxPresenter {
         frame: Arc<DecodedFrame>,
         hud_overlay: Option<(&[u8], bool)>,
         wait_vcn_sync: bool,
-    ) -> Result<u64> {
+    ) -> Result<(u64, u64, bool)> {
         let cached_entry = &self.surface_cache[&cache_key];
         let cached_image = cached_entry.image;
         let descriptor_set = cached_entry.descriptor_set;
@@ -1639,6 +1661,7 @@ impl VulkanLinuxPresenter {
             wait_sems[0] = image_available;
             wait_stages[0] = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
             let mut wait_count = 1usize;
+            let mut vcn_gpu_sync_ok = false;
 
             if wait_vcn_sync && self.gpu_sync_enabled {
                 let mut sync_fds = [-1i32; 2];
@@ -1689,6 +1712,7 @@ impl VulkanLinuxPresenter {
                         }
                         if import_ok {
                             self.gpu_sync_exports += 1;
+                            vcn_gpu_sync_ok = true;
                         } else {
                             wait_count = 1;
                             frame.va_sync_surface();
@@ -1731,6 +1755,7 @@ impl VulkanLinuxPresenter {
 
             // Keep DecodedFrame alive until this fence completes!
             self.frames[slot].pinned_frame = Some(frame);
+            let submit_us = t_sub.elapsed().as_micros() as u64;
 
             let swapchains = [self.swapchain_res.handle];
             let indices = [image_index];
@@ -1739,6 +1764,7 @@ impl VulkanLinuxPresenter {
                 .swapchains(&swapchains)
                 .image_indices(&indices);
 
+            let t_pres_call = Instant::now();
             match self
                 .swapchain_loader
                 .queue_present(self.graphics_queue, &present_info)
@@ -1749,14 +1775,13 @@ impl VulkanLinuxPresenter {
                 Ok(false) => {}
                 Err(e) => bail!("vkQueuePresentKHR failed: {e:?}"),
             }
+            let present_call_us = t_pres_call.elapsed().as_micros() as u64;
+            if let Some(entry) = self.surface_cache.get_mut(&cache_key) {
+                entry.acquired_once = true;
+            }
+            self.frame_idx = (self.frame_idx + 1) % MAX_FRAMES_IN_FLIGHT;
+            return Ok((submit_us, present_call_us, vcn_gpu_sync_ok));
         }
-
-        if let Some(entry) = self.surface_cache.get_mut(&cache_key) {
-            entry.acquired_once = true;
-        }
-        let submit_us = t_sub.elapsed().as_micros() as u64;
-        self.frame_idx = (self.frame_idx + 1) % MAX_FRAMES_IN_FLIGHT;
-        Ok(submit_us)
     }
 
     fn import_drm_prime_image(&self, mut prime: DrmPrimeSurface) -> Result<CachedVaapiImage> {

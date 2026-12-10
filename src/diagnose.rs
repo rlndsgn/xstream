@@ -31,6 +31,7 @@ pub struct SessionDiagnostics {
     pub render_backend: String,
     pub audio_backend: String,
     pub video_dims: (u32, u32),
+    pub display_mode: String,
     pub rtt_ms: Vec<f64>,
     pub jitter_ms: Vec<f64>,
     pub bitrate_mbps: Vec<f64>,
@@ -44,6 +45,8 @@ pub struct SessionDiagnostics {
     pub fence_ms: Vec<f64>,
     pub acquire_ms: Vec<f64>,
     pub submit_ms: Vec<f64>,
+    pub present_call_ms: Vec<f64>,
+    pub present_dt_ms: Vec<f64>,
     pub au_interval_ms: Vec<f64>,
     pub power_watts: Vec<f64>,
     pub total_frames_decoded: u64,
@@ -82,6 +85,7 @@ impl SessionDiagnostics {
             render_backend,
             audio_backend,
             video_dims: (0, 0),
+            display_mode: String::new(),
             rtt_ms: Vec::with_capacity(512),
             jitter_ms: Vec::with_capacity(512),
             bitrate_mbps: Vec::with_capacity(512),
@@ -95,6 +99,8 @@ impl SessionDiagnostics {
             fence_ms: Vec::with_capacity(2048),
             acquire_ms: Vec::with_capacity(2048),
             submit_ms: Vec::with_capacity(2048),
+            present_call_ms: Vec::with_capacity(2048),
+            present_dt_ms: Vec::with_capacity(2048),
             au_interval_ms: Vec::with_capacity(2048),
             power_watts: Vec::with_capacity(512),
             total_frames_decoded: 0,
@@ -137,7 +143,9 @@ impl SessionDiagnostics {
         let fence_stats = StatSummary::from_slice(&self.fence_ms);
         let acq_stats = StatSummary::from_slice(&self.acquire_ms);
         let sub_stats = StatSummary::from_slice(&self.submit_ms);
-        let au_int_stats = StatSummary::from_slice(&self.au_interval_ms);
+        let pres_call_stats = StatSummary::from_slice(&self.present_call_ms);
+        let pres_pacing = PacingStats::from_slice(&self.present_dt_ms);
+        let au_pacing = PacingStats::from_slice(&self.au_interval_ms);
         let pwr_stats = StatSummary::from_slice(&self.power_watts);
 
         let mut out = String::new();
@@ -153,6 +161,9 @@ impl SessionDiagnostics {
         out.push_str(&format!("ICE Route:        {}\n", self.ice_route));
         out.push_str(&format!("Video Decode:     {}\n", self.decode_backend));
         out.push_str(&format!("Video Render:     {}\n", self.render_backend));
+        if !self.display_mode.is_empty() {
+            out.push_str(&format!("Display Mode:     {}\n", self.display_mode));
+        }
         out.push_str(&format!("Audio Output:     {}\n", self.audio_backend));
         out.push_str(&format!(
             "Video Stream:     {}x{} | rx_fps avg={:.1} | pres_fps avg={:.1} | bitrate avg={:.2} Mbps (max {:.2})\n",
@@ -214,7 +225,7 @@ impl SessionDiagnostics {
         }
         if acq_stats.count > 0 {
             out.push_str(&format!(
-                "Present Stages:   fence avg={:.2}ms (p95 {:.2} max {:.2}) | acq avg={:.2}ms (p95 {:.2} max {:.2}) | sub avg={:.2}ms (p95 {:.2} max {:.2})\n",
+                "Present Stages:   fence avg={:.2}ms (p95 {:.2} max {:.2}) | acq avg={:.2}ms (p95 {:.2} max {:.2}) | sub avg={:.2}ms (p95 {:.2} max {:.2}) | qpres avg={:.2}ms (p95 {:.2} max {:.2})\n",
                 fence_stats.avg,
                 fence_stats.p95,
                 fence_stats.max,
@@ -223,13 +234,42 @@ impl SessionDiagnostics {
                 acq_stats.max,
                 sub_stats.avg,
                 sub_stats.p95,
-                sub_stats.max
+                sub_stats.max,
+                pres_call_stats.avg,
+                pres_call_stats.p95,
+                pres_call_stats.max
             ));
         }
-        if au_int_stats.count > 0 {
+        if pres_pacing.count > 0 {
             out.push_str(&format!(
-                "Frame Spacing:    min={:.2}ms avg={:.2}ms p95={:.2}ms max={:.2}ms (ideal 16.68ms)\n",
-                au_int_stats.min, au_int_stats.avg, au_int_stats.p95, au_int_stats.max
+                "Present Spacing:  min={:.2}ms p50={:.2}ms avg={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms | sd={:.2}ms mean|Δ|={:.2}ms zigzag(>3ms)={:.1}% ({}) 90Hz-cadence={:.1}% ({})\n",
+                pres_pacing.min,
+                pres_pacing.p50,
+                pres_pacing.avg,
+                pres_pacing.p95,
+                pres_pacing.p99,
+                pres_pacing.max,
+                pres_pacing.stddev,
+                pres_pacing.mean_abs_delta,
+                pres_pacing.zigzag_pct,
+                pres_pacing.zigzag_pairs,
+                pres_pacing.sawtooth_90hz_pct,
+                pres_pacing.sawtooth_90hz_pairs
+            ));
+        }
+        if au_pacing.count > 0 {
+            out.push_str(&format!(
+                "Arrival Spacing:  min={:.2}ms p50={:.2}ms avg={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms | sd={:.2}ms mean|Δ|={:.2}ms zigzag(>3ms)={:.1}% ({}) (ideal 16.68ms)\n",
+                au_pacing.min,
+                au_pacing.p50,
+                au_pacing.avg,
+                au_pacing.p95,
+                au_pacing.p99,
+                au_pacing.max,
+                au_pacing.stddev,
+                au_pacing.mean_abs_delta,
+                au_pacing.zigzag_pct,
+                au_pacing.zigzag_pairs
             ));
         }
         out.push_str(&format!(
@@ -292,6 +332,47 @@ impl SessionDiagnostics {
                 self.audio_underruns, self.audio_plc
             ));
         }
+        if pres_pacing.count >= 60 {
+            if pres_pacing.sawtooth_90hz_pct >= 25.0 || self.display_mode.contains("@90Hz") {
+                if pres_pacing.sawtooth_90hz_pct >= 25.0 {
+                    issues += 1;
+                    out.push_str(&format!(
+                        "[PACING] Detected 90Hz 1-2-1-2 cadence sawtooth ({:.1}% of frame pairs alternating ~11ms/~22ms, display={}). Set SteamOS Quick Access (...) refresh rate to 60Hz for xStream to flatten the frametime line.\n",
+                        pres_pacing.sawtooth_90hz_pct,
+                        if self.display_mode.is_empty() { "unknown" } else { &self.display_mode }
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "[INFO] Display is running at {} while Xbox streams at 60Hz — SteamOS's overlay can show a 11.1/22.2ms cadence zigzag unless QAM refresh rate is set to 60Hz.\n",
+                        self.display_mode
+                    ));
+                }
+            }
+            if pres_pacing.zigzag_pct >= 15.0 {
+                if au_pacing.count >= 60 && au_pacing.zigzag_pct >= pres_pacing.zigzag_pct * 0.65 {
+                    issues += 1;
+                    out.push_str(&format!(
+                        "[PACING] Frametime zigzag ({:.1}%, mean|Δ|={:.2}ms) matches Xbox/Wi-Fi arrival zigzag ({:.1}%, mean|Δ|={:.2}ms) — source is upstream Wi-Fi/encoder burstiness rather than local rendering.\n",
+                        pres_pacing.zigzag_pct,
+                        pres_pacing.mean_abs_delta,
+                        au_pacing.zigzag_pct,
+                        au_pacing.mean_abs_delta
+                    ));
+                } else {
+                    issues += 1;
+                    out.push_str(&format!(
+                        "[PACING] Local present zigzag ({:.1}%, mean|Δ|={:.2}ms) exceeds arrival zigzag ({:.1}%)! Check wake p95={:.2}ms, acq p95={:.2}ms, qpres p95={:.2}ms, fence p95={:.2}ms in xstream_frametimes_latest.csv.\n",
+                        pres_pacing.zigzag_pct,
+                        pres_pacing.mean_abs_delta,
+                        au_pacing.zigzag_pct,
+                        wake_stats.p95,
+                        acq_stats.p95,
+                        pres_call_stats.p95,
+                        fence_stats.p95
+                    ));
+                }
+            }
+        }
 
         if issues == 0 {
             out.push_str("[PASS] Everything looks rock-solid! Direct LAN, low RTT, hardware zero-copy pipeline, and clean audio/video pacing.\n");
@@ -311,6 +392,36 @@ impl SessionDiagnostics {
 }
 
 const MAX_DETAILED_ANOMALY_EVENTS: u64 = 600;
+const MAX_FRAME_TRACE_ROWS: u64 = 120_000;
+
+/// Zero-allocation per-frame microsecond telemetry record streamed to `xstream_frametimes_latest.csv`.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTraceSample {
+    pub frame_idx: u64,
+    pub t_us: u64,
+    pub rtp_ts: u32,
+    pub rtp_dt_ms: f32,
+    pub au_gap_us: u64,
+    pub present_dt_us: u64,
+    pub e2e_us: u64,
+    pub reasm_us: u64,
+    pub dec_us: u64,
+    pub wake_us: u64,
+    pub loop_ev_us: u64,
+    pub fence_us: u64,
+    pub acq_us: u64,
+    pub submit_us: u64,
+    pub present_call_us: u64,
+    pub present_total_us: u64,
+    pub vcn_busy: bool,
+    pub gpu_sync_ok: bool,
+    pub fresher_swap: bool,
+    pub hud_upload: bool,
+    pub is_idr: bool,
+    pub img_idx: u32,
+    pub stale_drops: u64,
+    pub au_bytes: u32,
+}
 
 /// Startup environment & pipeline metadata written at the top of `xstream_session_latest.log`.
 #[derive(Debug, Clone)]
@@ -323,6 +434,7 @@ pub struct SessionFlightHeader {
     pub decode_backend: String,
     pub render_backend: String,
     pub swapchain_info: String,
+    pub display_mode: String,
     pub audio_backend: String,
     pub controller_name: String,
 }
@@ -427,6 +539,7 @@ pub enum FlightEvent {
         reason: String,
         report: String,
     },
+    FrameTrace(FrameTraceSample),
     Finish {
         summary: String,
     },
@@ -462,6 +575,10 @@ impl SessionFlightHandle {
 
     pub fn elapsed_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
+    }
+
+    pub fn elapsed_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
     }
 
     /// Sends a periodic or lifecycle event without ever blocking the caller.
@@ -534,6 +651,7 @@ impl SessionFlightHandle {
 pub struct SessionFlightRecorder {
     handle: SessionFlightHandle,
     path: Option<PathBuf>,
+    csv_path: Option<PathBuf>,
     writer_thread: Option<JoinHandle<()>>,
 }
 
@@ -542,6 +660,7 @@ impl SessionFlightRecorder {
         Self {
             handle: SessionFlightHandle::disabled(),
             path: None,
+            csv_path: None,
             writer_thread: None,
         }
     }
@@ -554,11 +673,16 @@ impl SessionFlightRecorder {
             return Self {
                 handle: SessionFlightHandle::disabled(),
                 path: None,
+                csv_path: None,
                 writer_thread: None,
             };
         };
 
-        let (tx, rx) = mpsc::sync_channel::<FlightEvent>(2048);
+        let csv_candidate = path.with_file_name("xstream_frametimes_latest.csv");
+        let csv_file = File::create(&csv_candidate).ok();
+        let csv_path = csv_file.as_ref().map(|_| csv_candidate.clone());
+
+        let (tx, rx) = mpsc::sync_channel::<FlightEvent>(4096);
         let handle = SessionFlightHandle {
             tx: Some(tx),
             epoch,
@@ -567,16 +691,26 @@ impl SessionFlightRecorder {
             last_probe_ms: Arc::new(AtomicU64::new(0)),
         };
         let path_for_thread = path.clone();
+        let csv_path_for_thread = csv_path.clone();
 
         let writer_thread = thread::Builder::new()
             .name("xstream-log".into())
             .spawn(move || {
                 let mut w = BufWriter::with_capacity(16 * 1024, file);
-                write_flight_header(&mut w, &path_for_thread, &header);
+                let mut csv_w = csv_file.map(|f| BufWriter::with_capacity(64 * 1024, f));
+                if let Some(ref mut cw) = csv_w {
+                    let _ = writeln!(
+                        cw,
+                        "frame,t_us,rtp_ts,rtp_dt_ms,au_gap_us,present_dt_us,e2e_us,reasm_us,dec_us,wake_us,loop_ev_us,fence_us,acq_us,submit_us,present_call_us,present_total_us,vcn_busy,gpu_sync_ok,fresher_swap,hud_upload,is_idr,img_idx,stale_drops,au_bytes"
+                    );
+                    let _ = cw.flush();
+                }
+                write_flight_header(&mut w, &path_for_thread, csv_path_for_thread.as_deref(), &header);
                 let _ = w.flush();
 
                 let mut last_flush = Instant::now();
                 let mut finish_summary: Option<String> = None;
+                let mut csv_rows: u64 = 0;
 
                 loop {
                     match rx.recv_timeout(Duration::from_secs(3)) {
@@ -584,15 +718,36 @@ impl SessionFlightRecorder {
                             finish_summary = Some(summary);
                             break;
                         }
+                        Ok(FlightEvent::FrameTrace(sample)) => {
+                            if csv_rows < MAX_FRAME_TRACE_ROWS
+                                && let Some(ref mut cw) = csv_w
+                            {
+                                write_frame_trace_csv(cw, sample);
+                                csv_rows += 1;
+                            }
+                            if last_flush.elapsed() >= Duration::from_secs(3) {
+                                let _ = w.flush();
+                                if let Some(ref mut cw) = csv_w {
+                                    let _ = cw.flush();
+                                }
+                                last_flush = Instant::now();
+                            }
+                        }
                         Ok(ev) => {
                             write_flight_event(&mut w, ev);
                             if last_flush.elapsed() >= Duration::from_secs(3) {
                                 let _ = w.flush();
+                                if let Some(ref mut cw) = csv_w {
+                                    let _ = cw.flush();
+                                }
                                 last_flush = Instant::now();
                             }
                         }
                         Err(RecvTimeoutError::Timeout) => {
                             let _ = w.flush();
+                            if let Some(ref mut cw) = csv_w {
+                                let _ = cw.flush();
+                            }
                             last_flush = Instant::now();
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -601,16 +756,29 @@ impl SessionFlightRecorder {
 
                 // Drain any remaining queued events before footer
                 while let Ok(ev) = rx.try_recv() {
-                    if let FlightEvent::Finish { summary } = ev {
-                        finish_summary = Some(summary);
-                    } else {
-                        write_flight_event(&mut w, ev);
+                    match ev {
+                        FlightEvent::Finish { summary } => finish_summary = Some(summary),
+                        FlightEvent::FrameTrace(sample) => {
+                            if csv_rows < MAX_FRAME_TRACE_ROWS
+                                && let Some(ref mut cw) = csv_w
+                            {
+                                write_frame_trace_csv(cw, sample);
+                                csv_rows += 1;
+                            }
+                        }
+                        other => write_flight_event(&mut w, other),
                     }
                 }
 
+                if let Some(ref mut cw) = csv_w {
+                    let _ = cw.flush();
+                }
+
                 writeln!(w, "\n=== SESSION END ENVIRONMENT SNAPSHOT ===").ok();
+                writeln!(w, "  frametime_csv_rows={csv_rows}").ok();
                 write_wifi_snapshot(&mut w);
                 write_linux_udp_kernel_snapshot(&mut w);
+                write_linux_hardware_snapshot(&mut w);
                 if let Some(summary) = finish_summary {
                     writeln!(w, "\n{summary}").ok();
                 }
@@ -621,6 +789,7 @@ impl SessionFlightRecorder {
         Self {
             handle,
             path: Some(path),
+            csv_path,
             writer_thread,
         }
     }
@@ -631,6 +800,10 @@ impl SessionFlightRecorder {
 
     pub fn path(&self) -> Option<&PathBuf> {
         self.path.as_ref()
+    }
+
+    pub fn csv_path(&self) -> Option<&PathBuf> {
+        self.csv_path.as_ref()
     }
 
     pub fn finish(mut self, summary: String) {
@@ -672,10 +845,49 @@ fn open_log_file_with_fallback(preferred: &Path) -> Option<(PathBuf, File)> {
     None
 }
 
-fn write_flight_header(w: &mut BufWriter<File>, path: &Path, h: &SessionFlightHeader) {
+fn write_frame_trace_csv(w: &mut BufWriter<File>, s: FrameTraceSample) {
+    let _ = writeln!(
+        w,
+        "{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        s.frame_idx,
+        s.t_us,
+        s.rtp_ts,
+        s.rtp_dt_ms,
+        s.au_gap_us,
+        s.present_dt_us,
+        s.e2e_us,
+        s.reasm_us,
+        s.dec_us,
+        s.wake_us,
+        s.loop_ev_us,
+        s.fence_us,
+        s.acq_us,
+        s.submit_us,
+        s.present_call_us,
+        s.present_total_us,
+        u8::from(s.vcn_busy),
+        u8::from(s.gpu_sync_ok),
+        u8::from(s.fresher_swap),
+        u8::from(s.hud_upload),
+        u8::from(s.is_idr),
+        s.img_idx,
+        s.stale_drops,
+        s.au_bytes
+    );
+}
+
+fn write_flight_header(
+    w: &mut BufWriter<File>,
+    path: &Path,
+    csv_path: Option<&Path>,
+    h: &SessionFlightHeader,
+) {
     let _ = writeln!(w, "=== XSTREAM SESSION FLIGHT RECORDER ===");
     let _ = writeln!(w, "Started (UTC):    {}", Utc::now().to_rfc3339());
     let _ = writeln!(w, "Log File:         {}", path.display());
+    if let Some(cp) = csv_path {
+        let _ = writeln!(w, "Frametime CSV:    {}", cp.display());
+    }
     if let Ok(appimage) = std::env::var("APPIMAGE") {
         let _ = writeln!(w, "AppImage:         {appimage}");
     }
@@ -722,11 +934,15 @@ fn write_flight_header(w: &mut BufWriter<File>, path: &Path, h: &SessionFlightHe
     if !h.swapchain_info.is_empty() {
         let _ = writeln!(w, "Vulkan Swapchain: {}", h.swapchain_info);
     }
+    if !h.display_mode.is_empty() {
+        let _ = writeln!(w, "Display Mode:     {}", h.display_mode);
+    }
     let _ = writeln!(w, "Audio Output:     {}", h.audio_backend);
     let _ = writeln!(w, "Controller:       {}", h.controller_name);
-    let _ = writeln!(w, "\n--- Startup Wi-Fi Snapshot ---");
+    let _ = writeln!(w, "\n--- Startup Wi-Fi & Hardware Snapshot ---");
     write_wifi_snapshot(w);
     write_linux_udp_kernel_snapshot(w);
+    write_linux_hardware_snapshot(w);
     let _ = writeln!(
         w,
         "\n--- Live Timeline (1Hz telemetry + timestamped drop/stall/burst anomalies) ---"
@@ -819,9 +1035,10 @@ fn write_flight_event(w: &mut BufWriter<File>, ev: FlightEvent) {
             } else {
                 "  n/a".into()
             };
+            let hw_suffix = read_linux_hw_1hz_compact();
             let _ = writeln!(
                 w,
-                "[1HZ] t={t_s:6.1}s | rtt={rtt} jit={jit_ms:4.1}ms | rx={rx_fps:4.1} pres={pres_fps:4.1} mbps={mbps:4.1} | reasm={reasm_ms:4.1} dec={dec_ms:4.1} wake={wake_ms:4.2} pres={pres_ms:4.1} cli={client_cpu_ms:4.1}ms (f={fence_ms:.1} a={acq_ms:.1} s={sub_ms:.1}) | drop=+{drop_delta}({drop_total}) gap=+{gap_delta}({gap_total}) pli=+{pli_delta}({pli_total}) | aud und=+{und_delta}({und_total}) plc=+{plc_delta}({plc_total}) trim=+{trim_delta}({trim_total}) q={aud_q_ms:4.1}ms[{aud_prime_ms}/{aud_max_ms}] | pwr={pwr} | {ice_tag}"
+                "[1HZ] t={t_s:6.1}s | rtt={rtt} jit={jit_ms:4.1}ms | rx={rx_fps:4.1} pres={pres_fps:4.1} mbps={mbps:4.1} | reasm={reasm_ms:4.1} dec={dec_ms:4.1} wake={wake_ms:4.2} pres={pres_ms:4.1} cli={client_cpu_ms:4.1}ms (f={fence_ms:.1} a={acq_ms:.1} s={sub_ms:.1}) | drop=+{drop_delta}({drop_total}) gap=+{gap_delta}({gap_total}) pli=+{pli_delta}({pli_total}) | aud und=+{und_delta}({und_total}) plc=+{plc_delta}({plc_total}) trim=+{trim_delta}({trim_total}) q={aud_q_ms:4.1}ms[{aud_prime_ms}/{aud_max_ms}] | pwr={pwr} | {ice_tag}{hw_suffix}"
             );
         }
         FlightEvent::StaleDrop {
@@ -922,7 +1139,7 @@ fn write_flight_event(w: &mut BufWriter<File>, ev: FlightEvent) {
                 let _ = writeln!(w, "  [PROBE]   {line}");
             }
         }
-        FlightEvent::Finish { .. } => {}
+        FlightEvent::FrameTrace(_) | FlightEvent::Finish { .. } => {}
     }
 }
 
@@ -1026,6 +1243,242 @@ fn write_linux_udp_kernel_snapshot(w: &mut BufWriter<File>) {
                 u.sndbuf_errors,
                 u.no_ports
             );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = w;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_amdgpu_dpm_active_mhz(content: &str) -> Option<String> {
+    for line in content.lines() {
+        if line.contains('*') {
+            return Some(line.trim().to_string());
+        }
+    }
+    content.lines().next().map(|l| l.trim().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn find_amdgpu_drm_device_dir() -> Option<PathBuf> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("card") && !s.contains('-') {
+            let dev = entry.path().join("device");
+            if dev.join("pp_dpm_sclk").exists() {
+                return Some(dev);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_cpu_avg_mhz() -> Option<u32> {
+    let mut sum_khz = 0u64;
+    let mut count = 0u64;
+    for cpu in 0..16 {
+        let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq");
+        if let Ok(raw) = fs::read_to_string(&p)
+            && let Ok(khz) = raw.trim().parse::<u64>()
+        {
+            sum_khz += khz;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        Some((sum_khz / count / 1000) as u32)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_apu_temp_c() -> Option<i32> {
+    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+    let mut best: Option<i32> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = fs::read_to_string(p.join("name")).unwrap_or_default();
+        let n = name.trim();
+        if n == "amdgpu" || n == "k10temp" || n == "acpitz" {
+            if let Ok(raw) = fs::read_to_string(p.join("temp1_input"))
+                && let Ok(milli) = raw.trim().parse::<i32>()
+            {
+                let c = milli / 1000;
+                if n == "amdgpu" {
+                    return Some(c);
+                }
+                best = Some(c);
+            }
+        }
+    }
+    best
+}
+
+fn read_linux_hw_1hz_compact() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if let Some(dev) = find_amdgpu_drm_device_dir() {
+            let sclk = fs::read_to_string(dev.join("pp_dpm_sclk"))
+                .ok()
+                .and_then(|s| parse_amdgpu_dpm_active_mhz(&s))
+                .and_then(|l| l.split_whitespace().nth(1).map(str::to_string));
+            let busy = fs::read_to_string(dev.join("gpu_busy_percent"))
+                .ok()
+                .map(|s| s.trim().to_string());
+            if let Some(clk) = sclk {
+                if let Some(b) = busy {
+                    parts.push(format!("gpu={clk}({b}%)"));
+                } else {
+                    parts.push(format!("gpu={clk}"));
+                }
+            }
+            if let Some(mclk) = fs::read_to_string(dev.join("pp_dpm_mclk"))
+                .ok()
+                .and_then(|s| parse_amdgpu_dpm_active_mhz(&s))
+                .and_then(|l| l.split_whitespace().nth(1).map(str::to_string))
+            {
+                parts.push(format!("mclk={mclk}"));
+            }
+        }
+        if let Some(cpu_mhz) = read_linux_cpu_avg_mhz() {
+            parts.push(format!("cpu={cpu_mhz}MHz"));
+        }
+        if let Some(t) = read_linux_apu_temp_c() {
+            parts.push(format!("t={t}C"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" | hw {}", parts.join(" "))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}
+
+fn write_linux_hardware_snapshot(w: &mut BufWriter<File>) {
+    #[cfg(target_os = "linux")]
+    {
+        // 1. AMD APU / GPU DPM clocks, power level, busy %, and temperatures
+        if let Some(dev) = find_amdgpu_drm_device_dir() {
+            let perf = fs::read_to_string(dev.join("power_dpm_force_performance_level"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "n/a".into());
+            let busy = fs::read_to_string(dev.join("gpu_busy_percent"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "n/a".into());
+            let sclk = fs::read_to_string(dev.join("pp_dpm_sclk"))
+                .ok()
+                .and_then(|s| parse_amdgpu_dpm_active_mhz(&s))
+                .unwrap_or_else(|| "n/a".into());
+            let mclk = fs::read_to_string(dev.join("pp_dpm_mclk"))
+                .ok()
+                .and_then(|s| parse_amdgpu_dpm_active_mhz(&s))
+                .unwrap_or_else(|| "n/a".into());
+            let socclk = fs::read_to_string(dev.join("pp_dpm_socclk"))
+                .ok()
+                .and_then(|s| parse_amdgpu_dpm_active_mhz(&s))
+                .unwrap_or_else(|| "n/a".into());
+            let fclk = fs::read_to_string(dev.join("pp_dpm_fclk"))
+                .ok()
+                .and_then(|s| parse_amdgpu_dpm_active_mhz(&s))
+                .unwrap_or_else(|| "n/a".into());
+            let _ = writeln!(
+                w,
+                "  hw[amdgpu]: perf={perf} busy={busy}% sclk=[{sclk}] mclk=[{mclk}] socclk=[{socclk}] fclk=[{fclk}]"
+            );
+        }
+
+        // 2. CPU governor, EPP, cpuidle driver, avg freq, and APU temp
+        let gov = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "n/a".into());
+        let epp = fs::read_to_string(
+            "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
+        )
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "n/a".into());
+        let idle = fs::read_to_string("/sys/devices/system/cpu/cpuidle/current_driver")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "n/a".into());
+        let cpu_mhz = read_linux_cpu_avg_mhz()
+            .map(|m| format!("{m}MHz"))
+            .unwrap_or_else(|| "n/a".into());
+        let apu_temp = read_linux_apu_temp_c()
+            .map(|t| format!("{t}C"))
+            .unwrap_or_else(|| "n/a".into());
+        let _ = writeln!(
+            w,
+            "  hw[cpu]: gov={gov} epp={epp} cpuidle={idle} cur_avg={cpu_mhz} apu_temp={apu_temp}"
+        );
+
+        // 3. Wi-Fi kernel driver & DRM connected displays
+        if let Ok(link) = fs::read_link("/sys/class/net/wlan0/device/driver")
+            && let Some(drv) = link.file_name()
+        {
+            let _ = writeln!(w, "  hw[wifi_driver]: {}", drv.to_string_lossy());
+        }
+        if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let status = fs::read_to_string(p.join("status")).unwrap_or_default();
+                if status.trim() == "connected" {
+                    let mode = fs::read_to_string(p.join("modes"))
+                        .ok()
+                        .and_then(|s| s.lines().next().map(str::to_string))
+                        .unwrap_or_else(|| "n/a".into());
+                    let _ = writeln!(
+                        w,
+                        "  hw[drm_conn]: {} status=connected top_mode={mode}",
+                        entry.file_name().to_string_lossy()
+                    );
+                }
+            }
+        }
+
+        // 4. Gamescope environment variables (refresh rate / VRR / frame limiter)
+        let mut gs_vars: Vec<String> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("GAMESCOPE") || k.starts_with("STEAM_GAME"))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        gs_vars.sort();
+        if !gs_vars.is_empty() {
+            let _ = writeln!(w, "  env[gamescope]: {}", gs_vars.join(" "));
+        }
+
+        // 5. Own thread nice/priority values (verifies RTKit nice=-10/-5 actually applied!)
+        if let Ok(tasks) = fs::read_dir("/proc/self/task") {
+            let mut thread_info = Vec::new();
+            for t in tasks.flatten() {
+                let p = t.path();
+                let comm = fs::read_to_string(p.join("comm"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let nice = fs::read_to_string(p.join("stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        // Fields after the closing ')' of comm: state is #0, nice is #16
+                        let after = stat.rsplit_once(')')?.1;
+                        after.split_whitespace().nth(16).map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "?".into());
+                if !comm.is_empty() {
+                    thread_info.push(format!("{comm}(nice={nice})"));
+                }
+            }
+            thread_info.sort();
+            if !thread_info.is_empty() {
+                let _ = writeln!(w, "  proc[threads]: {}", thread_info.join(" "));
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1203,6 +1656,92 @@ impl StatSummary {
             avg: sum / sorted.len() as f64,
             p95,
             max: *sorted.last().unwrap(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PacingStats {
+    count: usize,
+    min: f64,
+    p50: f64,
+    avg: f64,
+    p95: f64,
+    p99: f64,
+    max: f64,
+    stddev: f64,
+    mean_abs_delta: f64,
+    zigzag_pairs: usize,
+    zigzag_pct: f64,
+    sawtooth_90hz_pairs: usize,
+    sawtooth_90hz_pct: f64,
+}
+
+impl PacingStats {
+    fn from_slice(vals: &[f64]) -> Self {
+        if vals.is_empty() {
+            return Self::default();
+        }
+        let mut sorted = vals.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let n = sorted.len();
+        let sum: f64 = sorted.iter().sum();
+        let avg = sum / n as f64;
+        let var: f64 = vals.iter().map(|&v| (v - avg) * (v - avg)).sum::<f64>() / n as f64;
+        let pct = |q: f64| -> f64 {
+            let idx = ((n as f64) * q).ceil() as usize;
+            sorted[idx.saturating_sub(1).min(n - 1)]
+        };
+
+        let mut delta_sum = 0.0;
+        let mut zigzag_pairs = 0usize;
+        let mut sawtooth_90hz_pairs = 0usize;
+        let pairs = vals.len().saturating_sub(1);
+        for w in vals.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            let d = (b - a).abs();
+            delta_sum += d;
+            // Count consecutive frametime reversals/jumps > 3ms (the visible "zigzag" on overlay graphs)
+            if d > 3.0 {
+                zigzag_pairs += 1;
+            }
+            // Detect 60fps-on-90Hz OLED 1-2-1-2 cadence (~11.1ms alternating with ~22.2ms)
+            let is_11 = |v: f64| (9.0..=13.5).contains(&v);
+            let is_22 = |v: f64| (20.0..=24.5).contains(&v);
+            if (is_11(a) && is_22(b)) || (is_22(a) && is_11(b)) {
+                sawtooth_90hz_pairs += 1;
+            }
+        }
+        let mean_abs_delta = if pairs > 0 {
+            delta_sum / pairs as f64
+        } else {
+            0.0
+        };
+        let zigzag_pct = if pairs > 0 {
+            (zigzag_pairs as f64 / pairs as f64) * 100.0
+        } else {
+            0.0
+        };
+        let sawtooth_90hz_pct = if pairs > 0 {
+            (sawtooth_90hz_pairs as f64 / pairs as f64) * 100.0
+        } else {
+            0.0
+        };
+        Self {
+            count: n,
+            min: sorted[0],
+            p50: pct(0.50),
+            avg,
+            p95: pct(0.95),
+            p99: pct(0.99),
+            max: *sorted.last().unwrap(),
+            stddev: var.sqrt(),
+            mean_abs_delta,
+            zigzag_pairs,
+            zigzag_pct,
+            sawtooth_90hz_pairs,
+            sawtooth_90hz_pct,
         }
     }
 }
@@ -1433,5 +1972,28 @@ UdpLite: 0 0
         assert_eq!(parsed.out_datagrams, 98765);
         assert_eq!(parsed.rcvbuf_errors, 5);
         assert_eq!(parsed.sndbuf_errors, 1);
+    }
+
+    #[test]
+    fn pacing_stats_distinguishes_smooth_60hz_from_90hz_cadence_and_jitter() {
+        let smooth: Vec<f64> = (0..120).map(|i| if i % 2 == 0 { 16.5 } else { 16.8 }).collect();
+        let s = PacingStats::from_slice(&smooth);
+        assert_eq!(s.zigzag_pairs, 0);
+        assert_eq!(s.sawtooth_90hz_pairs, 0);
+        assert!(s.stddev < 0.25);
+
+        let oled_90hz: Vec<f64> = (0..120)
+            .map(|i| if i % 2 == 0 { 11.1 } else { 22.2 })
+            .collect();
+        let p90 = PacingStats::from_slice(&oled_90hz);
+        assert!(p90.zigzag_pct > 95.0);
+        assert!(p90.sawtooth_90hz_pct > 95.0);
+
+        let wifi_jitter: Vec<f64> = (0..120)
+            .map(|i| if i % 2 == 0 { 13.8 } else { 19.6 })
+            .collect();
+        let pj = PacingStats::from_slice(&wifi_jitter);
+        assert!(pj.zigzag_pct > 95.0);
+        assert_eq!(pj.sawtooth_90hz_pairs, 0);
     }
 }
