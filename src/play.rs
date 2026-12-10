@@ -1133,6 +1133,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut last_power_charging = false;
         #[cfg(target_os = "android")]
         let mut last_quest_power = crate::render::quest_xr::QuestPowerTelemetry::default();
+        #[cfg(target_os = "android")]
+        let mut last_seen_depth_gen: u64 = crate::render::quest_xr::depth_generation();
         let mut last_power_sample = Instant::now() - Duration::from_secs(10);
         let mut last_clock_check = Instant::now();
         let is_cloud_session = active_session_cfg.cloud_title_id.is_some();
@@ -1798,6 +1800,17 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         if !first_frame_presented {
             while let Ok(sev) = status_rx.try_recv() {
                 boot_console.apply_event(sev);
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            let dgen = crate::render::quest_xr::depth_generation();
+            if dgen != last_seen_depth_gen {
+                last_seen_depth_gen = dgen;
+                if first_frame_presented && last_video_frame_at.elapsed() >= Duration::from_millis(40) {
+                    hud_needs_present = true;
+                }
             }
         }
 

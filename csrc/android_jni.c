@@ -75,6 +75,21 @@ static jmethodID g_mid_request_xr = NULL;
 static jmethodID g_mid_depth_set_enabled = NULL;
 static jmethodID g_mid_depth_submit_frame = NULL;
 static jmethodID g_mid_read_power = NULL;
+static jbyteArray g_depth_rgba_arr = NULL;
+static jsize g_depth_rgba_cap = 0;
+
+static pthread_once_t g_jni_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_jni_tls_key;
+
+static void jni_tls_detach_destructor(void *ptr) {
+    if (ptr && g_jvm) {
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+    }
+}
+
+static void jni_tls_init_key(void) {
+    pthread_key_create(&g_jni_tls_key, jni_tls_detach_destructor);
+}
 
 static ANativeWindow *g_window = NULL;
 static uint32_t g_surface_w = 0;
@@ -100,6 +115,11 @@ static void clear_methods_locked(void) {
 }
 
 static void bind_activity_locked(JNIEnv *env, jobject thiz) {
+    if (g_depth_rgba_arr) {
+        (*env)->DeleteGlobalRef(env, g_depth_rgba_arr);
+        g_depth_rgba_arr = NULL;
+        g_depth_rgba_cap = 0;
+    }
     if (g_activity) {
         (*env)->DeleteGlobalRef(env, g_activity);
         g_activity = NULL;
@@ -169,6 +189,9 @@ uint64_t xb_android_surface_generation(void) {
 }
 
 static JNIEnv *attach_jni_env(bool *out_detached) {
+    /* Persistent thread-local JNI attachment: attaches each Rust worker thread ONCE
+     * and detaches automatically via pthread destructor on thread exit (zero per-frame
+     * ART thread-table attach/detach churn!). */
     *out_detached = false;
     if (!g_jvm) {
         return NULL;
@@ -177,7 +200,8 @@ static JNIEnv *attach_jni_env(bool *out_detached) {
     jint rc = (*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6);
     if (rc == JNI_EDETACHED) {
         if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
-            *out_detached = true;
+            pthread_once(&g_jni_tls_once, jni_tls_init_key);
+            pthread_setspecific(g_jni_tls_key, (void *)1);
             return env;
         }
         return NULL;
@@ -278,27 +302,51 @@ void xb_android_depth_submit_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
     if (!rgba || w == 0 || h == 0) {
         return;
     }
-    pthread_mutex_lock(&g_lock);
-    jobject act = g_activity;
-    jmethodID mid = g_mid_depth_submit_frame;
-    pthread_mutex_unlock(&g_lock);
-    if (!act || !mid) {
-        return;
-    }
     bool detach = false;
     JNIEnv *env = attach_jni_env(&detach);
     if (!env) {
         return;
     }
     jsize len = (jsize)(w * h * 4);
-    jbyteArray arr = (*env)->NewByteArray(env, len);
-    if (arr) {
-        (*env)->SetByteArrayRegion(env, arr, 0, len, (const jbyte *)rgba);
-        (*env)->CallVoidMethod(env, act, mid, arr, (jint)w, (jint)h);
+    jobject act_local = NULL;
+    jbyteArray arr_local = NULL;
+    jmethodID mid = NULL;
+    pthread_mutex_lock(&g_lock);
+    if (g_activity && g_mid_depth_submit_frame) {
+        /* Reuse a single persistent global jbyteArray across frames (0 Java heap allocs/sec!) */
+        if (!g_depth_rgba_arr || g_depth_rgba_cap != len) {
+            if (g_depth_rgba_arr) {
+                (*env)->DeleteGlobalRef(env, g_depth_rgba_arr);
+                g_depth_rgba_arr = NULL;
+                g_depth_rgba_cap = 0;
+            }
+            jbyteArray tmp = (*env)->NewByteArray(env, len);
+            if (tmp) {
+                g_depth_rgba_arr = (jbyteArray)(*env)->NewGlobalRef(env, tmp);
+                g_depth_rgba_cap = g_depth_rgba_arr ? len : 0;
+                (*env)->DeleteLocalRef(env, tmp);
+            }
+        }
+        if (g_depth_rgba_arr) {
+            (*env)->SetByteArrayRegion(env, g_depth_rgba_arr, 0, len, (const jbyte *)rgba);
+            act_local = (*env)->NewLocalRef(env, g_activity);
+            arr_local = (jbyteArray)(*env)->NewLocalRef(env, g_depth_rgba_arr);
+            mid = g_mid_depth_submit_frame;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (act_local && arr_local && mid) {
+        (*env)->CallVoidMethod(env, act_local, mid, arr_local, (jint)w, (jint)h);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
         }
-        (*env)->DeleteLocalRef(env, arr);
+    }
+    if (arr_local) {
+        (*env)->DeleteLocalRef(env, arr_local);
+    }
+    if (act_local) {
+        (*env)->DeleteLocalRef(env, act_local);
     }
     if (detach) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
@@ -495,6 +543,11 @@ void xb_jni_native_on_destroy(JNIEnv *env, jobject thiz) {
     if (g_xr_activity) {
         (*env)->DeleteGlobalRef(env, g_xr_activity);
         g_xr_activity = NULL;
+    }
+    if (g_depth_rgba_arr) {
+        (*env)->DeleteGlobalRef(env, g_depth_rgba_arr);
+        g_depth_rgba_arr = NULL;
+        g_depth_rgba_cap = 0;
     }
     if (g_activity) {
         (*env)->DeleteGlobalRef(env, g_activity);

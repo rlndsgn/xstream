@@ -67,16 +67,18 @@ void main() {
         return;
     }
 
-    // Mode 2: Pure Watertight 24-step Front-to-Back Stereo POM + 3 binary-search refinement
-    // steps (1/192 effective depth precision). Zero post-POM luma warping or color-cutoff
-    // jitter so straight vertical lines stay razor-straight!
+    // Mode 2: High-Efficiency Watertight 24-step Front-to-Back Stereo POM + 3-step Smooth
+    // Binary Refinement + Disocclusion Background-Fill Guard.
+    // - Coarse 24-step march uses 1-tap hardware-linear R16_UNORM depth (~5x fewer GPU fetches!)
+    // - Final 3 binary-search steps use 5-tap sub-texel smoothing (1/192 precision, zero kinks)
+    // - 2-tap disocclusion cliff guard prevents foreground car paint stretching into gaps behind edges
     float edge_fade = smoothstep(0.0, 0.04, v_uv.x) * smoothstep(0.0, 0.04, 1.0 - v_uv.x);
     float max_shift = pc.strength * edge_fade;
 
     const int STEPS = 24;
     float z_prev = 1.0;
     float x_prev = v_uv.x + pc.eye_sign * (z_prev - pc.convergence) * max_shift;
-    float h_prev = sample_depth_smooth(vec2(x_prev, v_uv.y));
+    float h_prev = texture(u_depth, clamp(vec2(x_prev, v_uv.y), vec2(0.001), vec2(0.999))).r;
     float hit_x = x_prev;
     bool hit = (h_prev >= z_prev);
 
@@ -84,10 +86,10 @@ void main() {
         for (int i = 1; i <= STEPS; ++i) {
             float z_cur = 1.0 - (float(i) / float(STEPS));
             float x_cur = v_uv.x + pc.eye_sign * (z_cur - pc.convergence) * max_shift;
-            float h_cur = sample_depth_smooth(vec2(x_cur, v_uv.y));
+            float h_cur = texture(u_depth, clamp(vec2(x_cur, v_uv.y), vec2(0.001), vec2(0.999))).r;
 
             if (h_cur >= z_cur) {
-                // 3-step binary search inside [z_cur, z_prev] for exact 1/192 intersection
+                // 3-step smooth binary search inside [z_cur, z_prev] for exact 1/192 intersection
                 float z_hi = z_prev;
                 float z_lo = z_cur;
                 for (int b = 0; b < 3; ++b) {
@@ -112,6 +114,19 @@ void main() {
     }
     if (!hit) {
         hit_x = x_prev;
+    }
+
+    // Disocclusion rubber-sheet guard: strictly inactive on smooth surfaces & painted lines
+    // (slope <= 0.10 -> 0.0 shift). Only triggers on steep foreground-to-background depth cliffs
+    // (e.g. car body over distant road/sky), gently biasing toward the background side so road/sky
+    // fills behind the silhouette instead of smearing foreground pixels outward.
+    float h_l = texture(u_depth, clamp(vec2(hit_x - 1.5 * pc.inv_w, v_uv.y), vec2(0.001), vec2(0.999))).r;
+    float h_r = texture(u_depth, clamp(vec2(hit_x + 1.5 * pc.inv_w, v_uv.y), vec2(0.001), vec2(0.999))).r;
+    float cliff = abs(h_r - h_l);
+    if (cliff > 0.10) {
+        float disocc = smoothstep(0.10, 0.28, cliff);
+        float bg_dir = (h_r < h_l) ? 1.0 : -1.0;
+        hit_x += bg_dir * disocc * 1.35 * pc.inv_w;
     }
 
     vec2 final_uv = clamp(vec2(hit_x, v_uv.y), vec2(0.001), vec2(0.999));

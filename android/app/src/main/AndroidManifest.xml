@@ -24,6 +24,10 @@
         android:supportsRtl="false"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
 
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+
         <meta-data
             android:name="com.oculus.supportedDevices"
             android:value="quest2|questpro|quest3|quest3s" />

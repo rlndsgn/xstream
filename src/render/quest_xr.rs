@@ -1,7 +1,7 @@
 //! Meta Quest 3 Hybrid 2D <-> OpenXR state, live power/thermal telemetry, and lazy AI Stereo 3D
 //! depth-map mailbox (zero overhead on macOS/Linux and zero AI overhead on Quest when OFF).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const DEPTH_INPUT_W: u32 = 224;
@@ -182,7 +182,7 @@ impl QuestPowerTelemetry {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ai3dRuntimeStats {
     pub infer_us: u32,
-    /// `0 = idle`, `1 = CPU`, `2 = NNAPI`
+    /// `0 = idle/load`, `1 = CPU`, `2 = XNNPACK`, `3 = QNN HTP (NPU)`, `4 = QNN GPU`, `-1 = ERR`
     pub ep_code: i32,
     pub frames_completed: u64,
 }
@@ -190,7 +190,9 @@ pub struct Ai3dRuntimeStats {
 impl Ai3dRuntimeStats {
     pub fn ep_label(self) -> &'static str {
         match self.ep_code {
-            2 => "NPU",
+            4 => "GPU",
+            3 => "NPU",
+            2 => "XNN",
             1 => "CPU",
             -1 => "ERR",
             _ => "LOAD",
@@ -211,6 +213,20 @@ struct SharedQuestState {
 
 static STATE: OnceLock<Mutex<SharedQuestState>> = OnceLock::new();
 static DEPTH_FRAMES_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static DEPTH_GEN_ATOMIC: AtomicU64 = AtomicU64::new(0);
+static DEPTH_WORKER_BUSY: AtomicBool = AtomicBool::new(false);
+
+pub fn depth_generation() -> u64 {
+    DEPTH_GEN_ATOMIC.load(Ordering::Acquire)
+}
+
+pub fn is_depth_worker_busy() -> bool {
+    DEPTH_WORKER_BUSY.load(Ordering::Acquire)
+}
+
+pub fn mark_depth_worker_busy() {
+    DEPTH_WORKER_BUSY.store(true, Ordering::Release);
+}
 
 fn fill_neutral_depth_u16(buf: &mut Vec<u8>, w: u32, h: u32) {
     let pixels = (w as usize).saturating_mul(h as usize);
@@ -295,6 +311,7 @@ fn sync_native_ai_state(s: QuestXrSettings) {
     unsafe { xb_android_depth_set_enabled(i32::from(want_ai)) };
     if !want_ai {
         DEPTH_FRAMES_COMPLETED.store(0, Ordering::Relaxed);
+        DEPTH_WORKER_BUSY.store(false, Ordering::Release);
         if let Ok(mut g) = state().lock() {
             g.ai_stats = Ai3dRuntimeStats::default();
             let (dw, dh) = s.ai_detail.dims();
@@ -303,6 +320,7 @@ fn sync_native_ai_state(s: QuestXrSettings) {
             g.depth_h = dh;
             g.depth_is_16bit = true;
             g.depth_gen = g.depth_gen.wrapping_add(1);
+            DEPTH_GEN_ATOMIC.store(g.depth_gen, Ordering::Release);
         }
     }
 }
@@ -443,12 +461,14 @@ pub unsafe extern "C" fn xb_android_rust_on_depth_map(
     ep_code: i32,
 ) {
     if ep_code < 0 {
+        DEPTH_WORKER_BUSY.store(false, Ordering::Release);
         if let Ok(mut g) = state().lock() {
             g.ai_stats.ep_code = ep_code;
         }
         return;
     }
     if depth_bytes.is_null() || width == 0 || height == 0 {
+        DEPTH_WORKER_BUSY.store(false, Ordering::Release);
         return;
     }
     let pixels = (width as usize).saturating_mul(height as usize);
@@ -458,10 +478,12 @@ pub unsafe extern "C" fn xb_android_rust_on_depth_map(
     } else if len >= pixels {
         false
     } else {
+        DEPTH_WORKER_BUSY.store(false, Ordering::Release);
         return;
     };
     let copy_len = if is_16bit { pixels * 2 } else { pixels };
     if copy_len > 2_097_152 {
+        DEPTH_WORKER_BUSY.store(false, Ordering::Release);
         return;
     }
     let slice = unsafe { std::slice::from_raw_parts(depth_bytes, copy_len) };
@@ -474,7 +496,9 @@ pub unsafe extern "C" fn xb_android_rust_on_depth_map(
         g.depth_gen = g.depth_gen.wrapping_add(1);
         g.ai_stats.infer_us = infer_us;
         g.ai_stats.ep_code = ep_code;
+        DEPTH_GEN_ATOMIC.store(g.depth_gen, Ordering::Release);
     }
+    DEPTH_WORKER_BUSY.store(false, Ordering::Release);
     DEPTH_FRAMES_COMPLETED.fetch_add(1, Ordering::Relaxed);
 }
 
