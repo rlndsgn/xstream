@@ -12,6 +12,7 @@ import android.os.VibrationEffect
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.util.Log
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -25,6 +26,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.TextView
 import kotlin.math.roundToInt
 
 /**
@@ -47,10 +49,18 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
     private var hasPausedOnce = false
     private var activeGamepadDeviceId: Int = -1
     private var suppressTextWatcher = false
+    private var nativeReady = false
 
     companion object {
+        private var libLoadError: Throwable? = null
+
         init {
-            System.loadLibrary("xstream")
+            try {
+                System.loadLibrary("xstream")
+            } catch (t: Throwable) {
+                Log.e("xstream", "Failed to load libxstream.so", t)
+                libLoadError = t
+            }
         }
     }
 
@@ -152,8 +162,37 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
         setContentView(root)
         surfaceView.requestFocus()
 
+        val loadErr = libLoadError
+        if (loadErr != null) {
+            showStartupError(root, "Failed to load native engine:\n$loadErr")
+            return
+        }
+
         acquireLowLatencyLocks()
-        nativeInit(filesDir.absolutePath, applicationInfo.sourceDir ?: "")
+        try {
+            nativeInit(filesDir.absolutePath, applicationInfo.sourceDir ?: "")
+            nativeReady = true
+        } catch (t: Throwable) {
+            Log.e("xstream", "nativeInit failed", t)
+            showStartupError(root, "xStream startup error:\n$t")
+        }
+    }
+
+    private fun showStartupError(root: FrameLayout, msg: String) {
+        val tv = TextView(this).apply {
+            text = msg
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.rgb(24, 16, 18))
+            textSize = 18f
+            setPadding(48, 48, 48, 48)
+        }
+        root.addView(
+            tv,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
     }
 
     private fun acquireLowLatencyLocks() {
@@ -202,7 +241,7 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
     override fun onStart() {
         super.onStart()
         acquireLowLatencyLocks()
-        if (hasPausedOnce) {
+        if (nativeReady && hasPausedOnce) {
             nativeOnLifecycle(false)
         }
     }
@@ -211,29 +250,36 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
         super.onStop()
         hasPausedOnce = true
         onNativeStopRumble()
-        nativeOnLifecycle(true)
+        if (nativeReady) {
+            nativeOnLifecycle(true)
+        }
         releaseLowLatencyLocks()
     }
 
     override fun onDestroy() {
         onNativeStopRumble()
         releaseLowLatencyLocks()
-        nativeOnDestroy()
+        if (nativeReady) {
+            nativeOnDestroy()
+        }
         super.onDestroy()
     }
 
     /* ==== SurfaceHolder.Callback ==== */
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        if (!nativeReady) return
         val frame = holder.surfaceFrame
         nativeSetSurface(holder.surface, frame.width(), frame.height())
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (!nativeReady) return
         nativeSetSurface(holder.surface, width, height)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        if (!nativeReady) return
         nativeSetSurface(null, 0, 0)
     }
 
@@ -245,6 +291,7 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!nativeReady) return super.dispatchKeyEvent(event)
         val isGamepad = isGamepadSource(event.source)
         val dev = event.device
         val devName = dev?.name ?: ""
@@ -281,6 +328,7 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (!nativeReady) return super.dispatchGenericMotionEvent(event)
         if ((event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK &&
             event.action == MotionEvent.ACTION_MOVE
         ) {
@@ -339,6 +387,7 @@ class XStreamActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun handlePointerEvent(v: View, event: MotionEvent): Boolean {
+        if (!nativeReady) return false
         val w = v.width.coerceAtLeast(1)
         val h = v.height.coerceAtLeast(1)
         val nx = ((event.x / w) * 10000f).roundToInt().coerceIn(0, 10000)

@@ -10,7 +10,7 @@
 
     <!-- Flat 2D resizable Horizon OS panel (works in Passthrough, Home, and Theater View) -->
     <uses-feature android:name="android.hardware.vr.headtracking" android:required="false" />
-    <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
 

@@ -67,7 +67,7 @@ static uint32_t g_surface_w = 0;
 static uint32_t g_surface_h = 0;
 static atomic_uint_fast64_t g_surface_gen = 0;
 
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+jint xb_jni_on_load(JavaVM *vm, void *reserved) {
     (void)reserved;
     g_jvm = vm;
     return JNI_VERSION_1_6;
@@ -194,10 +194,9 @@ void xb_android_log(int32_t level, const char *msg) {
     __android_log_print(prio, LOG_TAG, "%s", msg);
 }
 
-/* ==== JNI entry points called from com.xstream.quest.XStreamActivity ==== */
+/* ==== C JNI helpers invoked by Rust #[no_mangle] JNI exports in src/android_entry.rs ==== */
 
-JNIEXPORT void JNICALL
-Java_com_xstream_quest_XStreamActivity_nativeInit(
+void xb_jni_native_init(
     JNIEnv *env,
     jobject thiz,
     jstring data_dir,
@@ -223,8 +222,7 @@ Java_com_xstream_quest_XStreamActivity_nativeInit(
     if (apk_path && c_apk) (*env)->ReleaseStringUTFChars(env, apk_path, c_apk);
 }
 
-JNIEXPORT void JNICALL
-Java_com_xstream_quest_XStreamActivity_nativeSetSurface(
+void xb_jni_native_set_surface(
     JNIEnv *env,
     jobject thiz,
     jobject surface,
@@ -250,8 +248,7 @@ Java_com_xstream_quest_XStreamActivity_nativeSetSurface(
     );
 }
 
-JNIEXPORT void JNICALL
-Java_com_xstream_quest_XStreamActivity_nativeOnLifecycle(
+void xb_jni_native_on_lifecycle(
     JNIEnv *env,
     jobject thiz,
     jboolean going_to_sleep
@@ -261,8 +258,7 @@ Java_com_xstream_quest_XStreamActivity_nativeOnLifecycle(
     xb_android_rust_on_lifecycle(going_to_sleep ? 1 : 0);
 }
 
-JNIEXPORT void JNICALL
-Java_com_xstream_quest_XStreamActivity_nativeOnDestroy(JNIEnv *env, jobject thiz) {
+void xb_jni_native_on_destroy(JNIEnv *env, jobject thiz) {
     (void)thiz;
     xb_android_rust_on_quit();
     pthread_mutex_lock(&g_lock);
@@ -281,8 +277,7 @@ Java_com_xstream_quest_XStreamActivity_nativeOnDestroy(JNIEnv *env, jobject thiz
     pthread_mutex_unlock(&g_lock);
 }
 
-JNIEXPORT void JNICALL
-Java_com_xstream_quest_XStreamActivity_nativeOnKeyEvent(
+void xb_jni_native_on_key_event(
     JNIEnv *env,
     jobject thiz,
     jint device_id,
@@ -309,8 +304,7 @@ Java_com_xstream_quest_XStreamActivity_nativeOnKeyEvent(
     }
 }
 
-JNIEXPORT void JNICALL
-Java_com_xstream_quest_XStreamActivity_nativeOnGamepadAxes(
+void xb_jni_native_on_gamepad_axes(
     JNIEnv *env,
     jobject thiz,
     jint device_id,
@@ -343,8 +337,7 @@ Java_com_xstream_quest_XStreamActivity_nativeOnGamepadAxes(
     }
 }
 
-JNIEXPORT void JNICALL
-Java_com_xstream_quest_XStreamActivity_nativeOnPointerEvent(
+void xb_jni_native_on_pointer_event(
     JNIEnv *env,
     jobject thiz,
     jint kind,
@@ -362,8 +355,7 @@ Java_com_xstream_quest_XStreamActivity_nativeOnPointerEvent(
     );
 }
 
-JNIEXPORT void JNICALL
-Java_com_xstream_quest_XStreamActivity_nativeOnTextInput(
+void xb_jni_native_on_text_input(
     JNIEnv *env,
     jobject thiz,
     jstring text

@@ -506,15 +506,18 @@ impl VulkanAndroidPresenter {
         };
 
         let required_dev_exts: [&CStr; 2] = [swapchain::NAME, ext_ahb::NAME];
-        let (physical_device, queue_family, gpu_name) =
+        let (physical_device, queue_family, gpu_name, has_queue_foreign) =
             pick_physical_device(&instance, &surface_loader, surface_khr, &required_dev_exts)?;
 
         let queue_priorities = [1.0f32];
         let queue_ci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&queue_priorities)];
-        let dev_ext_ptrs: Vec<*const std::ffi::c_char> =
+        let mut dev_ext_ptrs: Vec<*const std::ffi::c_char> =
             required_dev_exts.iter().map(|s| s.as_ptr()).collect();
+        if has_queue_foreign {
+            dev_ext_ptrs.push(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME.as_ptr());
+        }
         let mut ycbcr_feat =
             vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
         let device = unsafe {
@@ -766,11 +769,10 @@ impl VulkanAndroidPresenter {
             }
         };
 
-        let desired_images = (caps.min_image_count + 1).min(if caps.max_image_count > 0 {
-            caps.max_image_count
-        } else {
-            3
-        });
+        let mut desired_images = caps.min_image_count + 1;
+        if caps.max_image_count > 0 && desired_images > caps.max_image_count {
+            desired_images = caps.max_image_count;
+        }
         let composite_alpha = if caps
             .supported_composite_alpha
             .contains(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -789,7 +791,7 @@ impl VulkanAndroidPresenter {
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+            .pre_transform(caps.current_transform)
             .composite_alpha(composite_alpha)
             .present_mode(present_mode)
             .clipped(true);
@@ -1690,20 +1692,21 @@ fn pick_physical_device(
     surface_loader: &surface::Instance,
     surface_khr: vk::SurfaceKHR,
     required_exts: &[&CStr],
-) -> Result<(vk::PhysicalDevice, u32, String)> {
+) -> Result<(vk::PhysicalDevice, u32, String, bool)> {
     let devs = unsafe { instance.enumerate_physical_devices()? };
     for pd in devs {
         let props = unsafe { instance.get_physical_device_properties(pd) };
         let exts = unsafe { instance.enumerate_device_extension_properties(pd)? };
-        let has_all = required_exts.iter().all(|req| {
+        let has_ext = |target: &CStr| {
             exts.iter().any(|e| {
                 let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-                name == *req
+                name == target
             })
-        });
-        if !has_all {
+        };
+        if !required_exts.iter().all(|req| has_ext(req)) {
             continue;
         }
+        let has_queue_foreign = has_ext(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME);
         let qfams = unsafe { instance.get_physical_device_queue_family_properties(pd) };
         for (idx, q) in qfams.iter().enumerate() {
             let idx_u32 = idx as u32;
@@ -1717,7 +1720,7 @@ fn pick_physical_device(
                 let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
                     .to_string_lossy()
                     .into_owned();
-                return Ok((pd, idx_u32, name));
+                return Ok((pd, idx_u32, name, has_queue_foreign));
             }
         }
     }

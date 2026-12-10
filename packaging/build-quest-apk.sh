@@ -78,6 +78,24 @@ cp -f "${SO_SRC}" "${JNILIBS_DIR}/libxstream.so"
 echo "==> Verifying libxstream.so dynamic dependencies (zero FFmpeg, zero SDL2):"
 "${TOOLCHAIN}/bin/llvm-readelf" -d "${JNILIBS_DIR}/libxstream.so" | grep NEEDED || true
 
+echo "==> Verifying all JNI entrypoints are dynamically exported in libxstream.so:"
+for sym in \
+  JNI_OnLoad \
+  Java_com_xstream_quest_XStreamActivity_nativeInit \
+  Java_com_xstream_quest_XStreamActivity_nativeSetSurface \
+  Java_com_xstream_quest_XStreamActivity_nativeOnLifecycle \
+  Java_com_xstream_quest_XStreamActivity_nativeOnDestroy \
+  Java_com_xstream_quest_XStreamActivity_nativeOnKeyEvent \
+  Java_com_xstream_quest_XStreamActivity_nativeOnGamepadAxes \
+  Java_com_xstream_quest_XStreamActivity_nativeOnPointerEvent \
+  Java_com_xstream_quest_XStreamActivity_nativeOnTextInput; do
+  if ! "${TOOLCHAIN}/bin/llvm-nm" -D --defined-only "${JNILIBS_DIR}/libxstream.so" | grep -q " ${sym}$"; then
+    echo "ERROR: Missing dynamic JNI export in libxstream.so: ${sym}" >&2
+    exit 1
+  fi
+done
+echo "    All 9 JNI exports verified OK!"
+
 # Ensure a signing keystore exists so the release APK is directly sideloadable via SideQuest / adb
 KEYSTORE_PATH="${XB_ANDROID_KEYSTORE:-/tmp/xstream-sideload.keystore}"
 if [[ ! -f "${KEYSTORE_PATH}" ]]; then
