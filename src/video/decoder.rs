@@ -152,6 +152,9 @@ unsafe extern "C" {
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn xb_decoded_frame_cv_pixel_buffer(frame: *const XbDecodedFrame) -> *mut std::ffi::c_void;
+
+    #[cfg(target_os = "android")]
+    fn xb_decoded_frame_ahardware_buffer(frame: *const XbDecodedFrame) -> *mut std::ffi::c_void;
 }
 
 #[cfg(target_os = "linux")]
@@ -164,6 +167,7 @@ unsafe extern "C" {
 pub enum DecodeBackend {
     VaapiZeroCopy,
     VideoToolboxHw,
+    MediaCodecZeroCopy,
     SoftwareFallback,
 }
 
@@ -172,6 +176,7 @@ impl DecodeBackend {
         match self {
             Self::VaapiZeroCopy => "VA-API ZERO-COPY",
             Self::VideoToolboxHw => "VideoToolbox DIRECT",
+            Self::MediaCodecZeroCopy => "MediaCodec 0-COPY",
             Self::SoftwareFallback => "SOFTWARE FALLBACK (WARNING!)",
         }
     }
@@ -216,6 +221,7 @@ impl VideoDecoder {
         let backend = match backend_raw {
             1 => DecodeBackend::VaapiZeroCopy,
             2 => DecodeBackend::VideoToolboxHw,
+            4 => DecodeBackend::MediaCodecZeroCopy,
             _ => DecodeBackend::SoftwareFallback,
         };
 
@@ -376,6 +382,14 @@ impl DecodedFrame {
     #[cfg(target_os = "macos")]
     pub fn cv_pixel_buffer(&self) -> Option<*mut std::ffi::c_void> {
         let p = unsafe { xb_decoded_frame_cv_pixel_buffer(self.raw) };
+        if p.is_null() { None } else { Some(p) }
+    }
+
+    /// Returns the underlying `AHardwareBuffer*` on Android MediaCodec frames for 0-copy Vulkan
+    /// presentation via `VK_ANDROID_external_memory_android_hardware_buffer`.
+    #[cfg(target_os = "android")]
+    pub fn ahardware_buffer(&self) -> Option<*mut std::ffi::c_void> {
+        let p = unsafe { xb_decoded_frame_ahardware_buffer(self.raw) };
         if p.is_null() { None } else { Some(p) }
     }
 

@@ -1,0 +1,155 @@
+//! Meta Quest 3 / Android native runtime entry point invoked from `XStreamActivity.onCreate()`.
+//!
+//! Spawns `xstream-main` on a dedicated thread (keeping Android's UI Looper 100% responsive),
+//! configures app-private storage, installs the `rustls` crypto provider, handles first-run
+//! Microsoft Device Code login in-panel, and launches our bare-metal playable client!
+
+use crate::config::{
+    default_config_path, default_token_path, load_app_config, load_tokens, set_android_paths,
+};
+use crate::play::{BootModePreference, PlayOptions, ReconnectContext, run_playable_client};
+use crate::render::PresentModePref;
+use crate::render::gui_prompt::{run_graphical_device_login, show_graphical_error};
+use crate::webrtc::SessionRunConfig;
+use crate::xhome::ResolutionProfile;
+use std::ffi::{CStr, CString, c_char};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+static RUNTIME_STARTED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn xb_android_log(level: i32, msg: *const c_char);
+}
+
+fn logcat(level: i32, msg: &str) {
+    if let Ok(c) = CString::new(msg) {
+        unsafe { xb_android_log(level, c.as_ptr()) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xb_android_rust_start(data_dir: *const c_char, apk_path: *const c_char) {
+    if RUNTIME_STARTED.swap(true, Ordering::AcqRel) {
+        logcat(1, "xStream native runtime already running");
+        return;
+    }
+
+    let data_dir_str = if data_dir.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(data_dir) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let apk_path_str = if apk_path.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(apk_path) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    if !data_dir_str.is_empty() {
+        let apk = if apk_path_str.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(apk_path_str))
+        };
+        set_android_paths(PathBuf::from(&data_dir_str), apk);
+    }
+
+    let _ = thread::Builder::new()
+        .name("xstream-main".into())
+        .spawn(move || {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            logcat(
+                1,
+                &format!(
+                    "xStream v{} starting on Meta Quest / Android (data_dir={})",
+                    env!("CARGO_PKG_VERSION"),
+                    data_dir_str
+                ),
+            );
+
+            if let Err(err) = run_android_app() {
+                let msg = format!("{err:#}");
+                logcat(3, &format!("xStream fatal error: {msg}"));
+                show_graphical_error(
+                    "XSTREAM ERROR",
+                    &msg,
+                    "Check Wi-Fi connection and relaunch xStream from Unknown Sources.",
+                    true,
+                );
+            }
+            RUNTIME_STARTED.store(false, Ordering::Release);
+            logcat(1, "xStream native runtime exited cleanly");
+        });
+}
+
+fn run_android_app() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    let cfg_path = default_config_path()?;
+    let cfg = load_app_config(&cfg_path).unwrap_or_default();
+    let token_path = default_token_path()?;
+
+    // First-run Microsoft Device Code sign-in directly inside the flat 2D Quest panel!
+    let has_tokens = load_tokens(&token_path).ok().flatten().is_some();
+    if !has_tokens {
+        let _ = run_graphical_device_login(&rt, token_path.clone(), true)?;
+    }
+
+    let resolution = match cfg.resolution.to_ascii_lowercase().as_str() {
+        "720p" => ResolutionProfile::P720,
+        "1080p" => ResolutionProfile::P1080,
+        _ => ResolutionProfile::P1440,
+    };
+    let present_mode = match cfg.present_mode.to_ascii_lowercase().as_str() {
+        "fifo" => PresentModePref::Fifo,
+        "immediate" => PresentModePref::Immediate,
+        _ => PresentModePref::Mailbox,
+    };
+
+    let opts = PlayOptions {
+        session: SessionRunConfig {
+            server_id: String::new(),
+            console_name: cfg
+                .console
+                .clone()
+                .unwrap_or_else(|| "Xbox".to_string()),
+            cloud_title_id: None,
+            cloud_offering: None,
+            resolution,
+            max_video_bitrate_kbps: cfg.bitrate_kbps,
+            strict_lan: cfg.strict_lan,
+            bind_ip: cfg.bind_ip,
+            locale: cfg.locale.clone(),
+        },
+        boot_mode: BootModePreference::Auto,
+        present_mode,
+        fullscreen: true,
+        show_hud: cfg.show_hud,
+        enable_audio: cfg.enable_audio,
+        audio_gain: cfg.audio_gain,
+        deadzone: cfg.deadzone,
+        rumble_gain: cfg.rumble_gain,
+        drm_render_node: None,
+        allow_sw_decode: false,
+        force_sdl_presenter: false,
+        cpu_vasync: false,
+        suppress_awdl: false,
+        enable_session_log: false,
+        reconnect: ReconnectContext {
+            token_path,
+            region: None,
+            console_query: cfg.console,
+            wake_ip: cfg.wake_ip,
+        },
+    };
+
+    run_playable_client(rt, opts)
+}

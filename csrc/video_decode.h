@@ -15,6 +15,7 @@ typedef enum XbDecodeBackend {
     XB_BACKEND_VAAPI_ZEROCOPY = 1,
     XB_BACKEND_VIDEOTOOLBOX_HW = 2,
     XB_BACKEND_SOFTWARE_FALLBACK = 3,
+    XB_BACKEND_MEDIACODEC_ZEROCOPY = 4,
 } XbDecodeBackend;
 
 typedef struct XbDrmPrimePlane {
@@ -168,6 +169,12 @@ void xb_decoded_frame_unlock_nv12(XbDecodedFrame *frame);
  * for true zero-copy Metal `CVMetalTextureCache` presentation (NULL on non-macOS).
  */
 void *xb_decoded_frame_cv_pixel_buffer(const XbDecodedFrame *frame);
+
+/*
+ * Returns the borrowed underlying `AHardwareBuffer *` (as `void *`) on Android MediaCodec frames
+ * for true zero-copy Vulkan `VK_ANDROID_external_memory_android_hardware_buffer` presentation.
+ */
+void *xb_decoded_frame_ahardware_buffer(const XbDecodedFrame *frame);
 
 #ifdef __cplusplus
 }

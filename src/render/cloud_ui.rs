@@ -605,6 +605,8 @@ impl UiFont {
             ("/System/Library/Fonts/Avenir Next.ttc", 7),
             ("/System/Library/Fonts/SFNS.ttf", 0),
             ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
+            ("/system/fonts/Roboto-Regular.ttf", 0),
+            ("/system/fonts/NotoSans-Regular.ttf", 0),
             ("/usr/share/fonts/TTF/Roboto-Regular.ttf", 0),
             ("/usr/share/fonts/truetype/roboto/Roboto-Regular.ttf", 0),
             ("/usr/share/fonts/noto/NotoSans-Regular.ttf", 0),
@@ -619,6 +621,7 @@ impl UiFont {
         let semibold_candidates: &[(&str, u32)] = &[
             ("/System/Library/Fonts/Avenir Next.ttc", 2),
             ("/System/Library/Fonts/Avenir Next.ttc", 5),
+            ("/system/fonts/Roboto-Medium.ttf", 0),
             ("/usr/share/fonts/TTF/Roboto-Medium.ttf", 0),
             ("/usr/share/fonts/truetype/roboto/Roboto-Medium.ttf", 0),
             ("/usr/share/fonts/noto/NotoSans-SemiBold.ttf", 0),
@@ -627,6 +630,8 @@ impl UiFont {
         ];
         let bold_candidates: &[(&str, u32)] = &[
             ("/System/Library/Fonts/Avenir Next.ttc", 0),
+            ("/system/fonts/Roboto-Bold.ttf", 0),
+            ("/system/fonts/NotoSans-Bold.ttf", 0),
             ("/usr/share/fonts/TTF/Roboto-Bold.ttf", 0),
             ("/usr/share/fonts/truetype/roboto/Roboto-Bold.ttf", 0),
             ("/usr/share/fonts/noto/NotoSans-Bold.ttf", 0),

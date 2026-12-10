@@ -5,10 +5,10 @@ use crate::audio::opus::{
     OPUS_SAMPLE_RATE, OpusDecoder,
 };
 use anyhow::Result;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use anyhow::anyhow;
 use rtrb::{Consumer, RingBuffer};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -50,7 +50,7 @@ const LAN_MAX_QUEUED_MS: usize = 85;
 /// Default Direct-LAN target trim depth (~42 ms).
 const LAN_TARGET_TRIM_MS: usize = 42;
 /// Hardware callback quantum (256 frames @ 48 kHz = 5.33 ms — crisp low-latency PipeWire RT / SDL2).
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "android")), test))]
 const AUDIO_QUANTUM_FRAMES: u32 = 256;
 /// Ignore startup connection handshake blips for the first ~2.5s of callbacks (~460 callbacks @ 5.33ms).
 const WARMUP_CALLBACKS: u64 = 460;
@@ -252,12 +252,12 @@ impl RtAudioPuller {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 struct SdlAudioPullCallback {
     puller: RtAudioPuller,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 impl AudioCallback for SdlAudioPullCallback {
     type Channel = f32;
 
@@ -446,13 +446,102 @@ mod coreaudio_ffi {
     }
 }
 
+#[cfg(target_os = "android")]
+mod aaudio_ffi {
+    use super::RtAudioPuller;
+    use std::ffi::{CStr, c_char, c_void};
+
+    #[repr(C)]
+    struct XbAAudio {
+        _private: [u8; 0],
+    }
+
+    type XbAAudioPullFn =
+        unsafe extern "C" fn(userdata: *mut c_void, out_samples: *mut f32, num_floats: usize);
+
+    unsafe extern "C" {
+        fn xb_aaudio_start(
+            sample_rate: u32,
+            channels: u32,
+            pull_fn: XbAAudioPullFn,
+            userdata: *mut c_void,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> *mut XbAAudio;
+
+        fn xb_aaudio_stop(aa: *mut XbAAudio);
+    }
+
+    unsafe extern "C" fn pull_trampoline(
+        userdata: *mut c_void,
+        out_samples: *mut f32,
+        num_floats: usize,
+    ) {
+        if userdata.is_null() || out_samples.is_null() || num_floats == 0 {
+            return;
+        }
+        let puller = unsafe { &mut *(userdata as *mut RtAudioPuller) };
+        let slice = unsafe { std::slice::from_raw_parts_mut(out_samples, num_floats) };
+        puller.pull_interleaved_f32(slice);
+    }
+
+    pub struct AAudioOutput {
+        raw: *mut XbAAudio,
+        puller_ptr: *mut RtAudioPuller,
+    }
+
+    impl AAudioOutput {
+        pub fn start(
+            sample_rate: u32,
+            channels: u32,
+            puller: RtAudioPuller,
+        ) -> std::result::Result<Self, (RtAudioPuller, anyhow::Error)> {
+            let puller_ptr = Box::into_raw(Box::new(puller));
+            let mut err_buf = [0 as c_char; 256];
+            let raw = unsafe {
+                xb_aaudio_start(
+                    sample_rate,
+                    channels,
+                    pull_trampoline,
+                    puller_ptr as *mut c_void,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                let recovered = unsafe { *Box::from_raw(puller_ptr) };
+                let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                return Err((recovered, anyhow::anyhow!("AAudio start failed: {msg}")));
+            }
+            Ok(Self { raw, puller_ptr })
+        }
+    }
+
+    impl Drop for AAudioOutput {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { xb_aaudio_stop(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+            if !self.puller_ptr.is_null() {
+                unsafe { drop(Box::from_raw(self.puller_ptr)) };
+                self.puller_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 enum AudioOutputBackend {
     #[cfg(all(target_os = "linux", xb_has_pipewire))]
     PipeWire(pipewire_ffi::PipeWireOutput),
     #[cfg(target_os = "macos")]
     CoreAudio(coreaudio_ffi::CoreAudioOutput),
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "android")]
+    AAudio(aaudio_ffi::AAudioOutput),
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     Sdl2(AudioDevice<SdlAudioPullCallback>),
 }
 
@@ -488,8 +577,18 @@ impl AudioEngine {
         })
     }
 
+    /// Starts the decoupled Opus decoder thread and opens native Android NDK AAudio RT output.
+    #[cfg(target_os = "android")]
+    pub fn start(audio_gain: f32) -> Result<Self> {
+        Self::start_with_opener(audio_gain, |puller| {
+            aaudio_ffi::AAudioOutput::start(OPUS_SAMPLE_RATE, OPUS_CHANNELS as u32, puller)
+                .map(|aa| (AudioOutputBackend::AAudio(aa), "AAudio RT (Low-Latency)"))
+                .map_err(|(_, e)| e)
+        })
+    }
+
     /// Starts the decoupled Opus decoder thread and opens the lowest-latency OS audio backend.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     pub fn start(sdl_audio: &sdl2::AudioSubsystem, audio_gain: f32) -> Result<Self> {
         Self::start_with_opener(audio_gain, |puller| Self::open_output(sdl_audio, puller))
     }
@@ -600,7 +699,7 @@ impl AudioEngine {
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn open_output(
         sdl_audio: &sdl2::AudioSubsystem,
         puller: RtAudioPuller,
@@ -629,7 +728,7 @@ impl AudioEngine {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     #[cfg_attr(all(target_os = "linux", xb_has_pipewire), allow(dead_code))]
     fn open_sdl_output(
         sdl_audio: &sdl2::AudioSubsystem,

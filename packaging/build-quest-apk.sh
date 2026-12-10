@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Cross-compiles bare-metal xStream for Meta Quest 3 / Horizon OS (Android arm64-v8a)
+# and packages a signed sideloadable APK at dist/xStream-quest-arm64.apk.
+#
+# Requirements:
+#   - Rust target: `rustup target add aarch64-linux-android`
+#   - Android NDK (ANDROID_NDK_HOME or ANDROID_NDK_LATEST_HOME)
+#   - Android SDK (ANDROID_HOME or ANDROID_SDK_ROOT) with Platform 34 & Build-Tools
+#   - Java 17+ & Gradle 8.7+ (or gradlew)
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT_DIR}"
+
+NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+if [[ -z "${NDK_HOME}" || ! -d "${NDK_HOME}" ]]; then
+  echo "ERROR: ANDROID_NDK_HOME (or ANDROID_NDK_LATEST_HOME) must point to an Android NDK installation." >&2
+  exit 1
+fi
+
+HOST_TAG=""
+case "$(uname -s)" in
+  Linux)  HOST_TAG="linux-x86_64" ;;
+  Darwin) HOST_TAG="darwin-x86_64" ;;
+  *)      echo "Unsupported host OS: $(uname -s)" >&2; exit 1 ;;
+esac
+
+TOOLCHAIN="${NDK_HOME}/toolchains/llvm/prebuilt/${HOST_TAG}"
+if [[ ! -d "${TOOLCHAIN}" ]]; then
+  echo "ERROR: Android NDK LLVM toolchain not found at ${TOOLCHAIN}" >&2
+  exit 1
+fi
+
+API_LEVEL=29
+OPUS_PREFIX="${XB_ANDROID_OPUS_PREFIX:-/tmp/xb-android-opus-arm64}"
+
+if [[ ! -f "${OPUS_PREFIX}/lib/libopus.a" ]]; then
+  echo "==> Building static libopus 1.5.2 for Android arm64-v8a..."
+  WORK_TMP="/tmp/xb-android-opus-src"
+  rm -rf "${WORK_TMP}"
+  mkdir -p "${WORK_TMP}" "${OPUS_PREFIX}"
+  curl -fsSL https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz -o "${WORK_TMP}/opus.tar.gz"
+  tar -xzf "${WORK_TMP}/opus.tar.gz" -C "${WORK_TMP}"
+  cmake -S "${WORK_TMP}/opus-1.5.2" -B "${WORK_TMP}/build" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="${NDK_HOME}/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM="android-${API_LEVEL}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DOPUS_BUILD_PROGRAMS=OFF \
+    -DOPUS_BUILD_TESTING=OFF \
+    -DOPUS_BUILD_SHARED_LIBRARY=OFF \
+    -DCMAKE_INSTALL_PREFIX="${OPUS_PREFIX}"
+  cmake --build "${WORK_TMP}/build"
+  cmake --install "${WORK_TMP}/build"
+fi
+
+echo "==> Cross-compiling bare-metal libxstream.so (aarch64-linux-android, API ${API_LEVEL})..."
+export XB_ANDROID_OPUS_LIB_DIR="${OPUS_PREFIX}/lib"
+export CC_aarch64_linux_android="${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang"
+export CXX_aarch64_linux_android="${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang++"
+export AR_aarch64_linux_android="${TOOLCHAIN}/bin/llvm-ar"
+export RANLIB_aarch64_linux_android="${TOOLCHAIN}/bin/llvm-ranlib"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang"
+
+cargo rustc \
+  --release \
+  --target aarch64-linux-android \
+  --lib \
+  --crate-type cdylib
+
+SO_SRC="${ROOT_DIR}/target/aarch64-linux-android/release/libxstream.so"
+JNILIBS_DIR="${ROOT_DIR}/android/app/src/main/jniLibs/arm64-v8a"
+mkdir -p "${JNILIBS_DIR}"
+cp -f "${SO_SRC}" "${JNILIBS_DIR}/libxstream.so"
+
+echo "==> Verifying libxstream.so dynamic dependencies (zero FFmpeg, zero SDL2):"
+"${TOOLCHAIN}/bin/llvm-readelf" -d "${JNILIBS_DIR}/libxstream.so" | grep NEEDED || true
+
+# Ensure a signing keystore exists so the release APK is directly sideloadable via SideQuest / adb
+KEYSTORE_PATH="${XB_ANDROID_KEYSTORE:-/tmp/xstream-sideload.keystore}"
+if [[ ! -f "${KEYSTORE_PATH}" ]]; then
+  echo "==> Generating sideload signing keystore at ${KEYSTORE_PATH}..."
+  keytool -genkeypair -v \
+    -keystore "${KEYSTORE_PATH}" \
+    -storepass "${XB_ANDROID_STORE_PASS:-xstreamquest}" \
+    -keypass "${XB_ANDROID_KEY_PASS:-xstreamquest}" \
+    -alias "${XB_ANDROID_KEY_ALIAS:-xstream}" \
+    -keyalg RSA \
+    -keysize 2048 \
+    -validity 10000 \
+    -dname "CN=xStream, OU=Quest, O=xStream, L=Internet, S=VR, C=US"
+fi
+export XB_ANDROID_KEYSTORE="${KEYSTORE_PATH}"
+
+echo "==> Assembling signed Meta Quest 3 APK via Gradle..."
+cd "${ROOT_DIR}/android"
+if [[ -x "./gradlew" ]]; then
+  ./gradlew assembleRelease --no-daemon
+else
+  gradle assembleRelease --no-daemon
+fi
+
+mkdir -p "${ROOT_DIR}/dist"
+APK_SRC="${ROOT_DIR}/android/app/build/outputs/apk/release/app-release.apk"
+APK_DST="${ROOT_DIR}/dist/xStream-quest-arm64.apk"
+cp -f "${APK_SRC}" "${APK_DST}"
+
+echo "==> Meta Quest 3 APK ready: ${APK_DST} ($(du -h "${APK_DST}" | cut -f1))"

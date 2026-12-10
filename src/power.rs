@@ -88,7 +88,13 @@ impl PowerMonitor {
             }
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "android")]
+        {
+            android_lifecycle::register(tx, Arc::clone(&active_cmd_tx), wake_ui);
+            Self { rx, active_cmd_tx }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
         {
             let _ = (tx, wake_ui);
             Self { rx, active_cmd_tx }
@@ -124,6 +130,10 @@ impl Drop for PowerMonitor {
         #[cfg(target_os = "macos")]
         {
             drop(self.macos_handle.take());
+        }
+        #[cfg(target_os = "android")]
+        {
+            android_lifecycle::unregister();
         }
     }
 }
@@ -172,7 +182,7 @@ impl SuspendClockDetector {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_suspend_offset_ms() -> Option<i64> {
     unsafe {
         let mut mono = std::mem::zeroed::<libc::timespec>();
@@ -208,9 +218,78 @@ fn read_suspend_offset_ms() -> Option<i64> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
 fn read_suspend_offset_ms() -> Option<i64> {
     None
+}
+
+#[cfg(target_os = "android")]
+pub fn notify_android_lifecycle(going_to_sleep: bool) {
+    android_lifecycle::notify(going_to_sleep);
+}
+
+#[cfg(target_os = "android")]
+mod android_lifecycle {
+    use super::{PowerEvent, SharedCmdTx};
+    use crate::webrtc::InputCommand;
+    use std::sync::Mutex;
+    use std::sync::mpsc::Sender;
+    use tokio::sync::oneshot;
+    use tracing::info;
+
+    struct Hook {
+        tx: Sender<PowerEvent>,
+        active_cmd_tx: SharedCmdTx,
+        wake_ui: Box<dyn Fn() + Send + 'static>,
+    }
+
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub fn register<F>(tx: Sender<PowerEvent>, active_cmd_tx: SharedCmdTx, wake_ui: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        if let Ok(mut g) = HOOK.lock() {
+            *g = Some(Hook {
+                tx,
+                active_cmd_tx,
+                wake_ui: Box::new(wake_ui),
+            });
+        }
+    }
+
+    pub fn unregister() {
+        if let Ok(mut g) = HOOK.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn notify(going_to_sleep: bool) {
+        let Ok(guard) = HOOK.lock() else {
+            return;
+        };
+        let Some(hook) = guard.as_ref() else {
+            return;
+        };
+        if going_to_sleep {
+            let sent_direct = hook
+                .active_cmd_tx
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().cloned())
+                .is_some_and(|cmd_tx| cmd_tx.send(InputCommand::PauseAndSleepDisconnect).is_ok());
+            info!("[POWER] Quest Activity paused/stopped -> direct_pause_sent={sent_direct}");
+            let (ack_tx, _ack_rx) = oneshot::channel::<()>();
+            if hook.tx.send(PowerEvent::GoingToSleep(ack_tx)).is_ok() {
+                (hook.wake_ui)();
+            }
+        } else {
+            info!("[POWER] Quest Activity resumed -> triggering reconnect");
+            if hook.tx.send(PowerEvent::WokeUp).is_ok() {
+                (hook.wake_ui)();
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

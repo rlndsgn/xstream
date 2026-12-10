@@ -10,15 +10,15 @@ use crate::auth::{AuthClient, DeviceLoginPrompt};
 use crate::config::TokenStore;
 use crate::render::hud::glyph_5x7;
 use anyhow::{Result, anyhow, bail};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::controller::Button;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::event::Event;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::keyboard::Keycode;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::pixels::{Color, PixelFormatEnum};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::rect::Rect;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -216,6 +216,8 @@ pub fn run_graphical_device_login(
             let _ = done_tx.send(res);
             #[cfg(target_os = "macos")]
             crate::render::metal_macos::wake_macos_window();
+            #[cfg(target_os = "android")]
+            crate::render::vulkan_android::wake_android_window();
         })
         .map_err(|e| anyhow!("Failed to spawn Microsoft sign-in polling thread: {e}"))?;
 
@@ -226,29 +228,39 @@ pub fn run_graphical_device_login(
         .collect::<Vec<_>>()
         .join(" ");
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     {
-        run_macos_login_loop(&prompt, &spaced_code, done_rx, fullscreen)
+        run_native_login_loop(&prompt, &spaced_code, done_rx, fullscreen)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     {
         run_sdl_login_loop(&prompt, &spaced_code, done_rx, fullscreen)
     }
 }
 
-#[cfg(target_os = "macos")]
-fn run_macos_login_loop(
+#[cfg(any(target_os = "macos", target_os = "android"))]
+fn run_native_login_loop(
     prompt: &DeviceLoginPrompt,
     spaced_code: &str,
     done_rx: mpsc::Receiver<Result<TokenStore>>,
     fullscreen: bool,
 ) -> Result<TokenStore> {
     use crate::input::InputManager;
+    #[cfg(target_os = "android")]
+    use crate::input::android_input::{KEY_ESCAPE, KEY_Q};
+    #[cfg(target_os = "macos")]
     use crate::input::macos_gc::{KEY_ESCAPE, KEY_Q};
+    #[cfg(target_os = "macos")]
     use crate::render::metal_macos::{
-        MetalMacosPresenter, RawMacosWinEvent, WIN_EVENT_CLOSE, WIN_EVENT_KEY_DOWN, WIN_EVENT_QUIT,
-        wake_macos_window,
+        MetalMacosPresenter as NativePresenter, RawMacosWinEvent as RawWinEvent, WIN_EVENT_CLOSE,
+        WIN_EVENT_KEY_DOWN, WIN_EVENT_QUIT, wake_macos_window as wake_native_window,
+    };
+    #[cfg(target_os = "android")]
+    use crate::render::vulkan_android::{
+        RawAndroidWinEvent as RawWinEvent, VulkanAndroidPresenter as NativePresenter,
+        WIN_EVENT_CLOSE, WIN_EVENT_KEY_DOWN, WIN_EVENT_QUIT,
+        wake_android_window as wake_native_window,
     };
     use crate::render::{PresentModePref, RenderConfig};
 
@@ -259,7 +271,7 @@ fn run_macos_login_loop(
         fullscreen,
         present_mode: PresentModePref::Mailbox,
     };
-    let mut presenter = match MetalMacosPresenter::new(&cfg) {
+    let mut presenter = match NativePresenter::new(&cfg) {
         Ok(p) => p,
         Err(_) => {
             return done_rx
@@ -268,10 +280,10 @@ fn run_macos_login_loop(
         }
     };
     let mut input_mgr = InputManager::new(0.15, 0.0);
-    input_mgr.set_wake_callback(Some(wake_macos_window));
+    input_mgr.set_wake_callback(Some(wake_native_window));
 
     let started = Instant::now();
-    let mut events = Vec::<RawMacosWinEvent>::with_capacity(32);
+    let mut events = Vec::<RawWinEvent>::with_capacity(32);
 
     loop {
         if let Ok(res) = done_rx.try_recv() {
@@ -296,7 +308,7 @@ fn run_macos_login_loop(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn run_sdl_login_loop(
     prompt: &DeviceLoginPrompt,
     spaced_code: &str,
@@ -387,13 +399,24 @@ fn run_sdl_login_loop(
 
 /// Shows a clear visible error screen so launching without a terminal never fails silently.
 pub fn show_graphical_error(title: &str, message: &str, log_hint: &str, fullscreen: bool) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     {
         use crate::input::InputManager;
+        #[cfg(target_os = "android")]
+        use crate::input::android_input::{KEY_ESCAPE, KEY_Q, KEY_RETURN, KEY_SPACE};
+        #[cfg(target_os = "macos")]
         use crate::input::macos_gc::{KEY_ESCAPE, KEY_Q, KEY_RETURN, KEY_SPACE};
+        #[cfg(target_os = "macos")]
         use crate::render::metal_macos::{
-            MetalMacosPresenter, RawMacosWinEvent, WIN_EVENT_CLOSE, WIN_EVENT_KEY_DOWN,
-            WIN_EVENT_QUIT, wake_macos_window,
+            MetalMacosPresenter as NativePresenter, RawMacosWinEvent as RawWinEvent,
+            WIN_EVENT_CLOSE, WIN_EVENT_KEY_DOWN, WIN_EVENT_QUIT,
+            wake_macos_window as wake_native_window,
+        };
+        #[cfg(target_os = "android")]
+        use crate::render::vulkan_android::{
+            RawAndroidWinEvent as RawWinEvent, VulkanAndroidPresenter as NativePresenter,
+            WIN_EVENT_CLOSE, WIN_EVENT_KEY_DOWN, WIN_EVENT_QUIT,
+            wake_android_window as wake_native_window,
         };
         use crate::render::{PresentModePref, RenderConfig};
 
@@ -404,15 +427,15 @@ pub fn show_graphical_error(title: &str, message: &str, log_hint: &str, fullscre
             fullscreen,
             present_mode: PresentModePref::Mailbox,
         };
-        let Ok(mut presenter) = MetalMacosPresenter::new(&cfg) else {
+        let Ok(mut presenter) = NativePresenter::new(&cfg) else {
             return;
         };
         let mut input_mgr = InputManager::new(0.15, 0.0);
-        input_mgr.set_wake_callback(Some(wake_macos_window));
+        input_mgr.set_wake_callback(Some(wake_native_window));
 
         let img = render_error_canvas(title, message, log_hint);
         let opened = Instant::now();
-        let mut events = Vec::<RawMacosWinEvent>::with_capacity(32);
+        let mut events = Vec::<RawWinEvent>::with_capacity(32);
 
         loop {
             let _ = presenter.present_rgba(&img.rgba, SCREEN_W, SCREEN_H);
@@ -434,7 +457,7 @@ pub fn show_graphical_error(title: &str, message: &str, log_hint: &str, fullscre
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     {
         #[cfg(target_os = "linux")]
         {
@@ -498,7 +521,7 @@ pub fn show_graphical_error(title: &str, message: &str, log_hint: &str, fullscre
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn is_cancel_event(ev: &Event) -> bool {
     matches!(
         ev,
@@ -514,7 +537,7 @@ fn is_cancel_event(ev: &Event) -> bool {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn is_dismiss_event(ev: &Event) -> bool {
     matches!(
         ev,

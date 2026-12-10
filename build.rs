@@ -4,10 +4,15 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/video_decode.h");
     println!("cargo:rerun-if-changed=csrc/video_decode.c");
     println!("cargo:rerun-if-changed=csrc/video_decode_macos.m");
+    println!("cargo:rerun-if-changed=csrc/video_decode_android.c");
     println!("cargo:rerun-if-changed=csrc/audio_pipewire.h");
     println!("cargo:rerun-if-changed=csrc/audio_pipewire.c");
     println!("cargo:rerun-if-changed=csrc/audio_coreaudio.h");
     println!("cargo:rerun-if-changed=csrc/audio_coreaudio.c");
+    println!("cargo:rerun-if-changed=csrc/audio_aaudio.h");
+    println!("cargo:rerun-if-changed=csrc/audio_aaudio.c");
+    println!("cargo:rerun-if-changed=csrc/android_jni.h");
+    println!("cargo:rerun-if-changed=csrc/android_jni.c");
     println!("cargo:rerun-if-changed=csrc/macos_native.h");
     println!("cargo:rerun-if-changed=csrc/macos_native.m");
     println!("cargo:rerun-if-changed=csrc/macos_gamepad.h");
@@ -67,6 +72,36 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreAudio");
         println!("cargo:rustc-link-lib=framework=GameController");
         println!("cargo:rustc-link-lib=framework=CoreHaptics");
+        return;
+    }
+
+    if target_os == "android" {
+        // Pure Meta Quest / Android NDK native stack: ZERO FFmpeg & ZERO SDL2 dependencies!
+        // Uses direct AMediaCodec (KEY_LOW_LATENCY=1 -> AImageReader -> AHardwareBuffer),
+        // direct Vulkan zero-copy (VK_ANDROID_external_memory_android_hardware_buffer),
+        // direct AAudio low-latency RT callback, and thin JNI bridge to XStreamActivity.kt.
+        let mut android_cc = cc::Build::new();
+        android_cc
+            .file("csrc/video_decode_android.c")
+            .file("csrc/audio_aaudio.c")
+            .file("csrc/android_jni.c")
+            .include("csrc")
+            .flag_if_supported("-Wall")
+            .flag_if_supported("-Wextra")
+            .flag_if_supported("-Wno-unused-parameter");
+        android_cc.compile("xstream_android_native");
+
+        println!("cargo:rerun-if-env-changed=XB_ANDROID_OPUS_LIB_DIR");
+        if let Ok(opus_dir) = env::var("XB_ANDROID_OPUS_LIB_DIR") {
+            println!("cargo:rustc-link-search=native={opus_dir}");
+        }
+        println!("cargo:rustc-link-lib=static=opus");
+        println!("cargo:rustc-link-lib=android");
+        println!("cargo:rustc-link-lib=log");
+        println!("cargo:rustc-link-lib=aaudio");
+        println!("cargo:rustc-link-lib=mediandk");
+        println!("cargo:rustc-link-lib=vulkan");
+        println!("cargo:rustc-link-lib=m");
         return;
     }
 

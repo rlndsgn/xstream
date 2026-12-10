@@ -7,11 +7,15 @@
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "android")]
+pub mod android;
 
 #[cfg(target_os = "linux")]
 pub use linux as os;
 #[cfg(target_os = "macos")]
 pub use macos as os;
+#[cfg(target_os = "android")]
+pub use android as os;
 
 /// Role of a latency-critical worker thread for OS scheduler tuning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,18 +28,18 @@ pub enum ThreadRole {
 
 /// Applies OS-native real-time / interactive scheduling hints to the current thread.
 pub fn promote_realtime_thread(role: ThreadRole) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
     os::promote_realtime_thread(role);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
     let _ = role;
 }
 
 /// Applies OS-native Wi-Fi WMM / DSCP / traffic-class priority tuning to a bound UDP socket.
 #[cfg(unix)]
 pub fn tune_udp_socket(raw_fd: std::os::unix::io::RawFd) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
     os::tune_udp_socket(raw_fd);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
     let _ = raw_fd;
 }
 

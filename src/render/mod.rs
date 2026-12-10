@@ -3,9 +3,11 @@ pub mod gui_prompt;
 pub mod hud;
 #[cfg(target_os = "macos")]
 pub mod metal_macos;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub mod sdl_presenter;
 pub mod spirv;
+#[cfg(target_os = "android")]
+pub mod vulkan_android;
 #[cfg(target_os = "linux")]
 pub mod vulkan_linux;
 

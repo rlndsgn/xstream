@@ -18,17 +18,31 @@ use crate::render::hud::{
 };
 #[cfg(target_os = "macos")]
 use crate::input::macos_gc::{
-    KEY_1, KEY_2, KEY_3, KEY_BACKSPACE, KEY_DOWN, KEY_ESCAPE, KEY_F1, KEY_LEFT, KEY_RETURN,
-    KEY_RIGHT, KEY_S, KEY_SPACE, KEY_UP, KEY_W,
+    self as native_keys, KEY_1, KEY_2, KEY_3, KEY_BACKSPACE, KEY_DOWN, KEY_ESCAPE, KEY_F1,
+    KEY_LEFT, KEY_RETURN, KEY_RIGHT, KEY_S, KEY_SPACE, KEY_UP, KEY_W,
+};
+#[cfg(target_os = "android")]
+use crate::input::android_input::{
+    self as native_keys, KEY_1, KEY_2, KEY_3, KEY_BACKSPACE, KEY_DOWN, KEY_ESCAPE, KEY_F1,
+    KEY_LEFT, KEY_RETURN, KEY_RIGHT, KEY_S, KEY_SPACE, KEY_UP, KEY_W,
 };
 #[cfg(target_os = "macos")]
 use crate::render::metal_macos::{
-    KEYMOD_CMD, KEYMOD_CTRL, MetalMacosPresenter, RawMacosWinEvent, WIN_EVENT_CLOSE,
-    WIN_EVENT_FOCUS_GAINED, WIN_EVENT_FOCUS_LOST, WIN_EVENT_KEY_DOWN, WIN_EVENT_MINIMIZED,
-    WIN_EVENT_MOUSE_DOWN, WIN_EVENT_MOUSE_MOVE, WIN_EVENT_QUIT, WIN_EVENT_RESIZED,
-    WIN_EVENT_SCROLL, wake_macos_window,
+    KEYMOD_CMD, KEYMOD_CTRL, MetalMacosPresenter as NativePresenter,
+    RawMacosWinEvent as RawNativeWinEvent, WIN_EVENT_CLOSE, WIN_EVENT_FOCUS_GAINED,
+    WIN_EVENT_FOCUS_LOST, WIN_EVENT_KEY_DOWN, WIN_EVENT_MINIMIZED, WIN_EVENT_MOUSE_DOWN,
+    WIN_EVENT_MOUSE_MOVE, WIN_EVENT_QUIT, WIN_EVENT_RESIZED, WIN_EVENT_SCROLL,
+    wake_macos_window as wake_native_window,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "android")]
+use crate::render::vulkan_android::{
+    KEYMOD_CMD, KEYMOD_CTRL, RawAndroidWinEvent as RawNativeWinEvent,
+    VulkanAndroidPresenter as NativePresenter, WIN_EVENT_CLOSE, WIN_EVENT_FOCUS_GAINED,
+    WIN_EVENT_FOCUS_LOST, WIN_EVENT_KEY_DOWN, WIN_EVENT_MINIMIZED, WIN_EVENT_MOUSE_DOWN,
+    WIN_EVENT_MOUSE_MOVE, WIN_EVENT_QUIT, WIN_EVENT_RESIZED, WIN_EVENT_SCROLL,
+    wake_android_window as wake_native_window,
+};
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use crate::render::sdl_presenter::{SdlPresenter, SdlTextureCache};
 #[cfg(target_os = "linux")]
 use crate::render::vulkan_linux::{VulkanLinuxPresenter, VulkanPresentTimings};
@@ -47,11 +61,11 @@ use crate::xcloud::{CloudCatalog, CloudGame, XCloudCatalogClient};
 use crate::xhome::wake::wake_console;
 use crate::xhome::{RemoteConsole, XHomeClient};
 use anyhow::{Result, anyhow};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::controller::Button as SdlButton;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::event::Event;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::keyboard::Keycode;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -65,22 +79,22 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 /// Zero-sized custom SDL2 event pushed when the background WebRTC session terminates.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 struct SessionEndedWake;
 /// Zero-sized custom SDL2 event pushed when OS suspend/resume (`systemd-logind`) fires.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 struct PowerEventWake;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 type PlatformEventPump = sdl2::EventPump;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 struct PlatformEventPump {
     session_ended: Arc<AtomicBool>,
-    scratch: Vec<RawMacosWinEvent>,
+    scratch: Vec<RawNativeWinEvent>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 struct SdlTextureCache<'a>(std::marker::PhantomData<&'a ()>);
 
 /// Metadata needed to refresh tokens, optionally wake the Xbox, and reconnect cleanly after
@@ -124,23 +138,23 @@ pub struct PlayOptions {
 }
 
 enum DesktopPresenter {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     Sdl(SdlPresenter),
-    #[cfg(target_os = "macos")]
-    Metal(MetalMacosPresenter),
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    Native(NativePresenter),
 }
 
 impl DesktopPresenter {
     fn backend_label(&self) -> &str {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(p) => p.backend_label(),
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => p.backend_label(),
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => p.backend_label(),
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn sdl_texture_creator(
         &self,
     ) -> Option<sdl2::render::TextureCreator<sdl2::video::WindowContext>> {
@@ -151,39 +165,39 @@ impl DesktopPresenter {
 
     fn set_window_title(&mut self, title: &str) {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(p) => p.set_window_title(title),
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => p.set_window_title(title),
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => p.set_window_title(title),
         }
     }
 
     fn toggle_fullscreen(&mut self) -> Result<bool> {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(p) => p.toggle_fullscreen(),
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => p.toggle_fullscreen(),
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => p.toggle_fullscreen(),
         }
     }
 
     fn set_cursor_auto_hide(&mut self, enabled: bool) {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(_) => {
                 let _ = enabled;
             }
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => p.set_cursor_auto_hide(enabled),
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => p.set_cursor_auto_hide(enabled),
         }
     }
 
     fn drawable_size(&self) -> (u32, u32) {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(p) => p.output_size(),
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => p.drawable_size(),
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => p.drawable_size(),
         }
     }
 
@@ -195,15 +209,15 @@ impl DesktopPresenter {
         h: u32,
     ) -> Result<()> {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(p) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     p.present_rgba(cache, rgba, w, h)?;
                 }
                 Ok(())
             }
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => {
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => {
                 let _ = sdl_cache;
                 p.present_rgba(rgba, w, h)
             }
@@ -212,14 +226,14 @@ impl DesktopPresenter {
 
     fn release_boot_texture(&mut self, sdl_cache: &mut Option<SdlTextureCache<'_>>) {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(_) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     cache.release_boot_texture();
                 }
             }
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => {
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => {
                 let _ = sdl_cache;
                 p.release_boot_texture();
             }
@@ -232,15 +246,15 @@ impl DesktopPresenter {
         rgba: &[u8],
     ) -> Result<()> {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(p) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     p.present_boot_screen(cache, rgba)?;
                 }
                 Ok(())
             }
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => {
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => {
                 let _ = sdl_cache;
                 p.present_boot_screen(rgba)
             }
@@ -254,7 +268,7 @@ impl DesktopPresenter {
         hud_overlay: Option<(&[u8], bool)>,
     ) -> Result<u64> {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(p) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     p.present_frame(cache, frame, hud_overlay)?;
@@ -263,8 +277,8 @@ impl DesktopPresenter {
                     Ok(0)
                 }
             }
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => {
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => {
                 let _ = sdl_cache;
                 p.present_frame(frame, hud_overlay)?;
                 Ok(p.last_present_us)
@@ -278,15 +292,15 @@ impl DesktopPresenter {
         hud_overlay: Option<(&[u8], bool)>,
     ) -> Result<()> {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             Self::Sdl(p) => {
                 if let Some(cache) = sdl_cache.as_mut() {
                     p.present_cached_hud(cache, hud_overlay)?;
                 }
                 Ok(())
             }
-            #[cfg(target_os = "macos")]
-            Self::Metal(p) => {
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            Self::Native(p) => {
                 let _ = sdl_cache;
                 p.present_cached_hud(hud_overlay)
             }
@@ -364,7 +378,7 @@ struct DecodeTelemetry {
 /// 4. Audio Decode Thread: `libopus` 48kHz stereo f32 -> lock-free `rtrb` SPSC ring buffer
 /// 5. Audio Output RT Thread: PipeWire RT (Linux) / CoreAudio via SDL2 (macOS)
 pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Result<()> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     let (
         sdl,
         video_subsys,
@@ -410,8 +424,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         (sdl, video_subsys, event_subsys, controller_subsys, power_monitor)
     };
 
-    #[cfg(target_os = "macos")]
-    let power_monitor = PowerMonitor::start(wake_macos_window);
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    let power_monitor = PowerMonitor::start(wake_native_window);
 
     let mut suspend_clock = SuspendClockDetector::new();
 
@@ -432,7 +446,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
     // 2. Open audio subsystem once; AudioEngine itself is started per-connection so audio is
     //    torn down cleanly before OS sleep and reopened fresh on wake.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     let audio_subsys = if opts.enable_audio {
         Some(
             sdl.audio()
@@ -441,7 +455,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     } else {
         None
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     let mut initial_audio_engine = audio_subsys
         .as_ref()
         .and_then(|subsys| match AudioEngine::start(subsys, opts.audio_gain) {
@@ -452,12 +466,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             }
         });
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     let mut initial_audio_engine = if opts.enable_audio {
         match AudioEngine::start(opts.audio_gain) {
             Ok(engine) => Some(engine),
             Err(e) => {
-                warn!("CoreAudio initialization failed ({e}); continuing with video only");
+                warn!("Native RT audio initialization failed ({e}); continuing with video only");
                 None
             }
         }
@@ -514,22 +528,22 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         None
     };
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     let mut sdl_presenter = {
         let _ = decode_backend;
-        Some(DesktopPresenter::Metal(MetalMacosPresenter::new(&render_cfg)?))
+        Some(DesktopPresenter::Native(NativePresenter::new(&render_cfg)?))
     };
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
     let mut sdl_presenter = Some(DesktopPresenter::Sdl(SdlPresenter::new(
         &video_subsys,
         &render_cfg,
     )?));
 
     // 4. Initialize physical gamepad + rumble + keyboard input manager
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     let mut input_mgr = InputManager::new(controller_subsys, opts.deadzone, opts.rumble_gain);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     let mut input_mgr = InputManager::new(opts.deadzone, opts.rumble_gain);
 
     let presenter_label: String = {
@@ -572,26 +586,26 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         .unwrap_or_else(|| "None detected yet (hot-plug ready; Keyboard active)".into());
 
     // 5. Persistent UI / Presenter / Boot Console state shared across startup & sleep/wake
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     let sdl_tex_creator = sdl_presenter
         .as_ref()
         .and_then(DesktopPresenter::sdl_texture_creator);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     let mut sdl_tex_cache = sdl_tex_creator.as_ref().map(SdlTextureCache::new);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     let mut sdl_tex_cache: Option<SdlTextureCache<'_>> = None;
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     let mut event_pump = sdl
         .event_pump()
         .map_err(|e| anyhow!("SDL2 event_pump failed: {e}"))?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     let mut event_pump = PlatformEventPump {
         session_ended: Arc::new(AtomicBool::new(false)),
         scratch: Vec::with_capacity(64),
     };
-    #[cfg(target_os = "macos")]
-    input_mgr.set_wake_callback(Some(wake_macos_window));
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    input_mgr.set_wake_callback(Some(wake_native_window));
 
     // Start focus-aware macOS AWDL (`awdl0`) Wi-Fi hitch suppressor + App Nap / display-sleep
     // guard (both are zero-overhead no-ops on Linux/SteamOS). Automatically release on window
@@ -709,7 +723,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 drop(focus_guards);
                 drop(power_monitor);
                 drop(sdl_tex_cache);
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", target_os = "android")))]
                 drop(sdl_tex_creator);
                 drop(sdl_presenter);
                 #[cfg(target_os = "linux")]
@@ -732,9 +746,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
     // Re-check connected controllers after startup auth (Steam Input often spawns its virtual
     // gamepad ~0.5-1s after launch) so the flight log header reflects every active controller.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     input_mgr.attach_all_available();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     {
         let _ = input_mgr.poll_gamepad();
     }
@@ -792,9 +806,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     let final_net_res: Result<()>;
 
     'session_outer: loop {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         input_mgr.attach_all_available();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         {
             let _ = input_mgr.poll_gamepad();
         }
@@ -812,7 +826,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             None => VideoDecoder::new(opts.drm_render_node.as_deref(), opts.allow_sw_decode)?,
         };
         decoder.set_async_vaapi_sync(use_async_vaapi_sync);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let mut audio_engine = match initial_audio_engine.take() {
             Some(eng) => Some(eng),
             None => audio_subsys
@@ -825,14 +839,14 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     }
                 }),
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         let mut audio_engine = match initial_audio_engine.take() {
             Some(eng) => Some(eng),
             None => if opts.enable_audio {
                 match AudioEngine::start(opts.audio_gain) {
                     Ok(engine) => Some(engine),
                     Err(e) => {
-                        warn!("CoreAudio reopen after wake failed ({e}); continuing with video only");
+                        warn!("Native audio reopen after wake failed ({e}); continuing with video only");
                         None
                     }
                 }
@@ -973,18 +987,17 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             })?;
 
         // Spawn Thread 2: WebRTC / str0m Network Thread (returns Runtime on exit so wake can reuse it!)
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let ended_wake = event_subsys.event_sender();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         let ended_flag = {
             event_pump.session_ended.store(false, Ordering::Release);
             Arc::clone(&event_pump.session_ended)
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         {
-            // Wake the FrameMailbox condvar immediately (<0.02 ms!) whenever Apple GameController
-            // receives a button/stick/trigger event — without posting redundant AppKit NSEvents
-            // on every analog stick micro-tick!
+            // Wake the FrameMailbox condvar immediately (<0.02 ms!) whenever native gamepad
+            // receives a button/stick/trigger event.
             let gp_mailbox = Arc::clone(&mailbox);
             input_mgr.set_wake_callback(Some(move || {
                 gp_mailbox.notify_wake();
@@ -1000,12 +1013,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             status_tx: Some(status_tx),
             end_kind: Some(Arc::clone(&end_kind)),
             on_session_ended: Some(Box::new(move || {
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", target_os = "android")))]
                 let _ = ended_wake.push_custom_event(SessionEndedWake);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "android"))]
                 {
                     ended_flag.store(true, Ordering::Release);
-                    wake_macos_window();
+                    wake_native_window();
                 }
                 ended_mailbox.notify_wake();
             })),
@@ -1076,9 +1089,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut prev_log_trim: u64 = 0;
         let mut prev_log_ice = String::new();
         let mut logged_sock_buf = false;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let mut last_mouse_activity = Instant::now();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let mut cursor_hidden = false;
         suspend_clock.reset();
 
@@ -1094,7 +1107,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             mailbox.wait_for_frame_or_wake(wait_cap, &mut mailbox_wake_gen);
 
             let iter_start = Instant::now();
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             {
                 // Coalesce all simultaneous controller axis/button events within one SDL poll batch
                 // into a single 38-byte binary Xbox packet (cuts half-duplex Wi-Fi TX packets by ~65%!).
@@ -1233,7 +1246,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     let _ = cmd_tx.send(InputCommand::SetGamepadState(frame));
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "android"))]
             {
                 if event_pump.session_ended.swap(false, Ordering::Acquire)
                     && exit_reason.is_none()
@@ -1243,8 +1256,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
                 let mut latest_changed_frame: Option<GamepadInputFrame> = None;
                 let mut qm_nav = MenuNav::default();
-                if let Some(DesktopPresenter::Metal(ref mut metal)) = sdl_presenter {
-                    metal.poll_events(&mut event_pump.scratch);
+                if let Some(DesktopPresenter::Native(ref mut native)) = sdl_presenter {
+                    native.poll_events(&mut event_pump.scratch);
                 }
                 for ev in event_pump.scratch.iter() {
                     update_macos_focus_from_event(ev, &mut focus_guards);
@@ -1253,7 +1266,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         if matches!(ev.kind, WIN_EVENT_QUIT | WIN_EVENT_CLOSE)
                             || (ev.kind == WIN_EVENT_KEY_DOWN
                                 && cmd_or_ctrl
-                                && ev.key == crate::input::macos_gc::KEY_Q)
+                                && ev.key == native_keys::KEY_Q)
                         {
                             exit_reason = Some(SessionLoopExit::UserQuit);
                         } else if ev.kind == WIN_EVENT_KEY_DOWN {
@@ -2045,12 +2058,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         } else {
             drop(audio_engine.take());
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         if cursor_hidden {
             sdl.mouse().show_cursor(true);
         }
-        #[cfg(target_os = "macos")]
-        input_mgr.set_wake_callback(Some(wake_macos_window));
+        #[cfg(any(target_os = "macos", target_os = "android"))]
+        input_mgr.set_wake_callback(Some(wake_native_window));
 
         let mut reconnect_title = "WAKE RECONNECT";
         let mut reconnect_banner = "System resumed from sleep".to_string();
@@ -2525,7 +2538,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     drop(focus_guards);
     drop(power_monitor);
     drop(sdl_tex_cache);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     drop(sdl_tex_creator);
     drop(sdl_presenter);
     #[cfg(target_os = "linux")]
@@ -2563,7 +2576,7 @@ fn current_presenter_drawable_size(
         .unwrap_or((CLOUD_UI_W, CLOUD_UI_H))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 fn macos_norm_to_cloud_px(
     raw_nx: u32,
     raw_ny: u32,
@@ -2577,7 +2590,7 @@ fn macos_norm_to_cloud_px(
     map_window_px_to_cloud_px(px, py, win_w, win_h, ui_w, ui_h)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn window_px_to_cloud_px(
     px: i32,
     py: i32,
@@ -2631,6 +2644,8 @@ fn present_ui_rgba(
 fn short_render_label(label: &str) -> &str {
     if label.contains("VK DMA-BUF") {
         "VK DMA-BUF"
+    } else if label.contains("Vulkan 0-COPY") {
+        "VK 0-COPY"
     } else if label.contains("Metal ZERO-COPY") {
         "Metal 0-COPY"
     } else if label.contains("Metal") {
@@ -2654,7 +2669,7 @@ impl FocusGuards {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn update_window_focus_from_event(ev: &Event, focus_guards: &mut FocusGuards) {
     if let Event::Window { win_event, .. } = ev {
         match win_event {
@@ -2667,8 +2682,8 @@ fn update_window_focus_from_event(ev: &Event, focus_guards: &mut FocusGuards) {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn update_macos_focus_from_event(ev: &RawMacosWinEvent, focus_guards: &mut FocusGuards) {
+#[cfg(any(target_os = "macos", target_os = "android"))]
+fn update_macos_focus_from_event(ev: &RawNativeWinEvent, focus_guards: &mut FocusGuards) {
     match ev.kind {
         WIN_EVENT_FOCUS_GAINED => focus_guards.set_focused(true),
         WIN_EVENT_FOCUS_LOST | WIN_EVENT_MINIMIZED => focus_guards.set_focused(false),
@@ -2743,7 +2758,7 @@ fn handle_quick_menu_nav(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 #[allow(clippy::too_many_arguments)]
 fn apply_app_action(
     action: AppAction,
@@ -2799,7 +2814,7 @@ fn wait_retry_or_exit(
     sdl_presenter: &mut Option<DesktopPresenter>,
 ) -> bool {
     loop {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
             let _ = sdl_presenter;
             if let Some(ev) = event_pump.wait_event_timeout(120) {
@@ -2844,10 +2859,10 @@ fn wait_retry_or_exit(
                 }
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         {
-            if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
-                metal.wait_events(120, &mut event_pump.scratch);
+            if let Some(DesktopPresenter::Native(native)) = sdl_presenter {
+                native.wait_events(120, &mut event_pump.scratch);
             } else {
                 thread::sleep(Duration::from_millis(50));
                 event_pump.scratch.clear();
@@ -3454,7 +3469,7 @@ fn run_bios_boot_selector(
         let mut nav = MenuNav::default();
         let mut quick_pick: Option<usize> = None;
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
             if let Some(ev) = event_pump.wait_event_timeout(40) {
                 for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
@@ -3538,10 +3553,10 @@ fn run_bios_boot_selector(
             nav.confirm |= pad_nav.confirm;
             nav.back |= pad_nav.back;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         {
-            if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
-                metal.wait_events(40, &mut event_pump.scratch);
+            if let Some(DesktopPresenter::Native(native)) = sdl_presenter {
+                native.wait_events(40, &mut event_pump.scratch);
             } else {
                 thread::sleep(Duration::from_millis(20));
                 event_pump.scratch.clear();
@@ -3552,7 +3567,7 @@ fn run_bios_boot_selector(
                 if matches!(ev.kind, WIN_EVENT_QUIT | WIN_EVENT_CLOSE)
                     || (ev.kind == WIN_EVENT_KEY_DOWN
                         && cmd_or_ctrl
-                        && ev.key == crate::input::macos_gc::KEY_Q)
+                        && ev.key == native_keys::KEY_Q)
                 {
                     return BiosSelectorChoice::Quit;
                 }
@@ -3672,8 +3687,8 @@ fn run_cloud_ui_screen(
                     client.fetch_catalog(&creds_bg, &locale_bg).await
                 });
                 let _ = done_tx.send((rt, res));
-                #[cfg(target_os = "macos")]
-                wake_macos_window();
+                #[cfg(any(target_os = "macos", target_os = "android"))]
+                wake_native_window();
             });
         let Ok(jh) = jh else {
             let fallback_rt = tokio::runtime::Builder::new_current_thread()
@@ -3793,9 +3808,9 @@ fn run_cloud_ui_screen(
         pres.set_cursor_auto_hide(false);
     }
 
-    #[cfg(target_os = "macos")]
-    let wake_fn: Option<fn()> = Some(wake_macos_window);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    let wake_fn: Option<fn()> = Some(wake_native_window);
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     let wake_fn: Option<fn()> = None;
 
     let controller_family = ControllerFamily::from_name(
@@ -3848,7 +3863,7 @@ fn run_cloud_ui_screen(
         let mut nav = MenuNav::default();
         let mut action = CloudUiAction::None;
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
             if let Some(ev) = event_pump.wait_event_timeout(wait_ms) {
                 for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
@@ -3989,10 +4004,10 @@ fn run_cloud_ui_screen(
             nav.lb |= pad_nav.lb;
             nav.rb |= pad_nav.rb;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         {
-            if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
-                metal.wait_events_with_live_resize(wait_ms, &mut event_pump.scratch, |dw, dh, present| {
+            if let Some(DesktopPresenter::Native(native)) = sdl_presenter {
+                native.wait_events_with_live_resize(wait_ms, &mut event_pump.scratch, |dw, dh, present| {
                     if ui.resize(dw, dh) {
                         ui.render();
                         present(&ui.rgba, ui.width(), ui.height());
@@ -4039,11 +4054,11 @@ fn run_cloud_ui_screen(
                         ui.handle_scroll(ev.key);
                     }
                     WIN_EVENT_KEY_DOWN => {
-                        if cmd_or_ctrl && ev.key == crate::input::macos_gc::KEY_Q {
+                        if cmd_or_ctrl && ev.key == native_keys::KEY_Q {
                             return (rt, CloudScreenOutcome::QuitApp);
                         }
-                        if (cmd_or_ctrl && ev.key == crate::input::macos_gc::KEY_F)
-                            || ev.key == crate::input::macos_gc::KEY_F11
+                        if (cmd_or_ctrl && ev.key == native_keys::KEY_F)
+                            || ev.key == native_keys::KEY_F11
                         {
                             if let Some(pres) = sdl_presenter.as_mut() {
                                 let _ = pres.toggle_fullscreen();
@@ -4064,7 +4079,7 @@ fn run_cloud_ui_screen(
                                     nav.back = true;
                                 }
                             }
-                            crate::input::macos_gc::KEY_TAB if ev.repeat == 0 => nav.rb = true,
+                            native_keys::KEY_TAB if ev.repeat == 0 => nav.rb = true,
                             _ if typing && ev.char_code >= 32 && ev.char_code <= 126 => {
                                 if let Some(ch) = char::from_u32(ev.char_code) {
                                     ui.handle_text_char(ch);
@@ -4072,11 +4087,11 @@ fn run_cloud_ui_screen(
                             }
                             KEY_W if !typing => nav.up = true,
                             KEY_S if !typing => nav.down = true,
-                            crate::input::macos_gc::KEY_A if !typing => nav.left = true,
-                            crate::input::macos_gc::KEY_D if !typing => nav.right = true,
+                            native_keys::KEY_A if !typing => nav.left = true,
+                            native_keys::KEY_D if !typing => nav.right = true,
                             KEY_SPACE if !typing && ev.repeat == 0 => nav.confirm = true,
-                            crate::input::macos_gc::KEY_X if !typing && ev.repeat == 0 => nav.x = true,
-                            crate::input::macos_gc::KEY_Y if !typing && ev.repeat == 0 => nav.y = true,
+                            native_keys::KEY_X if !typing && ev.repeat == 0 => nav.x = true,
+                            native_keys::KEY_Y if !typing && ev.repeat == 0 => nav.y = true,
                             _ => {}
                         }
                     }
@@ -4125,7 +4140,11 @@ fn run_cloud_ui_screen(
                         .spawn();
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "android")]
+            {
+                crate::input::android_input::set_virtual_keyboard_visible(open_osk);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 let _ = open_osk;
             }
@@ -4499,7 +4518,7 @@ fn wait_for_wake(
 ) -> bool {
     suspend_clock.reset();
     loop {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
             if let Some(ev) = event_pump.wait_event_timeout(200) {
                 for e in std::iter::once(ev).chain(event_pump.poll_iter()) {
@@ -4543,10 +4562,10 @@ fn wait_for_wake(
                 }
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         {
-            if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
-                metal.wait_events(200, &mut event_pump.scratch);
+            if let Some(DesktopPresenter::Native(native)) = sdl_presenter {
+                native.wait_events(200, &mut event_pump.scratch);
             } else {
                 thread::sleep(Duration::from_millis(100));
                 event_pump.scratch.clear();
@@ -4875,7 +4894,7 @@ fn pump_banner_events(
     #[cfg(target_os = "linux")] vulkan_presenter: &mut Option<VulkanLinuxPresenter>,
     sdl_presenter: &mut Option<DesktopPresenter>,
 ) -> bool {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     {
         let _ = sdl_presenter;
         if let Some(ev) = event_pump.wait_event_timeout(timeout_ms) {
@@ -4912,10 +4931,10 @@ fn pump_banner_events(
             }
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     {
-        if let Some(DesktopPresenter::Metal(metal)) = sdl_presenter {
-            metal.wait_events(timeout_ms, &mut event_pump.scratch);
+        if let Some(DesktopPresenter::Native(native)) = sdl_presenter {
+            native.wait_events(timeout_ms, &mut event_pump.scratch);
         } else {
             thread::sleep(Duration::from_millis(u64::from(timeout_ms).min(50)));
             event_pump.scratch.clear();
@@ -4982,7 +5001,7 @@ async fn try_resolve_after_wake(
     Ok((xhome, chosen.server_id, chosen.device_name))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 #[allow(clippy::too_many_arguments)]
 fn process_event(
     ev: &Event,

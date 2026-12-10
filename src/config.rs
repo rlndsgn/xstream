@@ -4,6 +4,35 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static ANDROID_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static ANDROID_APK_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Registers Android's app-private `filesDir` (and optional APK path for install fingerprinting)
+/// before any config, token, or cover-art cache path is resolved.
+pub fn set_android_paths(data_dir: PathBuf, apk_path: Option<PathBuf>) {
+    let _ = ANDROID_DATA_DIR.set(data_dir);
+    if let Some(apk) = apk_path {
+        let _ = ANDROID_APK_PATH.set(apk);
+    }
+}
+
+fn platform_config_base() -> Result<PathBuf> {
+    if let Some(dir) = ANDROID_DATA_DIR.get() {
+        return Ok(dir.clone());
+    }
+    dirs::config_dir().context("Could not determine OS config directory")
+}
+
+fn platform_cache_base() -> Result<PathBuf> {
+    if let Some(dir) = ANDROID_DATA_DIR.get() {
+        return Ok(dir.join("cache"));
+    }
+    dirs::cache_dir()
+        .or_else(dirs::config_dir)
+        .context("Could not determine OS cache directory")
+}
 
 /// Persistent user preferences stored in `~/.config/xstream/config.json` so launching
 /// `xstream` (or the Steam Deck AppImage) with zero CLI arguments uses your preferred setup.
@@ -43,7 +72,7 @@ impl Default for AppConfig {
             wake_ip: None,
             locale: "en-US".to_string(),
             present_mode: "mailbox".to_string(),
-            fullscreen: cfg!(target_os = "linux"),
+            fullscreen: cfg!(any(target_os = "linux", target_os = "android")),
             show_hud: false,
             enable_audio: true,
             // Boost Xbox Remote Play broadcast-level audio (~+4.9 dB with soft-knee limiter) on Steam Deck
@@ -183,39 +212,35 @@ fn select_region_from<'a>(
 }
 
 /// Returns the default token file path (`~/.config/xstream/tokens.json` on Linux/SteamOS,
-/// or platform config dir on macOS).
+/// platform config dir on macOS, or app-private `filesDir` on Android/Quest).
 pub fn default_token_path() -> Result<PathBuf> {
-    let base = dirs::config_dir().context("Could not determine OS config directory")?;
+    let base = platform_config_base()?;
     Ok(base.join("xstream").join("tokens.json"))
 }
 
 /// Returns the default user preferences file (`~/.config/xstream/config.json`).
 pub fn default_config_path() -> Result<PathBuf> {
-    let base = dirs::config_dir().context("Could not determine OS config directory")?;
+    let base = platform_config_base()?;
     Ok(base.join("xstream").join("config.json"))
 }
 
 /// Returns the path where the automatic post-session diagnostic report is saved.
 pub fn default_report_path() -> Result<PathBuf> {
-    let base = dirs::config_dir().context("Could not determine OS config directory")?;
+    let base = platform_config_base()?;
     Ok(base.join("xstream").join("last_session_report.txt"))
 }
 
 /// Returns the OS cache directory for downloaded xCloud cover-art images.
 pub fn default_art_cache_dir() -> Result<PathBuf> {
-    let base = dirs::cache_dir()
-        .or_else(dirs::config_dir)
-        .context("Could not determine OS cache directory")?;
+    let base = platform_cache_base()?;
     Ok(base.join("xstream").join("art"))
 }
 
 /// Returns the cache path for the install-fingerprinted "Always Remote" boot stamp.
-/// Stored outside `config.json` and keyed to the installed app bundle/AppImage identity so
+/// Stored outside `config.json` and keyed to the installed app bundle/AppImage/APK identity so
 /// deleting and redownloading/reinstalling the app automatically asks the user again.
 pub fn default_boot_stamp_path() -> Result<PathBuf> {
-    let base = dirs::cache_dir()
-        .or_else(dirs::config_dir)
-        .context("Could not determine OS cache directory")?;
+    let base = platform_cache_base()?;
     Ok(base.join("xstream").join("install_boot_stamp.json"))
 }
 
@@ -314,6 +339,11 @@ fn path_fingerprint(path: &Path) -> Option<String> {
 }
 
 pub fn current_install_fingerprint() -> Option<String> {
+    if let Some(apk) = ANDROID_APK_PATH.get()
+        && let Some(meta_sig) = path_fingerprint(apk)
+    {
+        return Some(format!("apk:{}:{meta_sig}", apk.display()));
+    }
     let appimage = std::env::var_os("APPIMAGE");
     let exe = std::env::current_exe().ok();
     compute_install_fingerprint_for(appimage.as_deref(), exe.as_deref())
@@ -407,6 +437,9 @@ pub fn resolve_session_log_path(
 
 /// Returns the default flight-recorder log path for the current process.
 pub fn default_session_log_path() -> PathBuf {
+    if let Some(dir) = ANDROID_DATA_DIR.get() {
+        return dir.join("xstream").join("xstream_session_latest.log");
+    }
     let appimage = std::env::var_os("APPIMAGE");
     let exe = std::env::current_exe().ok();
     resolve_session_log_path(appimage.as_deref(), exe.as_deref())

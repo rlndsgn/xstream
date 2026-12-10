@@ -3,21 +3,26 @@ pub mod macos_gc;
 #[cfg(target_os = "macos")]
 pub use macos_gc::InputManager;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "android")]
+pub mod android_input;
+#[cfg(target_os = "android")]
+pub use android_input::InputManager;
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use crate::protocol::input::{GamepadInputFrame, VibrationReport};
 use crate::protocol::input::GamepadButtons;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::GameControllerSubsystem;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::controller::{Axis, Button, GameController};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::event::Event;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::keyboard::{Keycode, Mod};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use tracing::{debug, info};
 
 /// Hold duration for `View + Menu` chord before opening the Quick Stream Menu instead of toggling HUD.
@@ -170,7 +175,7 @@ struct PadRawState {
     rt: f32,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 struct ControllerSlot {
     controller: GameController,
     name: String,
@@ -184,7 +189,7 @@ struct ControllerSlot {
 /// and a secondary virtual gamepad (`Steam Virtual Gamepad` / `Microsoft X-Box 360 pad`) shortly
 /// after launch. Opening every available controller and merging their inputs guarantees controller
 /// input never goes dead when Steam Input swaps or hot-plugs virtual devices.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub struct InputManager {
     subsystem: GameControllerSubsystem,
     controllers: HashMap<u32, ControllerSlot>,
@@ -202,7 +207,7 @@ pub struct InputManager {
     pending_log_events: Vec<String>,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 impl InputManager {
     pub fn new(subsystem: GameControllerSubsystem, deadzone: f32, rumble_gain: f32) -> Self {
         let mut mgr = Self {
@@ -722,7 +727,7 @@ fn merge_pad_states(
     (buttons, lx, ly, rx, ry, lt, rt)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn map_sdl_button(btn: Button) -> Option<GamepadButtons> {
     match btn {
         Button::A => Some(GamepadButtons::A),
@@ -744,7 +749,7 @@ fn map_sdl_button(btn: Button) -> Option<GamepadButtons> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn normalize_sdl_stick(raw: i16) -> f32 {
     if raw >= 0 {
         f32::from(raw) / 32767.0
@@ -753,7 +758,7 @@ fn normalize_sdl_stick(raw: i16) -> f32 {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn normalize_sdl_trigger(raw: i16) -> f32 {
     (f32::from(raw.max(0)) / 32767.0).clamp(0.0, 1.0)
 }
@@ -810,7 +815,7 @@ mod tests {
         assert_eq!(shape_rumble_motor(1.0, 2.2), 65_535);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     #[test]
     fn maps_all_15_xbox_buttons_from_sdl2() {
         let all = [
