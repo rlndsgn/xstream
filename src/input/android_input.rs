@@ -250,6 +250,21 @@ pub extern "C" fn xb_android_rust_on_surface_changed(w: u32, h: u32, destroyed: 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn xb_android_rust_on_xr_mode_changed(_in_xr: i32) {
+    let h_ref = hub();
+    let cb = if let Ok(mut g) = h_ref.state.lock() {
+        g.wake_seq = g.wake_seq.wrapping_add(1);
+        g.wake_cb.clone()
+    } else {
+        None
+    };
+    h_ref.cvar.notify_all();
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn xb_android_rust_on_lifecycle(going_to_sleep: i32) {
     let sleeping = going_to_sleep != 0;
     crate::power::notify_android_lifecycle(sleeping);

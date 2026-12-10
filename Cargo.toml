@@ -39,6 +39,10 @@ sdl2 = { version = "0.37", features = ["use-pkgconfig"] }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 ash = "0.38"
 
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-context = "0.1"
+openxr = "0.19"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-lite = { version = "2", default-features = false }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

@@ -487,6 +487,7 @@ pub struct HudSnapshot {
     pub audio_trims: u64,
     pub power_watts: Option<f64>,
     pub power_charging: bool,
+    pub quest_status: Option<String>,
 }
 
 impl HudSnapshot {
@@ -678,7 +679,12 @@ impl HudCanvas {
             snap.audio_trims
         );
 
-        let line6 = format!("REN {}", truncate(&snap.render_backend, 44));
+        let line6 = if let Some(ref q) = snap.quest_status {
+            truncate(q, 48)
+        } else {
+            format!("REN {}", truncate(&snap.render_backend, 44))
+        };
+        let line6_color = if snap.quest_status.is_some() { CYAN } else { MUTED };
 
         let x = 10u32;
         self.draw_text(x, 8, &line0, WHITE);
@@ -687,7 +693,7 @@ impl HudCanvas {
         self.draw_text(x, 68, &line3, dec_color);
         self.draw_text(x, 88, &line4, MUTED);
         self.draw_text(x, 108, &line5, MUTED);
-        self.draw_text(x, 128, &line6, MUTED);
+        self.draw_text(x, 128, &line6, line6_color);
         // Bottom accent hint bar (clean separation below line6)
         self.fill_rect(3, self.height - 20, self.width - 4, 19, [0, 0, 0, 160]);
         self.draw_text_small(x, self.height - 14, hint_text, accent);
@@ -749,8 +755,22 @@ impl HudCanvas {
         self.fill_rect(12, 28, self.width - 24, 1, [255, 255, 255, 36]);
 
         let row_h = 24u32;
-        for (idx, item) in items.iter().take(5).enumerate() {
-            let y = 34 + (idx as u32) * row_h;
+        let max_rows = 5usize;
+        let scroll_top = if items.len() <= max_rows || selected < 2 {
+            0
+        } else if selected + 3 >= items.len() {
+            items.len() - max_rows
+        } else {
+            selected - 2
+        };
+        for (slot, (idx, item)) in items
+            .iter()
+            .enumerate()
+            .skip(scroll_top)
+            .take(max_rows)
+            .enumerate()
+        {
+            let y = 34 + (slot as u32) * row_h;
             let is_sel = idx == selected;
             if is_sel {
                 self.fill_rect(10, y - 2, self.width - 20, row_h - 2, SEL_BG);
@@ -762,6 +782,12 @@ impl HudCanvas {
                 format!("  {item}")
             };
             self.draw_text(18, y + 3, &truncate(&line, 46), if is_sel { WHITE } else { TEXT });
+        }
+        if scroll_top > 0 {
+            self.draw_text_small(self.width - 26, 36, "^", GREEN);
+        }
+        if scroll_top + max_rows < items.len() {
+            self.draw_text_small(self.width - 26, 34 + (max_rows as u32 - 1) * row_h + 6, "v", GREEN);
         }
 
         self.draw_text_small(
@@ -848,7 +874,18 @@ pub fn read_system_power_status() -> SystemPowerReading {
             _ => SystemPowerReading::Unknown,
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        let tel = crate::render::quest_xr::read_quest_power_telemetry();
+        if tel.charging {
+            SystemPowerReading::Charging
+        } else if let Some(w) = tel.watts {
+            SystemPowerReading::Discharging(w)
+        } else {
+            SystemPowerReading::Unknown
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
     {
         SystemPowerReading::Unknown
     }

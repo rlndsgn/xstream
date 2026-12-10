@@ -8,3 +8,5 @@ xStream.app
 tokens.json
 config.json
 last_*_report.txt
+android/app/src/main/assets/*.onnx
+android/app/src/main/jniLibs/

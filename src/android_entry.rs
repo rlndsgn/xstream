@@ -23,6 +23,8 @@ unsafe extern "C" {
     fn xb_android_log(level: i32, msg: *const c_char);
     fn xb_jni_on_load(vm: *mut c_void, reserved: *mut c_void) -> i32;
     fn xb_jni_native_init(env: *mut c_void, thiz: *mut c_void, data_dir: *mut c_void, apk_path: *mut c_void);
+    fn xb_jni_native_enter_xr_mode(env: *mut c_void, thiz: *mut c_void);
+    fn xb_jni_native_exit_xr_mode(env: *mut c_void, thiz: *mut c_void);
     fn xb_jni_native_set_surface(env: *mut c_void, thiz: *mut c_void, surface: *mut c_void, w: i32, h: i32);
     fn xb_jni_native_on_lifecycle(env: *mut c_void, thiz: *mut c_void, going_to_sleep: u8);
     fn xb_jni_native_on_destroy(env: *mut c_void, thiz: *mut c_void);
@@ -60,6 +62,15 @@ unsafe extern "C" {
         scroll_y: i32,
     );
     fn xb_jni_native_on_text_input(env: *mut c_void, thiz: *mut c_void, text: *mut c_void);
+    fn xb_jni_native_submit_depth_map(
+        env: *mut c_void,
+        thiz: *mut c_void,
+        depth_bytes: *mut c_void,
+        width: i32,
+        height: i32,
+        infer_us: i32,
+        ep_code: i32,
+    );
 }
 
 /*
@@ -189,6 +200,108 @@ pub unsafe extern "C" fn Java_com_xstream_quest_XStreamActivity_nativeOnTextInpu
     text: *mut c_void,
 ) {
     unsafe { xb_jni_native_on_text_input(env, thiz, text) };
+}
+
+/* ==== XStreamXrActivity (Immersive OpenXR Hybrid Activity) JNI Exports ==== */
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_xstream_quest_XStreamXrActivity_nativeEnterXrMode(
+    env: *mut c_void,
+    thiz: *mut c_void,
+) {
+    unsafe { xb_jni_native_enter_xr_mode(env, thiz) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_xstream_quest_XStreamXrActivity_nativeExitXrMode(
+    env: *mut c_void,
+    thiz: *mut c_void,
+) {
+    unsafe { xb_jni_native_exit_xr_mode(env, thiz) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_xstream_quest_XStreamXrActivity_nativeOnXrLifecycle(
+    env: *mut c_void,
+    thiz: *mut c_void,
+    going_to_sleep: u8,
+) {
+    unsafe { xb_jni_native_on_lifecycle(env, thiz, going_to_sleep) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_xstream_quest_XStreamXrActivity_nativeOnXrKeyEvent(
+    env: *mut c_void,
+    thiz: *mut c_void,
+    device_id: i32,
+    device_name: *mut c_void,
+    is_gamepad: u8,
+    keycode: i32,
+    is_down: u8,
+    repeat: i32,
+    unicode_char: i32,
+) {
+    unsafe {
+        xb_jni_native_on_key_event(
+            env,
+            thiz,
+            device_id,
+            device_name,
+            is_gamepad,
+            keycode,
+            is_down,
+            repeat,
+            unicode_char,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_xstream_quest_XStreamXrActivity_nativeOnXrGamepadAxes(
+    env: *mut c_void,
+    thiz: *mut c_void,
+    device_id: i32,
+    device_name: *mut c_void,
+    lx: f32,
+    ly: f32,
+    rx: f32,
+    ry: f32,
+    lt: f32,
+    rt: f32,
+    hat_x: f32,
+    hat_y: f32,
+) {
+    unsafe {
+        xb_jni_native_on_gamepad_axes(
+            env,
+            thiz,
+            device_id,
+            device_name,
+            lx,
+            ly,
+            rx,
+            ry,
+            lt,
+            rt,
+            hat_x,
+            hat_y,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_xstream_quest_XStreamXrActivity_nativeSubmitDepthMap(
+    env: *mut c_void,
+    thiz: *mut c_void,
+    depth_bytes: *mut c_void,
+    width: i32,
+    height: i32,
+    infer_us: i32,
+    ep_code: i32,
+) {
+    unsafe {
+        xb_jni_native_submit_depth_map(env, thiz, depth_bytes, width, height, infer_us, ep_code);
+    }
 }
 
 fn logcat(level: i32, msg: &str) {

@@ -58,6 +58,7 @@ fi
 
 echo "==> Cross-compiling bare-metal libxstream.so (aarch64-linux-android, API ${API_LEVEL})..."
 export XB_ANDROID_OPUS_LIB_DIR="${OPUS_PREFIX}/lib"
+export XB_ANDROID_GLSLC="${NDK_HOME}/shader-tools/${HOST_TAG}/glslc"
 export CC_aarch64_linux_android="${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang"
 export CXX_aarch64_linux_android="${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang++"
 export AR_aarch64_linux_android="${TOOLCHAIN}/bin/llvm-ar"
@@ -78,7 +79,7 @@ cp -f "${SO_SRC}" "${JNILIBS_DIR}/libxstream.so"
 echo "==> Verifying libxstream.so dynamic dependencies (zero FFmpeg, zero SDL2):"
 "${TOOLCHAIN}/bin/llvm-readelf" -d "${JNILIBS_DIR}/libxstream.so" | grep NEEDED || true
 
-echo "==> Verifying all JNI entrypoints are dynamically exported in libxstream.so:"
+echo "==> Verifying all 15 JNI entrypoints are dynamically exported in libxstream.so:"
 for sym in \
   JNI_OnLoad \
   Java_com_xstream_quest_XStreamActivity_nativeInit \
@@ -88,13 +89,32 @@ for sym in \
   Java_com_xstream_quest_XStreamActivity_nativeOnKeyEvent \
   Java_com_xstream_quest_XStreamActivity_nativeOnGamepadAxes \
   Java_com_xstream_quest_XStreamActivity_nativeOnPointerEvent \
-  Java_com_xstream_quest_XStreamActivity_nativeOnTextInput; do
+  Java_com_xstream_quest_XStreamActivity_nativeOnTextInput \
+  Java_com_xstream_quest_XStreamXrActivity_nativeEnterXrMode \
+  Java_com_xstream_quest_XStreamXrActivity_nativeExitXrMode \
+  Java_com_xstream_quest_XStreamXrActivity_nativeOnXrLifecycle \
+  Java_com_xstream_quest_XStreamXrActivity_nativeOnXrKeyEvent \
+  Java_com_xstream_quest_XStreamXrActivity_nativeOnXrGamepadAxes \
+  Java_com_xstream_quest_XStreamXrActivity_nativeSubmitDepthMap; do
   if ! "${TOOLCHAIN}/bin/llvm-nm" -D --defined-only "${JNILIBS_DIR}/libxstream.so" | grep -q " ${sym}$"; then
     echo "ERROR: Missing dynamic JNI export in libxstream.so: ${sym}" >&2
     exit 1
   fi
 done
-echo "    All 9 JNI exports verified OK!"
+echo "    All 15 JNI exports verified OK!"
+
+# Bundle quantized INT8 Depth Anything V2 Small (Apache 2.0, ~27 MB) for optional lazy-loaded AI Stereo 3D
+DEPTH_CACHE_DIR="${XB_ANDROID_DEPTH_CACHE:-/tmp/xb-android-depth-model}"
+DEPTH_MODEL_FILE="${DEPTH_CACHE_DIR}/depth_anything_v2_small_int8.onnx"
+DEPTH_MODEL_URL="https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_int8.onnx"
+mkdir -p "${DEPTH_CACHE_DIR}" "${ROOT_DIR}/android/app/src/main/assets"
+if [[ ! -f "${DEPTH_MODEL_FILE}" ]] || [[ "$(wc -c < "${DEPTH_MODEL_FILE}")" -lt 10000000 ]]; then
+  echo "==> Downloading Depth Anything V2 Small INT8 (~27 MB, Apache 2.0)..."
+  curl -fsSL --retry 3 --retry-delay 3 "${DEPTH_MODEL_URL}" -o "${DEPTH_MODEL_FILE}.tmp"
+  mv -f "${DEPTH_MODEL_FILE}.tmp" "${DEPTH_MODEL_FILE}"
+fi
+cp -f "${DEPTH_MODEL_FILE}" "${ROOT_DIR}/android/app/src/main/assets/depth_anything_v2_small_int8.onnx"
+echo "    Bundled AI depth model: $(du -h "${ROOT_DIR}/android/app/src/main/assets/depth_anything_v2_small_int8.onnx" | awk '{print $1}')"
 
 # Ensure a signing keystore exists so the release APK is directly sideloadable via SideQuest / adb
 KEYSTORE_PATH="${XB_ANDROID_KEYSTORE:-/tmp/xstream-sideload.keystore}"

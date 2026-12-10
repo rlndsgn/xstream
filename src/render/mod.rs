@@ -3,6 +3,9 @@ pub mod gui_prompt;
 pub mod hud;
 #[cfg(target_os = "macos")]
 pub mod metal_macos;
+#[cfg(target_os = "android")]
+pub mod openxr_android;
+pub mod quest_xr;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub mod sdl_presenter;
 pub mod spirv;

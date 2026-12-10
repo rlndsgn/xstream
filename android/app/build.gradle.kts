@@ -60,8 +60,15 @@ android {
             useLegacyPackaging = false
         }
     }
+
+    androidResources {
+        noCompress += listOf("onnx")
+    }
 }
 
 dependencies {
-    // Pure Android framework Activity + NDK Rust/Vulkan/AMediaCodec/AAudio (zero bloat!)
+    // Khronos OpenXR Loader for native Quest 3 stereoscopic XR mode (dlopen'd lazily in XR mode)
+    implementation("org.khronos.openxr:openxr_loader_for_android:1.1.47")
+    // ONNX Runtime Android for optional lazy-loaded AI Stereo 3D depth estimation (0 MB RAM when OFF)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
 }

@@ -333,6 +333,16 @@ enum SessionLoopExit {
 enum QuickMenuChoice {
     Resume,
     ToggleHud,
+    #[cfg(target_os = "android")]
+    QuestCycleAi3d,
+    #[cfg(target_os = "android")]
+    QuestToggleDisplayMode,
+    #[cfg(target_os = "android")]
+    QuestToggleEnvironment,
+    #[cfg(target_os = "android")]
+    QuestToggleScreenShape,
+    #[cfg(target_os = "android")]
+    QuestToggleNativeSbs,
     ReturnToCloudUi,
     SwitchToRemotePlay,
     QuitApp,
@@ -343,26 +353,70 @@ fn build_quick_menu_items(
     hud_visible: bool,
     has_xbox: bool,
     has_xcloud: bool,
-) -> Vec<(&'static str, QuickMenuChoice)> {
-    let mut items = Vec::with_capacity(5);
-    items.push(("RESUME GAME", QuickMenuChoice::Resume));
+) -> Vec<(String, QuickMenuChoice)> {
+    let mut items: Vec<(String, QuickMenuChoice)> = Vec::with_capacity(10);
+    items.push(("RESUME GAME".into(), QuickMenuChoice::Resume));
     items.push((
         if hud_visible {
-            "PERFORMANCE HUD: ON  (TOGGLE OFF)"
+            "PERFORMANCE HUD: ON  (TOGGLE OFF)".into()
         } else {
-            "PERFORMANCE HUD: OFF (TOGGLE ON)"
+            "PERFORMANCE HUD: OFF (TOGGLE ON)".into()
         },
         QuickMenuChoice::ToggleHud,
     ));
+    #[cfg(target_os = "android")]
+    {
+        let q = crate::render::quest_xr::get_settings();
+        let in_xr = crate::render::quest_xr::is_in_xr_mode();
+        items.push((
+            format!("AI STEREO 3D: {} (CYCLE)", q.ai_3d.label()),
+            QuickMenuChoice::QuestCycleAi3d,
+        ));
+        items.push((
+            if in_xr {
+                "DISPLAY: XR MODE -> 2D MULTITASK".into()
+            } else {
+                "DISPLAY: 2D WINDOW -> XR THEATER".into()
+            },
+            QuickMenuChoice::QuestToggleDisplayMode,
+        ));
+        if in_xr {
+            items.push((
+                format!("XR SPACE: {}", q.environment.label()),
+                QuickMenuChoice::QuestToggleEnvironment,
+            ));
+            items.push((
+                format!("XR SCREEN: {}", q.screen_shape.label()),
+                QuickMenuChoice::QuestToggleScreenShape,
+            ));
+        }
+        items.push((
+            if q.native_sbs {
+                "NATIVE SBS 3D: ON  (TOGGLE OFF)".into()
+            } else {
+                "NATIVE SBS 3D: OFF (TOGGLE ON)".into()
+            },
+            QuickMenuChoice::QuestToggleNativeSbs,
+        ));
+    }
     if is_cloud_session {
-        items.push(("EXIT GAME -> XCLOUD LIBRARY", QuickMenuChoice::ReturnToCloudUi));
+        items.push((
+            "EXIT GAME -> XCLOUD LIBRARY".into(),
+            QuickMenuChoice::ReturnToCloudUi,
+        ));
         if has_xbox {
-            items.push(("SWITCH TO REMOTE PLAY ON XBOX", QuickMenuChoice::SwitchToRemotePlay));
+            items.push((
+                "SWITCH TO REMOTE PLAY ON XBOX".into(),
+                QuickMenuChoice::SwitchToRemotePlay,
+            ));
         }
     } else if has_xcloud {
-        items.push(("OPEN XCLOUD GAME LIBRARY", QuickMenuChoice::ReturnToCloudUi));
+        items.push((
+            "OPEN XCLOUD GAME LIBRARY".into(),
+            QuickMenuChoice::ReturnToCloudUi,
+        ));
     }
-    items.push(("QUIT XSTREAM", QuickMenuChoice::QuitApp));
+    items.push(("QUIT XSTREAM".into(), QuickMenuChoice::QuitApp));
     items
 }
 
@@ -1069,6 +1123,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut last_hud_redraw = Instant::now() - Duration::from_secs(2);
         let mut last_power_watts: Option<f64> = None;
         let mut last_power_charging = false;
+        #[cfg(target_os = "android")]
+        let mut last_quest_power = crate::render::quest_xr::QuestPowerTelemetry::default();
         let mut last_power_sample = Instant::now() - Duration::from_secs(10);
         let mut last_clock_check = Instant::now();
         let is_cloud_session = active_session_cfg.cloud_title_id.is_some();
@@ -1539,6 +1595,22 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             if last_power_sample.elapsed() >= power_interval {
                 did_power = true;
                 last_power_sample = Instant::now();
+                #[cfg(target_os = "android")]
+                {
+                    last_quest_power = crate::render::quest_xr::read_quest_power_telemetry();
+                    if last_quest_power.charging {
+                        last_power_watts = None;
+                        last_power_charging = true;
+                    } else if let Some(w) = last_quest_power.watts {
+                        last_power_watts = Some(w);
+                        last_power_charging = false;
+                        SessionDiagnostics::push_sample(&mut diagnostics.power_watts, w);
+                    } else {
+                        last_power_watts = None;
+                        last_power_charging = false;
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
                 match read_system_power_status() {
                     SystemPowerReading::Discharging(w) => {
                         last_power_watts = Some(w);
@@ -1646,7 +1718,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     boot_ctx.has_xbox(),
                     boot_ctx.has_xcloud(),
                 );
-                let labels: Vec<&str> = items.iter().map(|(l, _)| *l).collect();
+                let labels: Vec<&str> = items.iter().map(|(l, _)| l.as_str()).collect();
                 let header = format!("XSTREAM MENU // {}", active_session_cfg.console_name);
                 hud_canvas.render_quick_menu(&header, &labels, quick_menu_sel);
                 quick_menu_dirty = false;
@@ -1693,6 +1765,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 audio_trims: audio_tel.drift_trims,
                 power_watts: last_power_watts,
                 power_charging: last_power_charging,
+                #[cfg(target_os = "android")]
+                quest_status: Some(crate::render::quest_xr::format_quest_hud_line(
+                    last_quest_power,
+                )),
+                #[cfg(not(target_os = "android"))]
+                quest_status: None,
             };
             hud_canvas.render(&snap);
             hud_needs_redraw = false;
@@ -2774,7 +2852,65 @@ fn handle_quick_menu_nav(
                 *hud_needs_redraw = *hud_visible;
                 *hud_needs_present = true;
             }
+            #[cfg(target_os = "android")]
+            QuickMenuChoice::QuestCycleAi3d => {
+                let updated = crate::render::quest_xr::update_settings(|s| {
+                    s.ai_3d = s.ai_3d.next();
+                    if s.ai_3d.is_enabled() {
+                        s.native_sbs = false;
+                    }
+                });
+                if updated.ai_3d.is_enabled() && !crate::render::quest_xr::is_in_xr_mode() {
+                    crate::render::quest_xr::request_xr_mode(true);
+                }
+                *quick_menu_dirty = true;
+                *hud_needs_redraw = *hud_visible;
+                *hud_needs_present = true;
+            }
+            #[cfg(target_os = "android")]
+            QuickMenuChoice::QuestToggleDisplayMode => {
+                let want_xr = !crate::render::quest_xr::is_in_xr_mode();
+                crate::render::quest_xr::request_xr_mode(want_xr);
+                *quick_menu_open = false;
+                *hud_needs_redraw = *hud_visible;
+                *hud_needs_present = true;
+            }
+            #[cfg(target_os = "android")]
+            QuickMenuChoice::QuestToggleEnvironment => {
+                let _ = crate::render::quest_xr::update_settings(|s| {
+                    s.environment = s.environment.toggle();
+                });
+                *quick_menu_dirty = true;
+                *hud_needs_present = true;
+            }
+            #[cfg(target_os = "android")]
+            QuickMenuChoice::QuestToggleScreenShape => {
+                let _ = crate::render::quest_xr::update_settings(|s| {
+                    s.screen_shape = s.screen_shape.toggle();
+                });
+                *quick_menu_dirty = true;
+                *hud_needs_present = true;
+            }
+            #[cfg(target_os = "android")]
+            QuickMenuChoice::QuestToggleNativeSbs => {
+                let updated = crate::render::quest_xr::update_settings(|s| {
+                    s.native_sbs = !s.native_sbs;
+                    if s.native_sbs {
+                        s.ai_3d = crate::render::quest_xr::Ai3dStrength::Off;
+                    }
+                });
+                if updated.native_sbs && !crate::render::quest_xr::is_in_xr_mode() {
+                    crate::render::quest_xr::request_xr_mode(true);
+                }
+                *quick_menu_dirty = true;
+                *hud_needs_redraw = *hud_visible;
+                *hud_needs_present = true;
+            }
             QuickMenuChoice::ReturnToCloudUi => {
+                #[cfg(target_os = "android")]
+                if crate::render::quest_xr::is_in_xr_mode() {
+                    crate::render::quest_xr::request_xr_mode(false);
+                }
                 *quick_menu_open = false;
                 *exit_reason = Some(SessionLoopExit::ReturnToCloudUi);
             }

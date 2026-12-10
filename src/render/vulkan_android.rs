@@ -11,6 +11,8 @@
 
 use crate::input::android_input;
 use crate::render::hud::{BOOT_HEIGHT, BOOT_WIDTH, HUD_HEIGHT, HUD_WIDTH};
+use crate::render::openxr_android::{OpenXrStereoSession, XrFrameStatus};
+use crate::render::quest_xr;
 use crate::render::spirv::{fullscreen_triangle_vert_spv, ycbcr_sample_frag_spv};
 use crate::render::{PresentModePref, RenderConfig, compute_aspect_rect};
 use crate::video::decoder::DecodedFrame;
@@ -453,6 +455,10 @@ pub struct VulkanAndroidPresenter {
     frame_idx: usize,
     last_frame: Option<Arc<DecodedFrame>>,
 
+    /// Lazily-created OpenXR stereo theater/AI-3D session when `XStreamXrActivity` is foreground.
+    xr_session: Option<OpenXrStereoSession>,
+    xr_gen: u64,
+
     pub presented_frames: u64,
     pub last_video_dims: (u32, u32),
     pub last_present_us: u64,
@@ -643,6 +649,8 @@ impl VulkanAndroidPresenter {
             frames,
             frame_idx: 0,
             last_frame: None,
+            xr_session: None,
+            xr_gen: quest_xr::xr_generation(),
             presented_frames: 0,
             last_video_dims: (0, 0),
             last_present_us: 0,
@@ -992,11 +1000,71 @@ impl VulkanAndroidPresenter {
         self.last_frame = None;
     }
 
+    /// Ensures Hybrid 2D <-> OpenXR mode matches the foreground Android Activity cleanly.
+    /// Returns `true` if OpenXR stereo mode is currently active and ready to render.
+    fn sync_hybrid_xr_mode(&mut self) -> bool {
+        let in_xr = quest_xr::is_in_xr_mode();
+        let cur_gen = quest_xr::xr_generation();
+
+        if !in_xr {
+            if self.xr_session.is_some() {
+                info!("[HYBRID] Exiting OpenXR session -> resuming 2D multitasking panel");
+                self.xr_session = None;
+            }
+            self.xr_gen = cur_gen;
+            return false;
+        }
+
+        // If XStreamXrActivity was recreated with a new generation, rebuild OpenXR cleanly
+        if self.xr_session.is_some() && cur_gen != self.xr_gen {
+            self.xr_session = None;
+        }
+        self.xr_gen = cur_gen;
+
+        if self.xr_session.is_none() {
+            // Release 2D panel swapchain & cached AHB memory before starting OpenXR
+            unsafe {
+                let _ = self.device.device_wait_idle();
+            }
+            self.clear_inflight_video_slots();
+            self.destroy_swapchain();
+            match OpenXrStereoSession::new() {
+                Ok(sess) => {
+                    info!("[HYBRID] OpenXR stereo theater ACTIVE");
+                    self.xr_session = Some(sess);
+                }
+                Err(e) => {
+                    warn!("[HYBRID] OpenXR startup failed ({e:#}); returning to 2D panel");
+                    quest_xr::request_xr_mode(false);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn present_boot_screen(&mut self, rgba: &[u8]) -> Result<()> {
         self.present_rgba(rgba, BOOT_WIDTH, BOOT_HEIGHT)
     }
 
     pub fn present_rgba(&mut self, rgba: &[u8], img_w: u32, img_h: u32) -> Result<()> {
+        if self.sync_hybrid_xr_mode() {
+            if let Some(xr) = self.xr_session.as_mut() {
+                match xr.present_rgba(rgba, img_w, img_h) {
+                    Ok(XrFrameStatus::Exited) => {
+                        self.xr_session = None;
+                        quest_xr::request_xr_mode(false);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!("[OPENXR] present_rgba error ({e:#}); returning to 2D panel");
+                        self.xr_session = None;
+                        quest_xr::request_xr_mode(false);
+                    }
+                }
+            }
+            return Ok(());
+        }
         if !self.ensure_swapchain_ready()? {
             return Ok(());
         }
@@ -1202,6 +1270,31 @@ impl VulkanAndroidPresenter {
         hud_overlay: Option<(&[u8], bool)>,
     ) -> Result<()> {
         let started = Instant::now();
+        if self.sync_hybrid_xr_mode() {
+            if let Some(xr) = self.xr_session.as_mut() {
+                match xr.present_video_frame(Arc::clone(&frame), hud_overlay) {
+                    Ok(XrFrameStatus::Rendered) => {
+                        self.presented_frames += 1;
+                        self.last_video_dims = (frame.width, frame.height);
+                        self.last_present_us = started.elapsed().as_micros() as u64;
+                        self.last_fence_us = 0;
+                        self.last_acquire_us = xr.last_wait_us;
+                        self.last_submit_us = xr.last_submit_us;
+                    }
+                    Ok(XrFrameStatus::SessionIdle) => {}
+                    Ok(XrFrameStatus::Exited) => {
+                        self.xr_session = None;
+                        quest_xr::request_xr_mode(false);
+                    }
+                    Err(e) => {
+                        warn!("[OPENXR] present_video_frame error ({e:#}); returning to 2D panel");
+                        self.xr_session = None;
+                        quest_xr::request_xr_mode(false);
+                    }
+                }
+            }
+            return Ok(());
+        }
         if !self.ensure_swapchain_ready()? {
             return Ok(());
         }
@@ -1584,6 +1677,7 @@ impl VulkanAndroidPresenter {
 
 impl Drop for VulkanAndroidPresenter {
     fn drop(&mut self) {
+        self.xr_session = None;
         unsafe {
             let _ = self.device.device_wait_idle();
         }
