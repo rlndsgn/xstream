@@ -30,13 +30,14 @@ impl Ai3dStrength {
         !matches!(self, Self::Off)
     }
 
-    /// Maximum horizontal stereo parallax in normalized UV units.
+    /// Calibrated cinema-IPD horizontal stereo parallax in normalized UV units
+    /// (~2.1cm Subtle, ~3.6cm Medium, ~5.7cm Strong on our 2.6m floating Quest 3 screen).
     pub fn parallax_uv(self) -> f32 {
         match self {
             Self::Off => 0.0,
-            Self::Subtle => 0.014,
-            Self::Medium => 0.024,
-            Self::Strong => 0.036,
+            Self::Subtle => 0.008,
+            Self::Medium => 0.014,
+            Self::Strong => 0.022,
         }
     }
 

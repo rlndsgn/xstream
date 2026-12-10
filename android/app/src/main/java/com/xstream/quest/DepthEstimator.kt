@@ -13,6 +13,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.Collections
 import java.util.EnumSet
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -20,10 +21,11 @@ import kotlin.math.min
  * Lazy-loaded, zero-overhead-when-OFF monocular AI depth estimator powered by ONNX Runtime Android
  * running ARM64-compatible UINT8 Depth Anything V2 Small (`224x126` exact 16:9, 14x14 ViT patches).
  *
- * - Uses 0 MB RAM and 0% CPU/NPU until the user turns AI Stereo 3D ON in the Quick Menu.
- * - Verifies NNAPI with a live warmup inference and cleanly falls back to 4-thread ARM64 CPU/XNNPACK
- *   if NNAPI rejects any dynamic ViT op (never silently exits!).
- * - Drops stale incoming frames automatically so the 60 fps video path never stalls.
+ * Temporal & edge quality pipeline:
+ * 1. RGB motion-gated frame lock: skips redundant jitter when the image is standing still.
+ * 2. 256-bin 3rd-97th percentile normalization with motion-gated range EMA (zero global pumping).
+ * 3. Per-pixel RGB motion-gated temporal filter (rock-steady on static pixels, fast on moving objects).
+ * 4. 3x3 luminance-guided cross-bilateral spatial smoothing (clean, non-jagged car/object silhouettes).
  */
 object DepthEstimator {
     private const val TAG = "xstream-ai3d"
@@ -168,8 +170,6 @@ object DepthEstimator {
 
         try {
             env = OrtEnvironment.getEnvironment()
-            // Try NNAPI FP16 + live warmup first; if NNAPI fails either at session creation
-            // OR on dynamic ViT execution, cleanly fall back to 4-thread ARM64 CPU/XNNPACK!
             var nnapiSession: OrtSession? = null
             try {
                 val opts = OrtSession.SessionOptions().apply {
@@ -208,7 +208,12 @@ object DepthEstimator {
             val inputName = ortSession.inputNames.firstOrNull() ?: "pixel_values"
 
             val localRgba = ByteArray(pixels * 4)
+            val curLuma = FloatArray(pixels)
+            val prevLuma = FloatArray(pixels)
             val prevDepth = FloatArray(pixels)
+            val smoothDepth = FloatArray(pixels)
+            val rawBuf = FloatArray(pixels)
+            val hist = IntArray(256)
             val outBytes = ByteArray(pixels)
             var havePrev = false
             var smoothMin = 0f
@@ -249,45 +254,58 @@ object DepthEstimator {
                     continue
                 }
 
-                val t0 = System.nanoTime()
-
-                // Convert RGBA8888 -> NCHW FP32 normalized in-place (zero allocations)
+                // Compute per-pixel luminance + RGB motion against previous frame BEFORE inference!
                 val gOff = pixels
                 val bOff = pixels * 2
+                var sumLumaDiff = 0f
+                var movedPixels = 0
                 for (i in 0 until pixels) {
                     val base = i shl 2
                     val r = (localRgba[base].toInt() and 0xFF) * INV_255
                     val g = (localRgba[base + 1].toInt() and 0xFF) * INV_255
                     val b = (localRgba[base + 2].toInt() and 0xFF) * INV_255
+                    val l = 0.299f * r + 0.587f * g + 0.114f * b
+                    curLuma[i] = l
+                    if (havePrev) {
+                        val d = abs(l - prevLuma[i])
+                        sumLumaDiff += d
+                        if (d > 0.035f) movedPixels++
+                    }
                     inputFloatBuf.put(i, (r - MEAN_R) * INV_STD_R)
                     inputFloatBuf.put(gOff + i, (g - MEAN_G) * INV_STD_G)
                     inputFloatBuf.put(bOff + i, (b - MEAN_B) * INV_STD_B)
                 }
+
+                val meanDiff = if (havePrev) sumLumaDiff / pixels else 1f
+                // If the image is genuinely standing still (<0.5% mean luma change & <30 moved pixels),
+                // freeze depth completely: 0% wobble, 0% wasted CPU/NPU power!
+                if (havePrev && meanDiff < 0.005f && movedPixels < 30) {
+                    continue
+                }
+
+                val t0 = System.nanoTime()
                 inputFloatBuf.rewind()
 
-                var rawDepth: FloatArray? = null
+                var gotDepth = false
                 OnnxTensor.createTensor(env, inputFloatBuf, inputShape).use { tensor ->
                     ortSession.run(Collections.singletonMap(inputName, tensor)).use { results ->
                         val outVal = results[0] as? OnnxTensor
                         if (outVal != null) {
                             val fb = outVal.floatBuffer
-                            val count = fb.remaining()
-                            if (count >= pixels) {
-                                val arr = FloatArray(pixels)
-                                fb.get(arr, 0, pixels)
-                                rawDepth = arr
+                            if (fb.remaining() >= pixels) {
+                                fb.get(rawBuf, 0, pixels)
+                                gotDepth = true
                             }
                         }
                     }
                 }
+                if (!gotDepth) continue
 
-                val depth = rawDepth ?: continue
-
-                // Robust min/max with temporal EMA so sudden flashes or scene cuts don't pop wildly
+                // 1) Robust 3rd..97th percentile normalization via 256-bin histogram (kills glint pumping!)
                 var dMin = Float.POSITIVE_INFINITY
                 var dMax = Float.NEGATIVE_INFINITY
                 for (i in 0 until pixels) {
-                    val v = depth[i]
+                    val v = rawBuf[i]
                     if (v.isFinite()) {
                         if (v < dMin) dMin = v
                         if (v > dMax) dMax = v
@@ -296,27 +314,109 @@ object DepthEstimator {
                 if (!dMin.isFinite() || !dMax.isFinite() || dMax - dMin < 1e-4f) {
                     continue
                 }
-                if (!havePrev) {
-                    smoothMin = dMin
-                    smoothMax = dMax
+                hist.fill(0)
+                val rawScale = 255f / (dMax - dMin)
+                for (i in 0 until pixels) {
+                    val v = rawBuf[i]
+                    if (v.isFinite()) {
+                        val bin = ((v - dMin) * rawScale).toInt().coerceIn(0, 255)
+                        hist[bin]++
+                    }
+                }
+                val loTarget = (pixels * 0.03f).toInt()
+                val hiTarget = (pixels * 0.97f).toInt()
+                var acc = 0
+                var loBin = 0
+                var hiBin = 255
+                for (b in 0..255) {
+                    acc += hist[b]
+                    if (acc >= loTarget) {
+                        loBin = b
+                        break
+                    }
+                }
+                acc = 0
+                for (b in 0..255) {
+                    acc += hist[b]
+                    if (acc >= hiTarget) {
+                        hiBin = b
+                        break
+                    }
+                }
+                val p03 = dMin + (loBin / 255f) * (dMax - dMin)
+                val p97 = dMin + (hiBin / 255f) * (dMax - dMin)
+                if (p97 - p03 < 1e-4f) continue
+
+                val isSceneCut = meanDiff > 0.16f
+                if (!havePrev || isSceneCut) {
+                    smoothMin = p03
+                    smoothMax = p97
                 } else {
-                    smoothMin = smoothMin * 0.72f + dMin * 0.28f
-                    smoothMax = smoothMax * 0.72f + dMax * 0.28f
+                    // Heavy hysteresis on global range so subtle noise never breathes the whole world
+                    val rangeAlpha = (0.025f + meanDiff * 1.25f).coerceIn(0.025f, 0.30f)
+                    smoothMin += (p03 - smoothMin) * rangeAlpha
+                    smoothMax += (p97 - smoothMax) * rangeAlpha
                 }
                 val invSpan = 1f / max(smoothMax - smoothMin, 1e-4f)
 
-                // Normalize to [0..1] (near = 1.0, far = 0.0) with adaptive temporal anti-flicker EMA
+                // 2) Per-pixel RGB motion-gated temporal filter (statue-steady when still, fast on motion!)
                 for (i in 0 until pixels) {
-                    val norm = ((depth[i] - smoothMin) * invSpan).coerceIn(0f, 1f)
-                    val blended = if (!havePrev) {
+                    val norm = ((rawBuf[i] - smoothMin) * invSpan).coerceIn(0f, 1f)
+                    val blended = if (!havePrev || isSceneCut) {
                         norm
                     } else {
-                        val delta = kotlin.math.abs(norm - prevDepth[i])
-                        val alpha = min(1f, 0.38f + delta * 1.6f)
+                        val pxDiff = abs(curLuma[i] - prevLuma[i])
+                        // Deadband: tiny compression jitter (<0.015) stays 97% locked; real motion unlocks smoothly
+                        val motion = ((pxDiff - 0.014f) * 8.5f).coerceIn(0f, 1f)
+                        val alpha = 0.03f + motion * 0.72f
                         prevDepth[i] + (norm - prevDepth[i]) * alpha
                     }
                     prevDepth[i] = blended
-                    outBytes[i] = (blended * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
+                }
+
+                // 3) 1-pass 3x3 cross-bilateral spatial smooth (smooths ViT patch stairs while keeping car edges crisp)
+                for (y in 0 until INPUT_H) {
+                    val row = y * INPUT_W
+                    val yUp = max(0, y - 1) * INPUT_W
+                    val yDn = min(INPUT_H - 1, y + 1) * INPUT_W
+                    for (x in 0 until INPUT_W) {
+                        val i = row + x
+                        val xL = max(0, x - 1)
+                        val xR = min(INPUT_W - 1, x + 1)
+                        val cl = curLuma[i]
+                        var dSum = prevDepth[i] * 2.0f
+                        var wSum = 2.0f
+
+                        // 4 cardinal neighbors weighted by RGB luminance similarity
+                        val n0 = row + xL
+                        val n1 = row + xR
+                        val n2 = yUp + x
+                        val n3 = yDn + x
+
+                        val dl0 = abs(curLuma[n0] - cl)
+                        val w0 = if (dl0 < 0.06f) 1.0f else 0.15f
+                        dSum += prevDepth[n0] * w0; wSum += w0
+
+                        val dl1 = abs(curLuma[n1] - cl)
+                        val w1 = if (dl1 < 0.06f) 1.0f else 0.15f
+                        dSum += prevDepth[n1] * w1; wSum += w1
+
+                        val dl2 = abs(curLuma[n2] - cl)
+                        val w2 = if (dl2 < 0.06f) 1.0f else 0.15f
+                        dSum += prevDepth[n2] * w2; wSum += w2
+
+                        val dl3 = abs(curLuma[n3] - cl)
+                        val w3 = if (dl3 < 0.06f) 1.0f else 0.15f
+                        dSum += prevDepth[n3] * w3; wSum += w3
+
+                        smoothDepth[i] = dSum / wSum
+                    }
+                }
+
+                for (i in 0 until pixels) {
+                    outBytes[i] = (smoothDepth[i] * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
+                    // Slowly track prevLuma so gradual lighting changes don't permanently trigger motion
+                    prevLuma[i] = if (!havePrev || isSceneCut) curLuma[i] else prevLuma[i] * 0.5f + curLuma[i] * 0.5f
                 }
                 havePrev = true
 

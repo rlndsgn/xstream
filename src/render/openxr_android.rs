@@ -938,7 +938,7 @@ impl OpenXrStereoSession {
                 StereoPushConstants {
                     eye_sign: if stereo_active { -1.0 } else { 0.0 },
                     strength: strength_uv,
-                    convergence: 0.50,
+                    convergence: 0.62,
                     mode: shader_mode,
                     inv_w: 1.0 / (DEPTH_INPUT_W as f32),
                     inv_h: 1.0 / (DEPTH_INPUT_H as f32),
@@ -961,7 +961,7 @@ impl OpenXrStereoSession {
                     StereoPushConstants {
                         eye_sign: 1.0,
                         strength: strength_uv,
-                        convergence: 0.50,
+                        convergence: 0.62,
                         mode: shader_mode,
                         inv_w: 1.0 / (DEPTH_INPUT_W as f32),
                         inv_h: 1.0 / (DEPTH_INPUT_H as f32),

@@ -1,12 +1,13 @@
 #version 450
 
-// Single-pass Zero-Copy Vulkan Stereoscopic 3D DIBR + Native SBS Fragment Shader for Meta Quest 3.
+// Single-pass Zero-Copy Vulkan Watertight Stereo Parallax Occlusion Mapping (Stereo POM)
+// + Native SBS Fragment Shader for Meta Quest 3.
 //
 // Modes (pc.mode):
-//   0 = 2D passthrough (direct full-frame sample)
+//   0 = 2D passthrough (direct 1:1 1440p sample)
 //   1 = Native Side-by-Side (SBS) 3D (left eye = [0..0.5], right eye = [0.5..1.0])
-//   2 = AI Stereo 3D (Depth Anything V2 Small UINT8 depth map + edge-aware joint bilateral filter
-//       + 12-step epipolar parallax occlusion search + disocclusion background fill)
+//   2 = AI Stereo 3D via continuous 24-step front-to-back Stereo POM raymarch
+//       (physically correct crossed/uncrossed disparity, zero multi-copy edge ghosting!)
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
@@ -16,22 +17,16 @@ layout(set = 1, binding = 0) uniform sampler2D u_depth;
 
 layout(push_constant) uniform StereoPush {
     float eye_sign;    // -1.0 = Left Eye, +1.0 = Right Eye, 0.0 = Mono
-    float strength;    // max parallax in UV units (0.014 subtle, 0.024 medium, 0.036 strong)
-    float convergence; // zero-parallax screen plane depth [0..1] (0.50 = balanced pop-out + depth)
-    float mode;        // 0.0 = 2D, 1.0 = SBS, 2.0 = AI DIBR
+    float strength;    // calibrated cinema IPD parallax in UV units (0.008 / 0.014 / 0.022)
+    float convergence; // zero-parallax screen plane depth [0..1] (0.62 = comfortable window-into-world)
+    float mode;        // 0.0 = 2D, 1.0 = SBS, 2.0 = AI Stereo POM
     float inv_w;       // 1.0 / depth_width  (1/224)
     float inv_h;       // 1.0 / depth_height (1/126)
-    float srgb_out;    // 1.0 when rendering into VK_FORMAT_R8G8B8A8_SRGB (undo hardware double-gamma!)
+    float srgb_out;    // 1.0 when rendering into VK_FORMAT_R8G8B8A8_SRGB
     float _pad;
 } pc;
 
-float luma(vec3 rgb) {
-    return dot(rgb, vec3(0.299, 0.587, 0.114));
-}
-
-// Exact IEC 61966-2-1 sRGB -> Linear conversion.
-// VK_KHR_sampler_ycbcr_conversion outputs gamma-encoded Rec.709/sRGB values; converting to linear
-// before writing to VK_FORMAT_R8G8B8A8_SRGB prevents double-gamma washout and preserves deep blacks.
+// Exact IEC 61966-2-1 sRGB -> Linear conversion to avoid double-gamma washout on SRGB swapchains.
 vec3 srgb_to_linear(vec3 c) {
     vec3 clamped = clamp(c, 0.0, 1.0);
     vec3 lo = clamped / 12.92;
@@ -44,29 +39,15 @@ vec4 finalize_color(vec3 rgb) {
     return vec4(out_rgb, 1.0);
 }
 
-// 5-tap edge-aware joint bilateral filter locks low-res (224x126) AI depth boundaries tightly
-// onto razor-sharp 1440p video edges (prevents fuzzy halos around cars, characters, & foliage).
-float sample_bilateral_depth(vec2 uv) {
-    float center_l = luma(texture(u_video, uv).rgb);
-    float d_sum = texture(u_depth, uv).r;
-    float w_sum = 1.0;
-
-    vec2 offsets[4] = vec2[4](
-        vec2( pc.inv_w, 0.0),
-        vec2(-pc.inv_w, 0.0),
-        vec2(0.0,  pc.inv_h),
-        vec2(0.0, -pc.inv_h)
-    );
-
-    for (int i = 0; i < 4; ++i) {
-        vec2 suv = clamp(uv + offsets[i], vec2(0.001), vec2(0.999));
-        float sl = luma(texture(u_video, suv).rgb);
-        float dl = abs(sl - center_l);
-        float w = exp(-dl * dl * 32.0) * 0.70;
-        d_sum += texture(u_depth, suv).r * w;
-        w_sum += w;
-    }
-    return smoothstep(0.03, 0.97, d_sum / w_sum);
+// Smooth 5-tap depth heightfield sample (prevents stair-stepping along car silhouettes).
+float sample_height(vec2 uv) {
+    vec2 c = clamp(uv, vec2(0.001), vec2(0.999));
+    float d0 = texture(u_depth, c).r * 0.40;
+    float d1 = texture(u_depth, clamp(c + vec2( pc.inv_w, 0.0), vec2(0.001), vec2(0.999))).r * 0.15;
+    float d2 = texture(u_depth, clamp(c + vec2(-pc.inv_w, 0.0), vec2(0.001), vec2(0.999))).r * 0.15;
+    float d3 = texture(u_depth, clamp(c + vec2(0.0,  pc.inv_h), vec2(0.001), vec2(0.999))).r * 0.15;
+    float d4 = texture(u_depth, clamp(c + vec2(0.0, -pc.inv_h), vec2(0.001), vec2(0.999))).r * 0.15;
+    return d0 + d1 + d2 + d3 + d4;
 }
 
 void main() {
@@ -84,50 +65,53 @@ void main() {
         return;
     }
 
-    // Mode 2: AI Stereo 3D DIBR with 12-step epipolar foreground-occlusion search & background fill.
-    // Smoothly taper parallax over the outer 3% horizontal border to avoid stereo window violations.
-    float edge_fade = smoothstep(0.0, 0.03, v_uv.x) * smoothstep(0.0, 0.03, 1.0 - v_uv.x);
+    // Mode 2: Watertight 24-step Front-to-Back Stereo Parallax Occlusion Mapping (Stereo POM).
+    //
+    // Physically verified stereo geometry:
+    //   - Near object (depth = 1.0 > convergence): crossed disparity (pops out toward viewer)
+    //     -> Left eye (eye_sign = -1) sees it shifted RIGHT on screen -> samples LEFT  (x_src = v_uv.x - d)
+    //     -> Right eye (eye_sign = +1) sees it shifted LEFT on screen -> samples RIGHT (x_src = v_uv.x + d)
+    //   - Far object (depth = 0.0 < convergence): uncrossed disparity (recedes deep into screen)
+    //     -> Left eye samples RIGHT, Right eye samples LEFT.
+    //   Unified exact formula: x_src(z) = v_uv.x + eye_sign * (z - convergence) * max_shift.
+    //
+    // Marching z monotonically from 1.0 (front) -> 0.0 (back) guarantees a single smooth, watertight
+    // first crossing with the sculpted 3D surface — ZERO multi-copy edge echoes and ZERO holes!
+    float edge_fade = smoothstep(0.0, 0.04, v_uv.x) * smoothstep(0.0, 0.04, 1.0 - v_uv.x);
     float max_shift = pc.strength * edge_fade;
 
-    float center_d = sample_bilateral_depth(v_uv);
+    const int STEPS = 24;
+    float z_prev = 1.0;
+    float x_prev = v_uv.x + pc.eye_sign * (z_prev - pc.convergence) * max_shift;
+    float h_prev = sample_height(vec2(x_prev, v_uv.y));
+    float hit_x = x_prev;
+    bool hit = (h_prev >= z_prev);
 
-    // Search along the epipolar horizontal segment for source pixels whose depth projects onto v_uv.
-    // Picking the highest consistent depth ensures foreground objects properly occlude background;
-    // when a gap is disoccluded behind a foreground edge, we sample the lowest-depth background pixel.
-    float best_depth = -1.0;
-    vec2 best_uv = v_uv;
-    float min_bg_depth = center_d;
-    vec2 bg_uv = v_uv;
+    if (!hit) {
+        for (int i = 1; i <= STEPS; ++i) {
+            float z_cur = 1.0 - (float(i) / float(STEPS));
+            float x_cur = v_uv.x + pc.eye_sign * (z_cur - pc.convergence) * max_shift;
+            float h_cur = sample_height(vec2(x_cur, v_uv.y));
 
-    const int STEPS = 12;
-    float step_tol = (max_shift / float(STEPS)) * 1.35;
-    for (int i = 0; i <= STEPS; ++i) {
-        float t = float(i) / float(STEPS);
-        float disp = mix(-pc.convergence, 1.0 - pc.convergence, t) * max_shift * pc.eye_sign;
-        vec2 cand_uv = clamp(vec2(v_uv.x - disp, v_uv.y), vec2(0.001), vec2(0.999));
-        float cand_d = smoothstep(0.03, 0.97, texture(u_depth, cand_uv).r);
-        float expected_disp = (cand_d - pc.convergence) * max_shift * pc.eye_sign;
-        float err = abs((v_uv.x - cand_uv.x) - expected_disp);
-        if (err <= step_tol && cand_d > best_depth) {
-            best_depth = cand_d;
-            best_uv = cand_uv;
-        }
-        if (cand_d < min_bg_depth) {
-            min_bg_depth = cand_d;
-            bg_uv = cand_uv;
+            if (h_cur >= z_cur) {
+                // Exact linear interpolation of the continuous heightfield intersection
+                float diff_prev = z_prev - h_prev;
+                float diff_cur  = z_cur  - h_cur;
+                float frac = clamp(diff_prev / max(diff_prev - diff_cur, 1e-5), 0.0, 1.0);
+                hit_x = mix(x_prev, x_cur, frac);
+                hit = true;
+                break;
+            }
+            z_prev = z_cur;
+            x_prev = x_cur;
+            h_prev = h_cur;
         }
     }
 
-    vec2 final_uv;
-    if (best_depth >= 0.0) {
-        // Refine sample position with edge-locked bilateral depth
-        float refined_d = sample_bilateral_depth(best_uv);
-        float shift = (refined_d - pc.convergence) * max_shift * pc.eye_sign;
-        final_uv = clamp(vec2(v_uv.x - shift, v_uv.y), vec2(0.001), vec2(0.999));
-    } else {
-        // Disoccluded background gap behind foreground edge
-        final_uv = bg_uv;
+    if (!hit) {
+        hit_x = x_prev;
     }
 
+    vec2 final_uv = clamp(vec2(hit_x, v_uv.y), vec2(0.001), vec2(0.999));
     out_color = finalize_color(texture(u_video, final_uv).rgb);
 }
