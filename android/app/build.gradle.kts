@@ -12,7 +12,7 @@ android {
         minSdk = 29
         targetSdk = 34
         versionCode = System.getenv("XB_ANDROID_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(110) ?: 110
-        versionName = "1.1.0"
+        versionName = "1.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
