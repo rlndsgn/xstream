@@ -1,6 +1,7 @@
 pub mod h264_stats;
 pub mod lan;
 pub mod sdp;
+pub mod stun;
 
 use crate::audio::OpusAudioPacket;
 use crate::platform::{self, ThreadRole};
@@ -9,7 +10,8 @@ use crate::render::hud::{BootLogLevel, BootStatusEvent};
 use crate::video::depacketizer::{H264Depacketizer, VideoAccessUnit};
 use crate::webrtc::h264_stats::H264RtpAnalyzer;
 use crate::webrtc::lan::{
-    IceRouteKind, classify_active_pair, classify_candidate_sdp, discover_local_ipv4_interfaces,
+    IceRouteKind, classify_active_pair, classify_candidate_sdp,
+    discover_local_global_ipv6_interfaces, discover_local_ipv4_interfaces,
 };
 use crate::webrtc::sdp::{
     extract_ice_ufrag, normalize_ice_candidate, optimize_local_offer_sdp,
@@ -458,6 +460,36 @@ async fn run_streaming_session_guarded(
     let primary_local_ip = local_ifaces[0].ip;
     let primary_local_addr = SocketAddr::new(IpAddr::V4(primary_local_ip), local_port);
 
+    // 2b. Optional global IPv6 UDP socket (allows direct NAT-free P2P WAN when both networks
+    // support native IPv6, bypassing IPv4 CGNAT / symmetric NAT completely!).
+    let local_v6_ifaces = if cfg.bind_ip.is_none() {
+        discover_local_global_ipv6_interfaces()
+    } else {
+        Vec::new()
+    };
+    let udp6: Option<(UdpSocket, SocketAddr)> = if !local_v6_ifaces.is_empty() {
+        (|| -> Result<(UdpSocket, SocketAddr)> {
+            let raw6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(SockProtocol::UDP))
+                .context("Failed to create IPv6 UDP socket")?;
+            let _ = raw6.set_only_v6(true);
+            let _ = raw6.set_recv_buffer_size(4 * 1024 * 1024);
+            let _ = raw6.set_send_buffer_size(1024 * 1024);
+            let bind6 = std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+            raw6.bind(&bind6.into())
+                .context("Failed to bind IPv6 UDP socket")?;
+            raw6.set_nonblocking(true)
+                .context("Failed to set IPv6 UDP socket non-blocking")?;
+            let std6: std::net::UdpSocket = raw6.into();
+            let port6 = std6.local_addr()?.port();
+            let sock6 = UdpSocket::from_std(std6).context("Failed to wrap IPv6 UDP socket")?;
+            let primary_v6 = SocketAddr::new(IpAddr::V6(local_v6_ifaces[0].ip), port6);
+            Ok((sock6, primary_v6))
+        })()
+        .ok()
+    } else {
+        None
+    };
+
     let is_cloud = cfg.cloud_title_id.is_some();
     let mode_tag = if is_cloud { "xCloud" } else { "xHome" };
     let target_id = cfg
@@ -486,6 +518,15 @@ async fn run_streaming_session_guarded(
             "  - {:<10} {}:{} (rfc1918={}, virtual={})",
             iface.name, iface.ip, local_port, iface.is_rfc1918, iface.is_likely_virtual
         );
+    }
+    if let Some((_, primary_v6)) = udp6.as_ref() {
+        let port6 = primary_v6.port();
+        for iface in &local_v6_ifaces {
+            println!(
+                "  - {:<10} [{}]:{} (global_ipv6=true)",
+                iface.name, iface.ip, port6
+            );
+        }
     }
     emit_status(
         &sinks.status_tx,
@@ -534,10 +575,12 @@ async fn run_streaming_session_guarded(
         pref_w,
         pref_h,
         &local_ifaces,
+        &local_v6_ifaces,
         local_port,
         primary_local_addr,
         socket_buf_info,
         udp,
+        udp6,
         cmd_rx,
         sinks,
     )
@@ -561,9 +604,9 @@ async fn run_streaming_session_guarded(
             println!("[SESSION] Cleanly terminated {mode_tag} session.");
             Ok(())
         }
-        (Err(del_err), Ok(Some((mut rtc, udp)))) => {
+        (Err(del_err), Ok(Some((mut rtc, udp, udp6)))) => {
             warn!("Failed to DELETE {mode_tag} session ({del_err}); sending DTLS close_notify fallback...");
-            flush_dtls_close(&mut rtc, &udp);
+            flush_dtls_close(&mut rtc, &udp, udp6.as_ref().map(|(s, _)| s));
             Ok(())
         }
         (Err(del_err), Ok(None)) => {
@@ -581,12 +624,18 @@ async fn run_streaming_session_guarded(
     }
 }
 
-fn flush_dtls_close(rtc: &mut Rtc, udp: &UdpSocket) {
+fn flush_dtls_close(rtc: &mut Rtc, udp: &UdpSocket, udp6: Option<&UdpSocket>) {
     let _ = rtc.close();
     for _ in 0..8 {
         match rtc.poll_output() {
             Ok(Output::Transmit(tx)) => {
-                let _ = udp.try_send_to(&tx.contents, tx.destination);
+                if tx.destination.is_ipv6() {
+                    if let Some(s6) = udp6 {
+                        let _ = s6.try_send_to(&tx.contents, tx.destination);
+                    }
+                } else {
+                    let _ = udp.try_send_to(&tx.contents, tx.destination);
+                }
             }
             _ => break,
         }
@@ -601,13 +650,15 @@ async fn run_session_inner(
     pref_w: u32,
     pref_h: u32,
     local_ifaces: &[lan::LocalInterface],
+    local_v6_ifaces: &[lan::LocalIpv6Interface],
     local_port: u16,
     primary_local_addr: SocketAddr,
     socket_buf_info: String,
     udp: UdpSocket,
+    udp6: Option<(UdpSocket, SocketAddr)>,
     cmd_rx: &mut mpsc::UnboundedReceiver<InputCommand>,
     sinks: MediaSinks,
-) -> Result<Option<(Rtc, UdpSocket)>> {
+) -> Result<Option<(Rtc, UdpSocket, Option<(UdpSocket, SocketAddr)>)>> {
     let is_cloud = cfg.cloud_title_id.is_some();
     let provision_timeout = if is_cloud {
         Duration::from_secs(15 * 60)
@@ -702,8 +753,30 @@ async fn run_session_inner(
         },
     );
 
-    if let Ok(Some(conf)) = xhome.get_configuration(session_path).await {
-        debug!("Session configuration: {conf}");
+    let session_conf = match xhome.get_configuration(session_path).await {
+        Ok(conf) => {
+            if let Some(ref c) = conf {
+                debug!("Session configuration: {c}");
+            }
+            conf
+        }
+        Err(e) => {
+            debug!("Optional GET /configuration failed: {e}");
+            None
+        }
+    };
+
+    // 3b. Gather our public NAT-mapped IPv4 (`srflx`) candidate via RFC 5389 STUN on the EXACT
+    // same UDP socket so away-from-home Remote Play (`xHome`) can punch a bidirectional NAT hole
+    // through both the remote router and the home router!
+    let stun_servers = stun::extract_stun_servers(session_conf.as_ref());
+    let local_srflx =
+        stun::discover_public_ipv4_srflx(&udp, &stun_servers, Duration::from_millis(850)).await;
+    let local_srflx_ip: Option<Ipv4Addr> = local_srflx.as_ref().map(|(addr, _)| *addr.ip());
+    if let Some((mapped, ref srv)) = local_srflx {
+        println!("[STUN] Discovered public IPv4 srflx candidate: {mapped} (via {srv})");
+    } else {
+        println!("[STUN] No public IPv4 srflx candidate discovered (offline LAN or UDP 3478 blocked).");
     }
 
     // 4. Construct str0m Sans-I/O Rtc engine
@@ -733,6 +806,37 @@ async fn run_session_inner(
             .with_context(|| format!("Failed to create host candidate for {addr}"))?;
         if let Some(accepted) = rtc.add_local_candidate(cand) {
             added_local_candidates.push(accepted.clone());
+        }
+    }
+    // Add public IPv4 srflx candidate (enables remote WAN NAT traversal / UDP hole punching)
+    if let Some((mapped_v4, _)) = local_srflx {
+        let srflx_addr = SocketAddr::V4(mapped_v4);
+        match Candidate::server_reflexive(srflx_addr, primary_local_addr, Protocol::Udp) {
+            Ok(cand) => {
+                if let Some(accepted) = rtc.add_local_candidate(cand) {
+                    added_local_candidates.push(accepted.clone());
+                }
+            }
+            Err(e) => {
+                debug!("Skipping STUN srflx candidate {srflx_addr}: {e}");
+            }
+        }
+    }
+    // Add global IPv6 host candidates (direct NAT-free P2P when both endpoints have native IPv6)
+    if let Some((_, primary_v6)) = udp6.as_ref() {
+        let port6 = primary_v6.port();
+        for iface in local_v6_ifaces {
+            let addr6 = SocketAddr::new(IpAddr::V6(iface.ip), port6);
+            match Candidate::host(addr6, Protocol::Udp) {
+                Ok(cand) => {
+                    if let Some(accepted) = rtc.add_local_candidate(cand) {
+                        added_local_candidates.push(accepted.clone());
+                    }
+                }
+                Err(e) => {
+                    debug!("Skipping IPv6 host candidate {addr6}: {e}");
+                }
+            }
         }
     }
 
@@ -825,7 +929,7 @@ async fn run_session_inner(
     }
 
     println!(
-        "[ICE] Posting {} direct local IPv4 candidate(s) (sdpMid={first_mid}) and fetching Xbox candidates...",
+        "[ICE] Posting {} local candidate(s) (host + srflx/IPv6, sdpMid={first_mid}) and fetching Xbox candidates...",
         outbound_ice.len()
     );
     let remote_cands = xhome
@@ -842,32 +946,60 @@ async fn run_session_inner(
     let mut remote_relay_addrs: std::collections::HashSet<SocketAddr> =
         std::collections::HashSet::new();
 
+    // Check Xbox's public IPv4 srflx candidate against our own STUN public IP.
+    // If both are known and DIFFER, we are 100% proven remote (different routers/WAN) even if
+    // the remote router happens to share the exact same RFC 1918 subnet (e.g. both 192.168.0.0/24)!
+    let remote_srflx_ip: Option<Ipv4Addr> = remote_cands.iter().find_map(|rc| {
+        let norm = normalize_ice_candidate(&rc.candidate)?;
+        let summary = classify_candidate_sdp(&norm);
+        if summary.cand_type == "srflx" {
+            match summary.ip {
+                Some(IpAddr::V4(v4)) if !lan::is_rfc1918(v4) => Some(v4),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    });
+    let proven_remote_wan = match (local_srflx_ip, remote_srflx_ip) {
+        (Some(local_pub), Some(remote_pub)) => local_pub != remote_pub,
+        _ => false,
+    };
+    if proven_remote_wan {
+        println!(
+            "[ICE] Different public IPs detected (local={:?} vs xbox={:?}) -> remote WAN mode (ignoring private LAN subnet collision).",
+            local_srflx_ip, remote_srflx_ip
+        );
+    }
+
     // First check whether the Xbox is on our exact local LAN subnet.
     // - At home (`has_same_subnet_lan == true`): `--strict-lan` strictly blocks TURN relay so home play
     //   can never silently degrade to relayed routing.
     // - Away from home (`has_same_subnet_lan == false`, e.g. remote 5 GHz Wi-Fi or 5G hotspot):
-    //   ICE always prioritizes direct P2P WAN (`srflx`, RFC 8445 pref 100) over TURN (`relay`, pref 0),
+    //   ICE always prioritizes direct P2P WAN (`srflx` / global IPv6) over TURN (`relay`),
     //   and we allow TURN as a low-priority fallback in case carrier/hotel symmetric NAT blocks P2P.
-    let has_same_subnet_lan = remote_cands.iter().any(|rc| {
-        normalize_ice_candidate(&rc.candidate).is_some_and(|norm| {
-            let summary = classify_candidate_sdp(&norm);
-            summary.route_kind == IceRouteKind::DirectLan
-                && summary.ip.is_some_and(|ip| match ip {
-                    IpAddr::V4(v4) => local_ifaces.iter().any(|iface| iface.same_subnet(v4)),
-                    IpAddr::V6(_) => false,
-                })
-        })
-    });
+    let has_same_subnet_lan = !proven_remote_wan
+        && remote_cands.iter().any(|rc| {
+            normalize_ice_candidate(&rc.candidate).is_some_and(|norm| {
+                let summary = classify_candidate_sdp(&norm);
+                summary.route_kind == IceRouteKind::DirectLan
+                    && summary.ip.is_some_and(|ip| match ip {
+                        IpAddr::V4(v4) => local_ifaces.iter().any(|iface| iface.same_subnet(v4)),
+                        IpAddr::V6(_) => false,
+                    })
+            })
+        });
 
     for rc in &remote_cands {
         let Some(norm) = normalize_ice_candidate(&rc.candidate) else {
             continue;
         };
         let summary = classify_candidate_sdp(&norm);
-        let is_same_subnet = summary.ip.is_some_and(|ip| match ip {
-            IpAddr::V4(v4) => local_ifaces.iter().any(|iface| iface.same_subnet(v4)),
-            IpAddr::V6(_) => false,
-        });
+        let is_same_subnet = !proven_remote_wan
+            && summary.ip.is_some_and(|ip| match ip {
+                IpAddr::V4(v4) => local_ifaces.iter().any(|iface| iface.same_subnet(v4)),
+                IpAddr::V6(_) => false,
+            });
 
         let tag = if is_same_subnet && summary.route_kind == IceRouteKind::DirectLan {
             lan_remote_count += 1;
@@ -875,6 +1007,18 @@ async fn run_session_inner(
         } else {
             summary.route_kind.label()
         };
+
+        // When proven remote (different public IPs), skip Xbox's private RFC 1918 host candidate
+        // so str0m doesn't waste high-priority ICE checks pinging an unrelated device on the remote LAN!
+        if proven_remote_wan && summary.route_kind == IceRouteKind::DirectLan {
+            println!("  [SKIPPED REMOTE-LAN]    {tag:<24} {norm}");
+            continue;
+        }
+        // Skip remote IPv6 candidates if we have no local IPv6 socket bound
+        if udp6.is_none() && matches!(summary.ip, Some(IpAddr::V6(_))) {
+            println!("  [SKIPPED NO-LOCAL-V6]   {tag:<24} {norm}");
+            continue;
+        }
 
         if summary.route_kind == IceRouteKind::Relay {
             if let (Some(ip), Some(port)) = (summary.ip, summary.port) {
@@ -959,6 +1103,11 @@ async fn run_session_inner(
     } else {
         vec![0u8; 4096]
     };
+    let mut recv_buf_v6 = if udp6.is_some() {
+        vec![0u8; 4096]
+    } else {
+        Vec::new()
+    };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut batch_reader = LinuxUdpBatchReader::new();
     let mut outbound_dc_queue: VecDeque<PendingSend> = VecDeque::new();
@@ -1019,14 +1168,20 @@ async fn run_session_inner(
     let mut fast_rx_streak: u8 = 0;
     let mut shutdown_sig = std::pin::pin!(wait_for_shutdown_signal());
     let mut should_exit = false;
+    let mut exit_end_kind = SessionEndKind::Unknown;
 
+    let srflx_summary = match local_srflx {
+        Some((mapped, _)) => format!("srflx {mapped}"),
+        None => "no STUN srflx".to_string(),
+    };
+    let v6_summary = if udp6.is_some() { "+IPv6" } else { "" };
     println!("[WEBRTC] Entering str0m Sans-I/O event loop (Ctrl+C to stop)...");
     emit_status(
         &sinks.status_tx,
         BootStatusEvent::Step {
             level: BootLogLevel::Ok,
             done: format!(
-                "ICE candidates loaded ({added_remote_count} remote, {lan_remote_count} LAN)"
+                "ICE loaded ({added_remote_count} remote, {lan_remote_count} LAN, {srflx_summary}{v6_summary})"
             ),
             next_busy: Some("Handshaking ICE + DTLS (str0m)...".into()),
         },
@@ -1039,7 +1194,15 @@ async fn run_session_inner(
             match rtc.poll_output() {
                 Ok(Output::Timeout(t)) => break t,
                 Ok(Output::Transmit(tx)) => {
-                    if let Err(e) = udp.try_send_to(&tx.contents, tx.destination)
+                    if tx.destination.is_ipv6() {
+                        if let Some((ref sock6, _)) = udp6 {
+                            if let Err(e) = sock6.try_send_to(&tx.contents, tx.destination)
+                                && e.kind() != std::io::ErrorKind::WouldBlock
+                            {
+                                debug!("UDP6 send_to {} error: {e}", tx.destination);
+                            }
+                        }
+                    } else if let Err(e) = udp.try_send_to(&tx.contents, tx.destination)
                         && e.kind() != std::io::ErrorKind::WouldBlock
                     {
                         debug!("UDP send_to {} error: {e}", tx.destination);
@@ -1057,6 +1220,7 @@ async fn run_session_inner(
                         }
                         if state == IceConnectionState::Disconnected {
                             println!("[ICE] Disconnected.");
+                            exit_end_kind = SessionEndKind::IceDisconnected;
                             record_end_kind(&sinks.end_kind, SessionEndKind::IceDisconnected);
                             should_exit = true;
                         }
@@ -1074,6 +1238,7 @@ async fn run_session_inner(
                     }
                     Event::Closed => {
                         println!("[WEBRTC] Peer closed connection.");
+                        exit_end_kind = SessionEndKind::PeerClosed;
                         record_end_kind(&sinks.end_kind, SessionEndKind::PeerClosed);
                         should_exit = true;
                     }
@@ -1145,6 +1310,7 @@ async fn run_session_inner(
                                                 false,
                                                 reply.into_bytes(),
                                             );
+                                            exit_end_kind = SessionEndKind::ServerDisconnect;
                                             record_end_kind(
                                                 &sinks.end_kind,
                                                 SessionEndKind::ServerDisconnect,
@@ -1509,6 +1675,7 @@ async fn run_session_inner(
         // bursts never delay a button press.
         if let Ok(cmd) = cmd_rx.try_recv() {
             if matches!(cmd, InputCommand::Quit) {
+                exit_end_kind = SessionEndKind::UserQuit;
                 record_end_kind(&sinks.end_kind, SessionEndKind::UserQuit);
             }
             apply_input_command(
@@ -1571,6 +1738,19 @@ async fn run_session_inner(
                 Err(e) => {
                     fast_rx_streak = 0;
                     warn!("UDP try_recv_from error: {e}");
+                }
+            }
+            if let Some((ref sock6, primary_v6_addr)) = udp6 {
+                match sock6.try_recv_from(&mut recv_buf_v6) {
+                    Ok((n, source)) => {
+                        fast_rx_streak += 1;
+                        ingest_udp_packet(&mut rtc, &recv_buf_v6[..n], source, primary_v6_addr);
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        warn!("UDP6 try_recv_from error: {e}");
+                    }
                 }
             }
         } else {
@@ -1709,11 +1889,13 @@ async fn run_session_inner(
             biased;
             sig_name = &mut shutdown_sig => {
                 println!("\n[SESSION] {sig_name} received, disconnecting cleanly...");
+                exit_end_kind = SessionEndKind::UserQuit;
                 record_end_kind(&sinks.end_kind, SessionEndKind::UserQuit);
                 should_exit = true;
             }
             Some(cmd) = cmd_rx.recv() => {
                 if matches!(cmd, InputCommand::Quit) {
+                    exit_end_kind = SessionEndKind::UserQuit;
                     record_end_kind(&sinks.end_kind, SessionEndKind::UserQuit);
                 }
                 apply_input_command(
@@ -1740,6 +1922,16 @@ async fn run_session_inner(
                     }
                     Err(e) => {
                         warn!("UDP recv error: {e}");
+                    }
+                }
+            }
+            recv6_res = wait_udp6_rx(udp6.as_ref(), &mut recv_buf_v6), if udp6.is_some() => {
+                match recv6_res {
+                    Ok((n, source, primary_v6_addr)) => {
+                        ingest_udp_packet(&mut rtc, &recv_buf_v6[..n], source, primary_v6_addr);
+                    }
+                    Err(e) => {
+                        warn!("UDP6 recv error: {e}");
                     }
                 }
             }
@@ -1849,7 +2041,41 @@ async fn run_session_inner(
         video_analyzer.total_gaps
     );
 
-    Ok(Some((rtc, udp)))
+    if ice_connected_at.is_none()
+        && exit_end_kind != SessionEndKind::UserQuit
+        && cfg.duration.is_none()
+    {
+        if local_srflx_ip.is_none() && udp6.is_none() {
+            bail!(
+                "ICE handshake timed out (STUN public IP lookup failed — UDP 3478 may be blocked on this network)."
+            );
+        }
+        if proven_remote_wan {
+            bail!(
+                "ICE handshake timed out over remote WAN (no P2P UDP reply from Xbox; home or remote router NAT/UPnP may be blocking UDP)."
+            );
+        }
+        bail!(
+            "ICE handshake timed out before connecting to {} (state={}).",
+            cfg.console_name,
+            exit_end_kind.label()
+        );
+    }
+
+    Ok(Some((rtc, udp, udp6)))
+}
+
+async fn wait_udp6_rx(
+    udp6: Option<&(UdpSocket, SocketAddr)>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr, SocketAddr)> {
+    match udp6 {
+        Some((sock, primary_v6)) => {
+            let (n, src) = sock.recv_from(buf).await?;
+            Ok((n, src, *primary_v6))
+        }
+        None => std::future::pending().await,
+    }
 }
 
 enum UdpWaitOutcome {

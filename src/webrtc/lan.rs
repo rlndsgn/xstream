@@ -118,6 +118,58 @@ pub fn discover_local_ipv4_interfaces() -> Result<Vec<LocalInterface>> {
     Ok(results)
 }
 
+/// Discovered global non-Teredo local IPv6 interface eligible for direct NAT-free P2P WAN ICE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalIpv6Interface {
+    pub name: String,
+    pub ip: Ipv6Addr,
+    pub is_likely_virtual: bool,
+}
+
+/// Enumerates global unicast (non-loopback, non-link-local, non-ULA, non-Teredo) local IPv6
+/// addresses so remote sessions can connect directly over native IPv6 when both networks support
+/// IPv6 (completely bypassing IPv4 NAT / CGNAT).
+pub fn discover_local_global_ipv6_interfaces() -> Vec<LocalIpv6Interface> {
+    let Ok(ifaces) = get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for iface in ifaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        if let IfAddr::V6(v6) = iface.addr {
+            let ip = v6.ip;
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local()
+                || ip.is_multicast()
+                || is_teredo_ipv6(ip)
+            {
+                continue;
+            }
+            // Global unicast IPv6 (`2000::/3`)
+            if (ip.segments()[0] & 0xe000) != 0x2000 {
+                continue;
+            }
+            let virt = is_likely_virtual_iface(&iface.name);
+            if virt {
+                continue;
+            }
+            results.push(LocalIpv6Interface {
+                name: iface.name,
+                ip,
+                is_likely_virtual: virt,
+            });
+        }
+    }
+    results.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.ip.cmp(&b.ip)));
+    let mut seen = std::collections::HashSet::new();
+    results.retain(|i| seen.insert(i.ip));
+    results
+}
+
 /// Classifies a single ICE candidate SDP string (`candidate:...` or `a=candidate:...`).
 pub fn classify_candidate_sdp(raw: &str) -> CandidateSummary {
     let trimmed = raw.trim().strip_prefix("a=").unwrap_or(raw.trim());

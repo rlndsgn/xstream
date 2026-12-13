@@ -294,7 +294,12 @@ impl SessionDiagnostics {
         out.push_str("\n--- Automated Optimization Findings ---\n");
         let mut issues = 0usize;
 
-        if self.is_relay {
+        if self.ice_route.starts_with("NEGOTIATING")
+            || (self.total_frames_decoded == 0 && self.decode_ms.is_empty())
+        {
+            issues += 1;
+            out.push_str("[FAIL] ICE handshake did not complete or zero video frames arrived. If playing away from home, check router UPnP/NAT (UDP hole punching) or test another Wi-Fi/hotspot.\n");
+        } else if self.is_relay {
             issues += 1;
             out.push_str("[FIX] ICE fell back to a TURN RELAY! If at home, verify AP/Client Isolation is OFF; if away, strict carrier/hotel NAT blocked direct P2P.\n");
         } else if !self.is_direct_lan {
@@ -1943,6 +1948,18 @@ mod tests {
         assert!(text.contains("XSTREAM SESSION DIAGNOSTIC REPORT"));
         assert!(text.contains("[PASS]"));
         assert!(text.contains("2560x1440"));
+
+        // Zero-frame / negotiating session must emit [FAIL], never [PASS]
+        let negotiating = SessionDiagnostics::new(
+            "Xbox Series X".into(),
+            "VA-API ZERO-COPY".into(),
+            true,
+            "Vulkan Zero-Copy DMA-BUF (MAILBOX)".into(),
+            "PipeWire RT (5.3ms)".into(),
+        );
+        let fail_text = negotiating.format_report();
+        assert!(fail_text.contains("[FAIL]"));
+        assert!(!fail_text.contains("[PASS]"));
     }
 
     #[test]

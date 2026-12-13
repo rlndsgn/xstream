@@ -1745,7 +1745,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 .as_ref()
                 .map(AudioEngine::telemetry)
                 .unwrap_or_default();
-            let ice_tag = if tel.is_direct_lan {
+            let ice_tag = if tel.ice_route.starts_with("NEGOTIATING") {
+                "NEGOTIATING"
+            } else if tel.is_direct_lan {
                 "DIRECT-LAN"
             } else if tel.is_relay {
                 "TURN-RELAY"
@@ -1900,6 +1902,13 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         // animate the retro BIOS boot console (~10 Hz) so startup is never a blank black screen.
         if !first_frame_presented {
             while let Ok(sev) = status_rx.try_recv() {
+                if let BootStatusEvent::Step { ref done, .. } = sev {
+                    flight_handle.record(FlightEvent::SessionNote {
+                        t_ms: flight_handle.elapsed_ms(),
+                        tag: "BOOT",
+                        msg: done.clone(),
+                    });
+                }
                 boot_console.apply_event(sev);
             }
         }
