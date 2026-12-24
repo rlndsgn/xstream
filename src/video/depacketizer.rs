@@ -144,8 +144,9 @@ impl H264Depacketizer {
     /// Updates the bounded reorder window and packet capacity dynamically for LAN vs. WAN/5G.
     ///
     /// - **Direct-LAN (`RTT < 12 ms`):** locked at `7 ms / 48 packets` (exact low-latency LAN tuning).
-    /// - **WAN / 5G (`!is_direct_lan` or `RTT >= 12 ms`):** scales to `1.5 * RTT + 10 ms` (15..=90 ms)
-    ///   and `160` packets so `str0m` RTCP NACK can repair lost packets in 1 RTT without firing PLI storms.
+    /// - **WAN / 5G (`!is_direct_lan` or `RTT >= 12 ms`):** scales to `(38 + 1.8 * RTT)` ms (`48..=120 ms`)
+    ///   and `320` packets so `str0m`'s `33 ms` NACK poll tick + 1 RTT RTX retransmit completes cleanly
+    ///   without triggering PLI keyframe freezes.
     ///
     /// In-order packets always bypass this buffer with **0.0 ms** added latency.
     pub fn configure_for_network(&mut self, is_direct_lan: bool, rtt_ms: Option<f64>) {
@@ -542,14 +543,16 @@ impl H264Depacketizer {
 /// Computes `(max_reorder_wait, max_reorder_packets)` for the active network path.
 ///
 /// Direct-LAN (`RTT < 12 ms`) stays strictly at `7 ms / 48 packets`.
-/// Remote WAN / 5G scales with measured RTT so RTCP NACK retransmits arrive before timeout.
+/// Remote WAN / 5G accounts for `str0m`'s `33 ms` `NACK_MIN_INTERVAL` poll tick plus measured RTT
+/// and jitter (`38 + 1.8 * RTT`, clamped to `48..=120 ms`, `320` packets) so RTCP NACK + RTX
+/// repairs single-packet WAN drops seamlessly before timing out into a PLI keyframe freeze.
 pub fn compute_reorder_tuning(is_direct_lan: bool, rtt_ms: Option<f64>) -> (Duration, usize) {
     if is_direct_lan && rtt_ms.unwrap_or(0.0) < 12.0 {
         return (Duration::from_millis(7), 48);
     }
     let rtt = rtt_ms.unwrap_or(20.0).max(0.0);
-    let wait_ms = (rtt * 1.5 + 10.0).clamp(15.0, 90.0).round() as u64;
-    (Duration::from_millis(wait_ms), 160)
+    let wait_ms = (38.0 + rtt * 1.8).clamp(48.0, 120.0).round() as u64;
+    (Duration::from_millis(wait_ms), 320)
 }
 
 #[cfg(test)]
@@ -708,20 +711,25 @@ mod tests {
             compute_reorder_tuning(true, Some(2.5)),
             (Duration::from_millis(7), 48)
         );
-        // Remote 5 GHz Wi-Fi (18 ms RTT -> 37 ms NACK window, 160 packets)
+        // Low-RTT Fiber WAN (5 ms RTT -> 48 ms covers str0m 33 ms NACK tick + RTT + jitter)
+        assert_eq!(
+            compute_reorder_tuning(false, Some(5.0)),
+            (Duration::from_millis(48), 320)
+        );
+        // Remote 5 GHz Wi-Fi (18 ms RTT -> 70 ms NACK window, 320 packets)
         assert_eq!(
             compute_reorder_tuning(false, Some(18.0)),
-            (Duration::from_millis(37), 160)
+            (Duration::from_millis(70), 320)
         );
-        // 5G cellular hotspot (40 ms RTT -> 70 ms NACK window, 160 packets)
+        // 5G cellular hotspot (40 ms RTT -> 110 ms NACK window, 320 packets)
         assert_eq!(
             compute_reorder_tuning(false, Some(40.0)),
-            (Duration::from_millis(70), 160)
+            (Duration::from_millis(110), 320)
         );
-        // Extreme WAN clamps safely at 90 ms
+        // Extreme WAN clamps safely at 120 ms
         assert_eq!(
             compute_reorder_tuning(false, Some(120.0)),
-            (Duration::from_millis(90), 160)
+            (Duration::from_millis(120), 320)
         );
     }
 }

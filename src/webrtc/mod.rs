@@ -875,7 +875,10 @@ async fn run_session_inner(
         .ok_or_else(|| anyhow!("str0m sdp_api().apply() returned None"))?;
 
     let raw_offer_sdp = offer.to_sdp_string();
-    let offer_sdp = optimize_local_offer_sdp(&raw_offer_sdp, cfg.max_video_bitrate_kbps);
+    let offer_sdp = optimize_local_offer_sdp(&raw_offer_sdp, cfg.max_video_bitrate_kbps).replace(
+        " raddr 0.0.0.0 rport 0",
+        &format!(" raddr {} rport {}", primary_local_addr.ip(), local_port),
+    );
     let local_ufrag = extract_ice_ufrag(&offer_sdp);
 
     // 5. Exchange SDP Offer -> Answer with Xbox
@@ -884,6 +887,8 @@ async fn run_session_inner(
         cfg.max_video_bitrate_kbps
     );
     let sdp_res = xhome.exchange_sdp(session_path, &offer_sdp).await?;
+    debug!("Local SDP Offer:\n{offer_sdp}");
+    debug!("Remote SDP Answer:\n{}", sdp_res.answer_sdp);
     println!(
         "[SIGNALING] Received SDP Answer (control=v{:?}, input=v{:?}, message=v{:?})",
         sdp_res.control_version, sdp_res.input_version, sdp_res.message_version
@@ -916,11 +921,32 @@ async fn run_session_inner(
     // 6. Exchange ICE candidates with exact str0m m-line 0 sdpMid
     let first_mid = audio_mid.to_string();
     let mut outbound_ice = Vec::new();
-    for cand in &added_local_candidates {
+    for (idx, cand) in added_local_candidates.iter().enumerate() {
         let sdp_str = cand.to_sdp_string();
-        if let Some(normalized) = normalize_ice_candidate(&sdp_str) {
+        if let Some(mut normalized) = normalize_ice_candidate(&sdp_str) {
+            // Replace str0m's spoofed `raddr 0.0.0.0 rport 0` with real local base ip/port
+            // and append `generation 0` to match Chrome/libwebrtc candidate formatting.
+            if normalized.contains(" raddr 0.0.0.0 rport 0") {
+                normalized = normalized.replace(
+                    " raddr 0.0.0.0 rport 0",
+                    &format!(" raddr {} rport {}", primary_local_addr.ip(), local_port),
+                );
+            }
+            if !normalized.contains(" generation ") {
+                if let Some(pos) = normalized.find(" ufrag ") {
+                    normalized.insert_str(pos, " generation 0");
+                } else {
+                    normalized.push_str(" generation 0");
+                }
+            }
+            // Also normalize hex foundation to numeric foundation like Chrome/Xbox libwebrtc
+            if let Some(rest) = normalized.strip_prefix("candidate:")
+                && let Some((_, tail)) = rest.split_once(' ')
+            {
+                normalized = format!("candidate:{} {}", 1000000001u32 + idx as u32, tail);
+            }
             outbound_ice.push(OutboundIceCandidate {
-                candidate: normalized,
+                candidate: format!("a={normalized}"),
                 sdp_m_line_index: 0,
                 sdp_mid: first_mid.clone(),
                 username_fragment: local_ufrag.clone(),
@@ -1415,6 +1441,10 @@ async fn run_session_inner(
                                 );
                                 if dep_out.request_pli {
                                     pending_pli_request = true;
+                                } else if dep_out.frames.iter().any(|au| au.is_keyframe) {
+                                    // A clean IDR already recovered the decoder; drop any stale
+                                    // deferred PLI so we don't trigger an unnecessary extra IDR.
+                                    pending_pli_request = false;
                                 }
                                 if !dep_out.frames.is_empty() {
                                     // Drain recycled decode buffers once per emitted frame (60 Hz)
@@ -1632,19 +1662,29 @@ async fn run_session_inner(
             continue;
         }
 
-        // Priority 2: Send RTCP PLI + controlV1 keyframe request on unrecovered loss (rate-limited to 500ms).
+        // Priority 2: Send RTCP PLI on unrecovered loss (adaptive 130-250ms cooldown).
         // When H264Depacketizer is active (playable mode), only fire PLI after the reorder/NACK window
         // actually expires — never prematurely on a single harmlessly reordered Wi-Fi packet!
+        // Send ONLY RTCP PLI when the video SSRC is known (falling back to DataChannel controlV1 only
+        // if SSRC is unavailable) so Xbox emits ONE clean IDR instead of two back-to-back ~110 KB IDRs.
         let analyzer_pli = video_analyzer.take_pli_request();
         let wants_pli = if sinks.video_tx.is_some() {
             pending_pli_request
         } else {
             pending_pli_request || analyzer_pli
         };
-        if wants_pli && last_pli_sent.elapsed() >= Duration::from_millis(500) {
+        let pli_cooldown = compute_pli_cooldown(last_rtt_ms);
+        if wants_pli && last_pli_sent.elapsed() >= pli_cooldown {
             pending_pli_request = false;
             last_pli_sent = Instant::now();
             total_pli_sent += 1;
+            if let Some(ssrc) = video_ssrc
+                && let Some(rx) = rtc.direct_api().stream_rx(&ssrc)
+            {
+                rx.request_keyframe(KeyframeRequestKind::Pli);
+                debug!("Sent RTCP PLI for video SSRC {ssrc:?}");
+                continue;
+            }
             if control_started {
                 enqueue_dc(
                     &mut outbound_dc_queue,
@@ -1652,12 +1692,7 @@ async fn run_session_inner(
                     false,
                     control::video_keyframe_requested_json(true).into_bytes(),
                 );
-            }
-            if let Some(ssrc) = video_ssrc
-                && let Some(rx) = rtc.direct_api().stream_rx(&ssrc)
-            {
-                rx.request_keyframe(KeyframeRequestKind::Pli);
-                debug!("Sent RTCP PLI + control keyframe request for video SSRC {ssrc:?}");
+                debug!("Sent controlV1 keyframe fallback request (video SSRC unavailable)");
                 continue;
             }
         }
@@ -1849,6 +1884,10 @@ async fn run_session_inner(
         if let Some(dep_deadline) = depacketizer.reorder_deadline() {
             let dep_wait = dep_deadline.saturating_duration_since(now);
             wait_duration = wait_duration.min(dep_wait);
+        }
+        if pending_pli_request {
+            let pli_deadline = last_pli_sent + compute_pli_cooldown(last_rtt_ms);
+            wait_duration = wait_duration.min(pli_deadline.saturating_duration_since(now));
         }
         if let Some(phase) = input_state.sleep_phase {
             let sleep_deadline = match phase {
@@ -2213,6 +2252,16 @@ async fn wait_for_cancel_cmd(cmd_rx: &mut mpsc::UnboundedReceiver<InputCommand>)
     }
 }
 
+/// Computes the adaptive minimum cooldown between consecutive recovery PLI requests.
+///
+/// Sized above Xbox's ~70 ms IDR turnaround plus 3x RTT (`130..=250 ms`) so an in-flight
+/// keyframe never triggers a duplicate PLI, while avoiding 500–962 ms freezes on back-to-back drops.
+pub(crate) fn compute_pli_cooldown(rtt_ms: Option<f64>) -> Duration {
+    let rtt = rtt_ms.unwrap_or(20.0).max(0.0);
+    let ms = (rtt * 3.0 + 110.0).clamp(130.0, 250.0).round() as u64;
+    Duration::from_millis(ms)
+}
+
 async fn wait_for_shutdown_signal() -> &'static str {
     #[cfg(unix)]
     {
@@ -2231,5 +2280,20 @@ async fn wait_for_shutdown_signal() -> &'static str {
     {
         let _ = tokio::signal::ctrl_c().await;
         "SIGINT (Ctrl+C)"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pli_cooldown_scales_safely_with_rtt() {
+        assert_eq!(compute_pli_cooldown(Some(2.0)), Duration::from_millis(130));
+        assert_eq!(compute_pli_cooldown(Some(5.0)), Duration::from_millis(130));
+        assert_eq!(compute_pli_cooldown(Some(20.0)), Duration::from_millis(170));
+        assert_eq!(compute_pli_cooldown(Some(40.0)), Duration::from_millis(230));
+        assert_eq!(compute_pli_cooldown(Some(100.0)), Duration::from_millis(250));
+        assert_eq!(compute_pli_cooldown(None), Duration::from_millis(170));
     }
 }

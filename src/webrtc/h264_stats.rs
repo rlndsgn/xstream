@@ -89,17 +89,28 @@ impl H264RtpAnalyzer {
         self.window_bytes += payload.len() as u64;
 
         let mut gap_detected = false;
-        if let Some(prev) = self.last_seq {
-            let delta = seq.wrapping_sub(prev);
-            if delta > 1 && delta < 32_768 {
-                let lost = u64::from(delta - 1);
-                self.window_gaps += lost;
-                self.total_gaps += lost;
-                self.needs_pli = true;
-                gap_detected = true;
+        match self.last_seq {
+            None => {
+                self.last_seq = Some(seq);
+            }
+            Some(prev) => {
+                let delta = seq.wrapping_sub(prev);
+                if delta == 0 || delta >= 32_768 {
+                    // Late, duplicate, or RTX-retransmitted packet behind the highest seen seq:
+                    // never rewind `last_seq` backwards (which would manufacture phantom gaps
+                    // on the very next in-order RTP packet).
+                } else {
+                    if delta > 1 {
+                        let lost = u64::from(delta - 1);
+                        self.window_gaps += lost;
+                        self.total_gaps += lost;
+                        self.needs_pli = true;
+                        gap_detected = true;
+                    }
+                    self.last_seq = Some(seq);
+                }
             }
         }
-        self.last_seq = Some(seq);
 
         if self.last_rtp_ts.is_some_and(|prev_ts| prev_ts != rtp_timestamp) {
             self.current_au_seen_idr = false;
@@ -244,5 +255,17 @@ mod tests {
         assert!(analyzer.on_rtp_packet(t0 + Duration::from_millis(33), 105, 10500, true, &p_slice));
         assert_eq!(analyzer.total_gaps, 2);
         assert!(analyzer.take_pli_request());
+
+        // Advance smoothly to seq 190
+        for s in 106..=190u16 {
+            assert!(!analyzer.on_rtp_packet(t0 + Duration::from_millis(40), s, 12000, false, &p_slice));
+        }
+        assert_eq!(analyzer.total_gaps, 2);
+
+        // Late RTX retransmit for seq 103 arrives after seq 190: must NOT rewind last_seq
+        // or manufacture phantom gaps when seq 191 arrives next!
+        assert!(!analyzer.on_rtp_packet(t0 + Duration::from_millis(41), 103, 10500, false, &p_slice));
+        assert!(!analyzer.on_rtp_packet(t0 + Duration::from_millis(42), 191, 12000, true, &p_slice));
+        assert_eq!(analyzer.total_gaps, 2);
     }
 }
