@@ -40,6 +40,7 @@ pub struct SessionDiagnostics {
     pub reasm_ms: Vec<f64>,
     pub decode_ms: Vec<f64>,
     pub wake_ms: Vec<f64>,
+    pub pace_ms: Vec<f64>,
     pub present_ms: Vec<f64>,
     pub client_cpu_ms: Vec<f64>,
     pub fence_ms: Vec<f64>,
@@ -94,6 +95,7 @@ impl SessionDiagnostics {
             reasm_ms: Vec::with_capacity(2048),
             decode_ms: Vec::with_capacity(2048),
             wake_ms: Vec::with_capacity(2048),
+            pace_ms: Vec::with_capacity(2048),
             present_ms: Vec::with_capacity(2048),
             client_cpu_ms: Vec::with_capacity(2048),
             fence_ms: Vec::with_capacity(2048),
@@ -138,6 +140,7 @@ impl SessionDiagnostics {
         let reasm_stats = StatSummary::from_slice(&self.reasm_ms);
         let dec_stats = StatSummary::from_slice(&self.decode_ms);
         let wake_stats = StatSummary::from_slice(&self.wake_ms);
+        let pace_stats = StatSummary::from_slice(&self.pace_ms);
         let pres_stats = StatSummary::from_slice(&self.present_ms);
         let cli_stats = StatSummary::from_slice(&self.client_cpu_ms);
         let fence_stats = StatSummary::from_slice(&self.fence_ms);
@@ -198,6 +201,12 @@ impl SessionDiagnostics {
             out.push_str(&format!(
                 "Wake Latency:     min={:.2}ms avg={:.2}ms p95={:.2}ms max={:.2}ms (decoded -> main thread take)\n",
                 wake_stats.min, wake_stats.avg, wake_stats.p95, wake_stats.max
+            ));
+        }
+        if pace_stats.count > 0 {
+            out.push_str(&format!(
+                "Pace Hold:        min={:.2}ms avg={:.2}ms p95={:.2}ms max={:.2}ms (intentional micro-pacer smoothing)\n",
+                pace_stats.min, pace_stats.avg, pace_stats.p95, pace_stats.max
             ));
         }
         if cli_stats.count > 0 {
@@ -412,6 +421,7 @@ pub struct FrameTraceSample {
     pub reasm_us: u64,
     pub dec_us: u64,
     pub wake_us: u64,
+    pub pace_us: u64,
     pub loop_ev_us: u64,
     pub fence_us: u64,
     pub acq_us: u64,
@@ -458,6 +468,7 @@ pub enum FlightEvent {
         reasm_ms: f64,
         dec_ms: f64,
         wake_ms: f64,
+        pace_ms: f64,
         pres_ms: f64,
         client_cpu_ms: f64,
         fence_ms: f64,
@@ -706,7 +717,7 @@ impl SessionFlightRecorder {
                 if let Some(ref mut cw) = csv_w {
                     let _ = writeln!(
                         cw,
-                        "frame,t_us,rtp_ts,rtp_dt_ms,au_gap_us,present_dt_us,e2e_us,reasm_us,dec_us,wake_us,loop_ev_us,fence_us,acq_us,submit_us,present_call_us,present_total_us,vcn_busy,gpu_sync_ok,fresher_swap,hud_upload,is_idr,img_idx,stale_drops,au_bytes"
+                        "frame,t_us,rtp_ts,rtp_dt_ms,au_gap_us,present_dt_us,e2e_us,reasm_us,dec_us,wake_us,pace_us,loop_ev_us,fence_us,acq_us,submit_us,present_call_us,present_total_us,vcn_busy,gpu_sync_ok,fresher_swap,hud_upload,is_idr,img_idx,stale_drops,au_bytes"
                     );
                     let _ = cw.flush();
                 }
@@ -853,7 +864,7 @@ fn open_log_file_with_fallback(preferred: &Path) -> Option<(PathBuf, File)> {
 fn write_frame_trace_csv(w: &mut BufWriter<File>, s: FrameTraceSample) {
     let _ = writeln!(
         w,
-        "{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        "{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         s.frame_idx,
         s.t_us,
         s.rtp_ts,
@@ -864,6 +875,7 @@ fn write_frame_trace_csv(w: &mut BufWriter<File>, s: FrameTraceSample) {
         s.reasm_us,
         s.dec_us,
         s.wake_us,
+        s.pace_us,
         s.loop_ev_us,
         s.fence_us,
         s.acq_us,
@@ -1005,6 +1017,7 @@ fn write_flight_event(w: &mut BufWriter<File>, ev: FlightEvent) {
             reasm_ms,
             dec_ms,
             wake_ms,
+            pace_ms,
             pres_ms,
             client_cpu_ms,
             fence_ms,
@@ -1043,7 +1056,7 @@ fn write_flight_event(w: &mut BufWriter<File>, ev: FlightEvent) {
             let hw_suffix = read_linux_hw_1hz_compact();
             let _ = writeln!(
                 w,
-                "[1HZ] t={t_s:6.1}s | rtt={rtt} jit={jit_ms:4.1}ms | rx={rx_fps:4.1} pres={pres_fps:4.1} mbps={mbps:4.1} | reasm={reasm_ms:4.1} dec={dec_ms:4.1} wake={wake_ms:4.2} pres={pres_ms:4.1} cli={client_cpu_ms:4.1}ms (f={fence_ms:.1} a={acq_ms:.1} s={sub_ms:.1}) | drop=+{drop_delta}({drop_total}) gap=+{gap_delta}({gap_total}) pli=+{pli_delta}({pli_total}) | aud und=+{und_delta}({und_total}) plc=+{plc_delta}({plc_total}) trim=+{trim_delta}({trim_total}) q={aud_q_ms:4.1}ms[{aud_prime_ms}/{aud_max_ms}] | pwr={pwr} | {ice_tag}{hw_suffix}"
+                "[1HZ] t={t_s:6.1}s | rtt={rtt} jit={jit_ms:4.1}ms | rx={rx_fps:4.1} pres={pres_fps:4.1} mbps={mbps:4.1} | reasm={reasm_ms:4.1} dec={dec_ms:4.1} wake={wake_ms:4.2} pace={pace_ms:4.1} pres={pres_ms:4.1} cli={client_cpu_ms:4.1}ms (f={fence_ms:.1} a={acq_ms:.1} s={sub_ms:.1}) | drop=+{drop_delta}({drop_total}) gap=+{gap_delta}({gap_total}) pli=+{pli_delta}({pli_total}) | aud und=+{und_delta}({und_total}) plc=+{plc_delta}({plc_total}) trim=+{trim_delta}({trim_total}) q={aud_q_ms:4.1}ms[{aud_prime_ms}/{aud_max_ms}] | pwr={pwr} | {ice_tag}{hw_suffix}"
             );
         }
         FlightEvent::StaleDrop {

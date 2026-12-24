@@ -5,6 +5,8 @@ use crate::config::{is_always_remote_stamped, save_always_remote_stamp};
 use crate::diagnose::{
     FlightEvent, FrameTraceSample, SessionDiagnostics, SessionFlightHeader, SessionFlightRecorder,
 };
+#[cfg(target_os = "linux")]
+use crate::input::linux_evdev_wake::LinuxEvdevWakeWatcher;
 use crate::input::{AppAction, InputManager, MenuNav, UiHaptic};
 use crate::platform::{self, StreamingActivityGuard, ThreadRole};
 use crate::power::{PowerEvent, PowerMonitor, SuspendClockDetector};
@@ -1225,6 +1227,13 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             event_pump.session_ended.store(false, Ordering::Release);
             Arc::clone(&event_pump.session_ended)
         };
+        #[cfg(target_os = "linux")]
+        let evdev_wake = {
+            let wake_mb = Arc::clone(&mailbox);
+            LinuxEvdevWakeWatcher::start(move || {
+                wake_mb.notify_wake();
+            })
+        };
         #[cfg(any(target_os = "macos", target_os = "android"))]
         {
             // Wake the FrameMailbox condvar immediately (<0.02 ms!) whenever native gamepad
@@ -1308,7 +1317,14 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut startup_drop_baseline: Option<u64> = None;
         let mut fps_window_start = Instant::now();
         let mut presented_fps: f64 = 0.0;
+        struct PacedFrameSlot {
+            frame: DecodedFrame,
+            deadline: Instant,
+            taken_at: Instant,
+            wake_us: u64,
+        }
         let mut last_wake_us: u64 = 0;
+        let mut last_pace_us: u64 = 0;
         let mut last_client_cpu_us: u64 = 0;
         let mut last_present_us: u64 = 0;
         let mut last_fence_us: u64 = 0;
@@ -1327,7 +1343,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut last_vid_dims: (u32, u32) = (0, 0);
         let mut mailbox_wake_gen: u64 = 0;
         let mut frame_pacer = AdaptiveFramePacer::new(smooth_pacing_enabled);
-        let mut pending_paced_frame: Option<(DecodedFrame, Instant)> = None;
+        let mut pending_paced_frame: Option<PacedFrameSlot> = None;
 
         // Running counters for 1 Hz flight-recorder deltas
         let mut prev_log_drops: u64 = 0;
@@ -1349,18 +1365,29 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
         while exit_reason.is_none() {
             // Sleep cleanly in OS futex (`FrameMailbox` Condvar) until a decoded frame arrives
-            // (~0.02 ms wake!) or our gamepad/window poll cadence elapses. On Android, both
-            // decoded frames and controller/lifecycle events wake the Condvar directly, so a
-            // 50 ms cap lets Snapdragon XR2 Gen 2 cores enter low-power sleep states cleanly.
+            // (~0.02 ms wake!) or a gamepad interrupt wakes us (<0.05 ms via Linux evdev watcher /
+            // macOS GCController / Android Input). Raise idle cap to 25 ms on Linux when evdev
+            // interrupt-wake is active (50 ms on Android) so CPU cores stay in deep C6 sleep.
             let mut wait_cap = if cfg!(target_os = "android") {
                 Duration::from_millis(50)
             } else if first_frame_presented {
-                Duration::from_millis(4)
+                #[cfg(target_os = "linux")]
+                let linux_evdev_active = !quick_menu_open
+                    && evdev_wake
+                        .as_ref()
+                        .is_some_and(LinuxEvdevWakeWatcher::has_active_devices);
+                #[cfg(not(target_os = "linux"))]
+                let linux_evdev_active = false;
+                if linux_evdev_active {
+                    Duration::from_millis(25)
+                } else {
+                    Duration::from_millis(4)
+                }
             } else {
                 Duration::from_millis(16)
             };
-            if let Some((_, deadline)) = pending_paced_frame {
-                let rem = deadline.saturating_duration_since(Instant::now());
+            if let Some(ref slot) = pending_paced_frame {
+                let rem = slot.deadline.saturating_duration_since(Instant::now());
                 wait_cap = wait_cap.min(rem);
             }
             if !wait_cap.is_zero() {
@@ -1519,9 +1546,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     if frame_pacer.is_enabled() != smooth_pacing_enabled {
                         frame_pacer.set_enabled(smooth_pacing_enabled);
                         if !smooth_pacing_enabled
-                            && let Some((_, ref mut dl)) = pending_paced_frame
+                            && let Some(ref mut slot) = pending_paced_frame
                         {
-                            *dl = Instant::now();
+                            slot.deadline = Instant::now();
                         }
                     }
                 }
@@ -1626,9 +1653,9 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     if frame_pacer.is_enabled() != smooth_pacing_enabled {
                         frame_pacer.set_enabled(smooth_pacing_enabled);
                         if !smooth_pacing_enabled
-                            && let Some((_, ref mut dl)) = pending_paced_frame
+                            && let Some(ref mut slot) = pending_paced_frame
                         {
-                            *dl = Instant::now();
+                            slot.deadline = Instant::now();
                         }
                     }
                 } else {
@@ -1878,6 +1905,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 reasm_ms: decode_telemetry.last_reasm_us.load(Ordering::Relaxed) as f64 / 1000.0,
                 dec_ms: decode_telemetry.last_decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
                 wake_ms: last_wake_us as f64 / 1000.0,
+                pace_ms: last_pace_us as f64 / 1000.0,
                 pres_ms: last_present_us as f64 / 1000.0,
                 client_cpu_ms: last_client_cpu_us as f64 / 1000.0,
                 fence_ms: last_fence_us as f64 / 1000.0,
@@ -2038,29 +2066,39 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut had_frame = false;
         let mut pres_iter_ms = 0.0;
         if let Some(fresh) = mailbox.take_latest() {
-            let now = Instant::now();
+            let taken_at = Instant::now();
+            last_take_us.store(flight_handle.elapsed_us(), Ordering::Relaxed);
+            let wake_us = taken_at
+                .saturating_duration_since(fresh.decoded_at)
+                .as_micros() as u64;
             let deadline = frame_pacer
                 .plan_present_at(
                     fresh.first_packet_at,
                     fresh.assembled_at,
-                    now,
+                    taken_at,
                     fresh.is_keyframe,
                 )
-                .unwrap_or(now);
-            pending_paced_frame = Some((fresh, deadline));
+                .unwrap_or(taken_at);
+            pending_paced_frame = Some(PacedFrameSlot {
+                frame: fresh,
+                deadline,
+                taken_at,
+                wake_us,
+            });
         }
-        let ready_frame = match pending_paced_frame.as_ref() {
-            Some((_, deadline)) if Instant::now() >= *deadline => {
-                pending_paced_frame.take().map(|(f, _)| f)
-            }
+        let ready_slot = match pending_paced_frame.as_ref() {
+            Some(slot) if Instant::now() >= slot.deadline => pending_paced_frame.take(),
             _ => None,
         };
-        if let Some(frame) = ready_frame {
-            let taken_at = Instant::now();
-            let frame_wake_us = taken_at
-                .saturating_duration_since(frame.decoded_at)
-                .as_micros() as u64;
+        if let Some(slot) = ready_slot {
+            let present_start = Instant::now();
+            let frame = slot.frame;
+            let frame_wake_us = slot.wake_us;
             let frame_wake_ms = frame_wake_us as f64 / 1000.0;
+            let frame_pace_us = present_start
+                .saturating_duration_since(slot.taken_at)
+                .as_micros() as u64;
+            let frame_pace_ms = frame_pace_us as f64 / 1000.0;
             let frame_first_packet_at = frame.first_packet_at;
             let frame_assembled_at = frame.assembled_at;
             let frame_rtp_ts = frame.rtp_timestamp;
@@ -2079,7 +2117,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 .as_micros() as u64;
             if !first_frame_presented {
                 first_frame_presented = true;
-                first_frame_at = Some(taken_at);
+                first_frame_at = Some(present_start);
                 flight_handle.record(FlightEvent::SessionNote {
                     t_ms: flight_handle.elapsed_ms(),
                     tag: "STREAM",
@@ -2101,8 +2139,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             }
             stall_pli_sent = false;
             had_frame = true;
-            last_take_us.store(flight_handle.elapsed_ms() * 1000, Ordering::Relaxed);
-            last_video_frame_at = taken_at;
+            last_video_frame_at = present_start;
             last_vid_dims = (frame.width, frame.height);
             diagnostics.video_dims = last_vid_dims;
             let frame_reasm_ms = frame
@@ -2198,9 +2235,11 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 }
             };
             pres_iter_ms = last_present_us as f64 / 1000.0;
-            let frame_client_cpu_us = frame_assembled_at.elapsed().as_micros() as u64;
+            let frame_client_cpu_us = (frame_assembled_at.elapsed().as_micros() as u64)
+                .saturating_sub(frame_pace_us);
             let frame_client_cpu_ms = frame_client_cpu_us as f64 / 1000.0;
             last_wake_us = frame_wake_us;
+            last_pace_us = frame_pace_us;
             last_client_cpu_us = frame_client_cpu_us;
 
             match present_res {
@@ -2243,6 +2282,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                     SessionDiagnostics::push_sample(&mut diagnostics.reasm_ms, frame_reasm_ms);
                     SessionDiagnostics::push_sample(&mut diagnostics.decode_ms, frame_dec_ms);
                     SessionDiagnostics::push_sample(&mut diagnostics.wake_ms, frame_wake_ms);
+                    SessionDiagnostics::push_sample(&mut diagnostics.pace_ms, frame_pace_ms);
                     SessionDiagnostics::push_sample(&mut diagnostics.present_ms, pres_iter_ms);
                     SessionDiagnostics::push_sample(
                         &mut diagnostics.client_cpu_ms,
@@ -2279,6 +2319,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                             reasm_us: frame_reasm_us,
                             dec_us: frame_dec_us,
                             wake_us: frame_wake_us,
+                            pace_us: frame_pace_us,
                             loop_ev_us: pre_present_cpu_us,
                             fence_us: last_fence_us,
                             acq_us: last_acquire_us,
@@ -2440,6 +2481,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         }
     } // end inner streaming loop — tear down workers cleanly for exit OR sleep/wake reconnect
 
+        #[cfg(target_os = "linux")]
+        drop(evdev_wake);
         input_mgr.stop_rumble();
         power_monitor.set_active_cmd_tx(None);
 

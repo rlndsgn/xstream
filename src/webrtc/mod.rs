@@ -357,7 +357,16 @@ fn ingest_udp_packet(
     source: SocketAddr,
     destination: SocketAddr,
 ) {
-    let recv_time = Instant::now();
+    ingest_udp_packet_at(rtc, buf, source, destination, Instant::now());
+}
+
+fn ingest_udp_packet_at(
+    rtc: &mut Rtc,
+    buf: &[u8],
+    source: SocketAddr,
+    destination: SocketAddr,
+    recv_time: Instant,
+) {
     match buf.try_into() {
         Ok(contents) => {
             let input = Input::Receive(
@@ -1210,7 +1219,7 @@ async fn run_session_inner(
     // 7 ms bounded LAN reorder window at home; when away from home (`!has_same_subnet_lan`),
     // seed WAN NACK window immediately and continuously scale with measured RTT in PeerStats.
     // Note: in-order packets ALWAYS emit with 0.0 ms added latency.
-    let mut depacketizer = H264Depacketizer::new(Duration::from_millis(7));
+    let mut depacketizer = H264Depacketizer::new(Duration::from_millis(11));
     if !has_same_subnet_lan {
         depacketizer.configure_for_network(false, None);
     }
@@ -1855,18 +1864,24 @@ async fn run_session_inner(
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 use std::os::unix::io::AsRawFd;
-                if let Some((pkt_bytes, source)) = batch_reader.pop_next() {
+                if let Some((pkt_bytes, source, rx_time)) = batch_reader.pop_next() {
                     fast_rx_streak += 1;
-                    ingest_udp_packet(&mut rtc, pkt_bytes, source, primary_local_addr);
+                    ingest_udp_packet_at(&mut rtc, pkt_bytes, source, primary_local_addr, rx_time);
                     continue;
                 }
                 match udp.try_io(tokio::io::Interest::READABLE, || {
                     batch_reader.refill(udp.as_raw_fd())
                 }) {
                     Ok(count) if count > 0 => {
-                        if let Some((pkt_bytes, source)) = batch_reader.pop_next() {
+                        if let Some((pkt_bytes, source, rx_time)) = batch_reader.pop_next() {
                             fast_rx_streak += 1;
-                            ingest_udp_packet(&mut rtc, pkt_bytes, source, primary_local_addr);
+                            ingest_udp_packet_at(
+                                &mut rtc,
+                                pkt_bytes,
+                                source,
+                                primary_local_addr,
+                                rx_time,
+                            );
                             continue;
                         }
                     }
@@ -2262,22 +2277,58 @@ async fn wait_udp_rx(udp: &UdpSocket, buf: &mut [u8]) -> std::io::Result<UdpWait
 const UDP_BATCH_SIZE: usize = 24;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const UDP_SLOT_SIZE: usize = 2048;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UDP_CMSG_SIZE: usize = 64;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SCM_TIMESTAMPNS: libc::c_int = 35;
 
-/// Zero-allocation Linux/Android `recvmmsg(2)` batch UDP receiver.
+/// Converts a kernel `SCM_TIMESTAMPNS` (`CLOCK_REALTIME`) packet timestamp into a monotonic
+/// `Instant` anchored to `(batch_instant, batch_realtime)`, clamping age to `0..=50 ms` to
+/// protect against NTP steps and enforcing strict monotonicity (`>= last_rx_instant`).
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android", test)), allow(dead_code))]
+fn resolve_kernel_rx_instant(
+    batch_instant: Instant,
+    batch_realtime: libc::timespec,
+    pkt_ts: libc::timespec,
+    last_rx_instant: Instant,
+) -> Instant {
+    const MAX_KERNEL_AGE_NS: i128 = 50_000_000; // 50 ms NTP / clock-step guard
+    let delta_ns = (i128::from(batch_realtime.tv_sec) - i128::from(pkt_ts.tv_sec)) * 1_000_000_000
+        + (i128::from(batch_realtime.tv_nsec) - i128::from(pkt_ts.tv_nsec));
+    let age_ns = delta_ns.clamp(0, MAX_KERNEL_AGE_NS) as u64;
+    let candidate = batch_instant
+        .checked_sub(Duration::from_nanos(age_ns))
+        .unwrap_or(batch_instant);
+    candidate.max(last_rx_instant)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[repr(align(16))]
+#[derive(Clone, Copy)]
+struct AlignedCmsg([u8; UDP_CMSG_SIZE]);
+
+/// Zero-allocation Linux/Android `recvmmsg(2)` batch UDP receiver with kernel `SCM_TIMESTAMPNS`
+/// NIC RX timestamps.
 ///
 /// Drains up to 24 incoming WebRTC/RTP datagrams per single kernel syscall during 1440p keyframe
-/// bursts while letting the caller pop one packet at a time to uphold `str0m`'s strict
-/// single-mutation Sans-I/O invariant and allow gamepad input to preempt every packet.
+/// bursts while extracting the exact kernel NIC arrival timestamp for each datagram so `str0m`
+/// RTT, TWCC/jitter, and depacketizer arrival measurements exclude userspace scheduling jitter.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 struct LinuxUdpBatchReader {
     bufs: Box<[[u8; UDP_SLOT_SIZE]; UDP_BATCH_SIZE]>,
     addrs: Box<[libc::sockaddr_in; UDP_BATCH_SIZE]>,
+    #[allow(dead_code)] // Owned backing storage referenced by `msgs[i].msg_hdr.msg_control`
+    cmsgs: Box<[AlignedCmsg; UDP_BATCH_SIZE]>,
     #[allow(dead_code)] // Owned backing storage referenced by `msgs[i].msg_hdr.msg_iov`
     iovecs: Box<[libc::iovec; UDP_BATCH_SIZE]>,
     msgs: Box<[libc::mmsghdr; UDP_BATCH_SIZE]>,
     pos: usize,
     len: usize,
     prev_len: usize,
+    batch_instant: Instant,
+    batch_realtime: libc::timespec,
+    last_rx_instant: Instant,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2286,6 +2337,7 @@ impl LinuxUdpBatchReader {
         let mut bufs = Box::new([[0u8; UDP_SLOT_SIZE]; UDP_BATCH_SIZE]);
         let mut addrs: Box<[libc::sockaddr_in; UDP_BATCH_SIZE]> =
             Box::new(unsafe { std::mem::zeroed() });
+        let mut cmsgs = Box::new([AlignedCmsg([0u8; UDP_CMSG_SIZE]); UDP_BATCH_SIZE]);
         let mut iovecs: Box<[libc::iovec; UDP_BATCH_SIZE]> =
             Box::new(unsafe { std::mem::zeroed() });
         let mut msgs: Box<[libc::mmsghdr; UDP_BATCH_SIZE]> =
@@ -2298,16 +2350,28 @@ impl LinuxUdpBatchReader {
             msgs[i].msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
             msgs[i].msg_hdr.msg_iov = &mut iovecs[i];
             msgs[i].msg_hdr.msg_iovlen = 1;
+            msgs[i].msg_hdr.msg_control = cmsgs[i].0.as_mut_ptr().cast();
+            msgs[i].msg_hdr.msg_controllen = UDP_CMSG_SIZE as _;
+        }
+
+        let now = Instant::now();
+        let mut rt_now: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe {
+            let _ = libc::clock_gettime(libc::CLOCK_REALTIME, &mut rt_now);
         }
 
         Self {
             bufs,
             addrs,
+            cmsgs,
             iovecs,
             msgs,
             pos: 0,
             len: 0,
             prev_len: 0,
+            batch_instant: now,
+            batch_realtime: rt_now,
+            last_rx_instant: now,
         }
     }
 
@@ -2322,6 +2386,7 @@ impl LinuxUdpBatchReader {
         // Only reset slots actually overwritten by the previous recvmmsg() call.
         for msg in &mut self.msgs[..self.prev_len] {
             msg.msg_hdr.msg_namelen = namelen;
+            msg.msg_hdr.msg_controllen = UDP_CMSG_SIZE as _;
             msg.msg_hdr.msg_flags = 0;
             msg.msg_len = 0;
         }
@@ -2344,10 +2409,47 @@ impl LinuxUdpBatchReader {
         }
         self.len = (n as usize).min(UDP_BATCH_SIZE);
         self.prev_len = self.len;
+        if self.len > 0 {
+            self.batch_instant = Instant::now();
+            unsafe {
+                let _ = libc::clock_gettime(libc::CLOCK_REALTIME, &mut self.batch_realtime);
+            }
+        }
         Ok(self.len)
     }
 
-    fn pop_next(&mut self) -> Option<(&[u8], SocketAddr)> {
+    fn extract_rx_instant(&mut self, idx: usize) -> Instant {
+        let mut parsed_ts: Option<libc::timespec> = None;
+        let hdr = &self.msgs[idx].msg_hdr as *const libc::msghdr;
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
+            let min_len = libc::CMSG_LEN(std::mem::size_of::<libc::timespec>() as u32) as usize;
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                    && (*cmsg).cmsg_type == SCM_TIMESTAMPNS
+                    && ((*cmsg).cmsg_len as usize) >= min_len
+                {
+                    let data = libc::CMSG_DATA(cmsg).cast::<libc::timespec>();
+                    parsed_ts = Some(std::ptr::read_unaligned(data));
+                    break;
+                }
+                cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
+            }
+        }
+        let rx_time = match parsed_ts {
+            Some(pkt_ts) => resolve_kernel_rx_instant(
+                self.batch_instant,
+                self.batch_realtime,
+                pkt_ts,
+                self.last_rx_instant,
+            ),
+            None => self.batch_instant.max(self.last_rx_instant),
+        };
+        self.last_rx_instant = rx_time;
+        rx_time
+    }
+
+    fn pop_next(&mut self) -> Option<(&[u8], SocketAddr, Instant)> {
         while self.pos < self.len {
             let idx = self.pos;
             self.pos += 1;
@@ -2356,7 +2458,12 @@ impl LinuxUdpBatchReader {
             if sa.sin_family as i32 == libc::AF_INET {
                 let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
                 let port = u16::from_be(sa.sin_port);
-                return Some((&self.bufs[idx][..n], SocketAddr::V4(SocketAddrV4::new(ip, port))));
+                let rx_time = self.extract_rx_instant(idx);
+                return Some((
+                    &self.bufs[idx][..n],
+                    SocketAddr::V4(SocketAddrV4::new(ip, port)),
+                    rx_time,
+                ));
             }
         }
         None
@@ -2456,5 +2563,47 @@ mod tests {
         assert!(ramped > 25_600 && ramped <= 32_000 && secs == 0);
         // Never drops below 12 Mbps floor
         assert_eq!(update_remb_target_kbps(12_000, 32_000, 0.10, 3), (12_000, 4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kernel_rx_timestamp_converts_clamps_and_stays_monotonic() {
+        let base = Instant::now();
+        let batch_inst = base + Duration::from_millis(100);
+        let batch_rt = libc::timespec {
+            tv_sec: 1_700_000_010,
+            tv_nsec: 500_000_000,
+        };
+        // Normal packet arriving 2.5 ms before recvmmsg returned
+        let pkt_normal = libc::timespec {
+            tv_sec: 1_700_000_010,
+            tv_nsec: 497_500_000,
+        };
+        let t1 = resolve_kernel_rx_instant(batch_inst, batch_rt, pkt_normal, base);
+        assert_eq!(batch_inst.duration_since(t1), Duration::from_micros(2_500));
+
+        // NTP backward jump (packet appears 5 seconds old) -> clamped safely to 50 ms
+        let pkt_stale = libc::timespec {
+            tv_sec: 1_700_000_005,
+            tv_nsec: 500_000_000,
+        };
+        let t_clamped = resolve_kernel_rx_instant(batch_inst, batch_rt, pkt_stale, base);
+        assert_eq!(batch_inst.duration_since(t_clamped), Duration::from_millis(50));
+
+        // Packet with future timestamp (clock skew) -> clamped to 0 age (batch_inst)
+        let pkt_future = libc::timespec {
+            tv_sec: 1_700_000_011,
+            tv_nsec: 0,
+        };
+        let t_fut = resolve_kernel_rx_instant(batch_inst, batch_rt, pkt_future, base);
+        assert_eq!(t_fut, batch_inst);
+
+        // Monotonic guard: older packet after t1 must never go backwards before t1
+        let pkt_older = libc::timespec {
+            tv_sec: 1_700_000_010,
+            tv_nsec: 490_000_000,
+        };
+        let t_mono = resolve_kernel_rx_instant(batch_inst, batch_rt, pkt_older, t1);
+        assert_eq!(t_mono, t1);
     }
 }

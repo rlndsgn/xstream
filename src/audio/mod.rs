@@ -49,10 +49,11 @@ const LAN_PRIME_MS: usize = 36;
 const LAN_MAX_QUEUED_MS: usize = 72;
 /// Default Direct-LAN target trim depth (~36 ms).
 const LAN_TARGET_TRIM_MS: usize = 36;
-/// Margin above `target_trim` that triggers a gentle sustained-excess trim after ~3 seconds
-/// (~560 callbacks @ 5.33 ms) so post-hitch audio queue never camps at 60–70 ms for an hour.
-const SUSTAINED_EXCESS_MARGIN_MS: usize = 14;
-const SUSTAINED_EXCESS_CALLBACKS: u32 = 560;
+/// Margin above `target_trim` that triggers a gentle sustained-excess trim after ~1.5 seconds
+/// (~280 callbacks @ 5.33 ms) so post-hitch audio queue settles tightly around 36–44 ms instead
+/// of camping at 55–70 ms between periodic router hitches.
+const SUSTAINED_EXCESS_MARGIN_MS: usize = 8;
+const SUSTAINED_EXCESS_CALLBACKS: u32 = 280;
 /// Hardware callback quantum (256 frames @ 48 kHz = 5.33 ms — crisp low-latency PipeWire RT / SDL2).
 #[cfg(any(not(any(target_os = "macos", target_os = "android")), test))]
 const AUDIO_QUANTUM_FRAMES: u32 = 256;
@@ -174,7 +175,7 @@ impl RtAudioPuller {
         self.callbacks_since_first_prime = self.callbacks_since_first_prime.saturating_add(1);
 
         // Shed excess latency if audio drifted above max_queued (immediately) OR camped above
-        // target_trim + 14 ms continuously for ~3 seconds after a transient Wi-Fi spike.
+        // target_trim + 8 ms continuously for ~1.5 seconds after a transient Wi-Fi spike.
         // Capture the first 32 stereo frames (0.67 ms) of the discarded head into a stack buffer
         // so we can linearly crossfade into the post-trim audio with zero clicks and zero allocs.
         let sustained_threshold = target_trim
@@ -1167,6 +1168,43 @@ mod tests {
         puller.pull_interleaved_f32(&mut out);
 
         assert!(out.iter().all(|&s| (s - 0.25).abs() < 1e-6));
+        assert_eq!(counters.drift_trims.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn sustained_excess_trims_tightly_after_1500ms_above_44ms_and_ignores_42ms() {
+        let (mut prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_FLOATS);
+        let (_ui_prod, ui_cons) = RingBuffer::<f32>::new(UI_SFX_RING_FLOATS);
+        let counters = Arc::new(AudioCounters::default());
+        let mut puller = RtAudioPuller {
+            consumer: cons,
+            ui_consumer: ui_cons,
+            counters: Arc::clone(&counters),
+            primed: true,
+            callbacks_since_first_prime: WARMUP_CALLBACKS + 1,
+            sustained_excess_callbacks: 0,
+        };
+
+        let quantum = AUDIO_QUANTUM_FRAMES as usize * OPUS_CHANNELS;
+        let feed = vec![0.2f32; quantum];
+        let mut out = vec![0.0f32; quantum];
+
+        // Hold queue steady at 42 ms (< 44 ms sustained threshold) -> 0 trims even after 400 callbacks
+        let seed_42 = vec![0.2f32; ms_to_stereo_floats(42)];
+        push_ring_samples(&mut prod, &seed_42);
+        for _ in 0..400 {
+            puller.pull_interleaved_f32(&mut out);
+            push_ring_samples(&mut prod, &feed);
+        }
+        assert_eq!(counters.drift_trims.load(Ordering::Relaxed), 0);
+
+        // Bump queue to 52 ms (> 44 ms sustained threshold, < 72 ms max) -> must trim after 280 callbacks
+        let bump = vec![0.2f32; ms_to_stereo_floats(10)];
+        push_ring_samples(&mut prod, &bump);
+        for _ in 0..SUSTAINED_EXCESS_CALLBACKS {
+            puller.pull_interleaved_f32(&mut out);
+            push_ring_samples(&mut prod, &feed);
+        }
         assert_eq!(counters.drift_trims.load(Ordering::Relaxed), 1);
     }
 

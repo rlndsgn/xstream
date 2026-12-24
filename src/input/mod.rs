@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+pub mod linux_evdev_wake;
+
 #[cfg(target_os = "macos")]
 pub mod macos_gc;
 #[cfg(target_os = "macos")]

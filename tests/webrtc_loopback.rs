@@ -235,3 +235,253 @@ fn str0m_xhome_sdp_ice_and_datachannel_handshake_loopback() {
     assert!(xbox_got_auth, "controlV1 authorizationRequest did not arrive");
     assert!(xbox_got_gamepad_press, "binary 38-byte gamepad packet did not arrive");
 }
+
+/// Verifies our patched `vendor/str0m` event-driven NACK engine end-to-end over real SRTP + RTX:
+/// 1) Clean in-order RTP incurs 0 spurious 5 ms NACK wakeups.
+/// 2) Dropping a single RTP packet schedules RTCP NACK after the 2 ms Wi-Fi AMPDU grace and
+///    repairs the missing sequence via RTX in < 8 ms (vs 33+ ms in stock str0m).
+#[test]
+fn str0m_event_driven_nack_repairs_drop_within_10ms() {
+    let mut now = Instant::now();
+    let client_addr: SocketAddr = "192.168.50.10:54100".parse().unwrap();
+    let xbox_addr: SocketAddr = "192.168.50.20:9102".parse().unwrap();
+
+    let mut client_cfg = RtcConfig::new()
+        .clear_codecs()
+        .set_rtp_mode(true);
+    client_cfg
+        .codec_config()
+        .add_h264(114.into(), Some(115.into()), true, 0x64001f);
+    let mut client = client_cfg.build(now);
+    client.add_local_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
+
+    let mut xbox_cfg = RtcConfig::new()
+        .clear_codecs()
+        .set_rtp_mode(true);
+    xbox_cfg
+        .codec_config()
+        .add_h264(114.into(), Some(115.into()), true, 0x64001f);
+    let mut xbox = xbox_cfg.build(now);
+    xbox.add_local_candidate(Candidate::host(xbox_addr, Protocol::Udp).unwrap());
+
+    let mut change = xbox.sdp_api();
+    let video_mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let (offer, pending) = change.apply().expect("offer apply");
+    let answer = client.sdp_api().accept_offer(offer).expect("client accept");
+    xbox.sdp_api()
+        .accept_answer(pending, answer)
+        .expect("xbox accept");
+
+    client.add_remote_candidate(Candidate::host(xbox_addr, Protocol::Udp).unwrap());
+    xbox.add_remote_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
+
+    // Complete ICE + DTLS handshake
+    let mut connected = false;
+    for _ in 0..200 {
+        now += Duration::from_millis(5);
+        loop {
+            match client.poll_output().unwrap() {
+                Output::Timeout(_) => break,
+                Output::Transmit(t) => {
+                    if let Ok(c) = (&*t.contents).try_into() {
+                        xbox.handle_input(Input::Receive(
+                            now,
+                            Receive {
+                                proto: Protocol::Udp,
+                                source: t.source,
+                                destination: t.destination,
+                                contents: c,
+                            },
+                        ))
+                        .unwrap();
+                    }
+                }
+                Output::Event(Event::Connected) => connected = true,
+                Output::Event(_) => {}
+            }
+        }
+        xbox.handle_input(Input::Timeout(now)).unwrap();
+        loop {
+            match xbox.poll_output().unwrap() {
+                Output::Timeout(_) => break,
+                Output::Transmit(t) => {
+                    if let Ok(c) = (&*t.contents).try_into() {
+                        client
+                            .handle_input(Input::Receive(
+                                now,
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source: t.source,
+                                    destination: t.destination,
+                                    contents: c,
+                                },
+                            ))
+                            .unwrap();
+                    }
+                }
+                Output::Event(_) => {}
+            }
+        }
+        client.handle_input(Input::Timeout(now)).unwrap();
+        if connected {
+            break;
+        }
+    }
+    assert!(connected, "ICE/DTLS loopback did not connect");
+
+    // Declare Xbox video TX SSRC + RTX SSRC and send seq 10, 11 (DROPPED!), 12
+    let main_ssrc = str0m::rtp::Ssrc::from(0x1122_3344u32);
+    let rtx_ssrc = str0m::rtp::Ssrc::from(0x5566_7788u32);
+    xbox.direct_api()
+        .declare_stream_tx(main_ssrc, Some(rtx_ssrc), video_mid, None);
+
+    let send_pkt = |xbox: &mut str0m::Rtc, seq: u64, ts: u32, t: Instant| {
+        let mut api = xbox.direct_api();
+        let tx = api.stream_tx(&main_ssrc).unwrap();
+        let exts = str0m::rtp::ExtensionValues {
+            mid: Some(video_mid),
+            ..Default::default()
+        };
+        tx.write_rtp(
+            str0m::rtp::RtpWrite::new(114.into(), seq.into(), ts, t, [0x65, 0xaa, 0xbb, 0xcc])
+                .ext_vals(exts)
+                .nackable(true),
+        );
+    };
+
+    // 1. Send packet seq=10 cleanly -> verify client receives it and does NOT schedule 5ms NACK
+    send_pkt(&mut xbox, 10, 90_000, now);
+    let mut got_seqs = Vec::new();
+    let mut next_client_timeout = now;
+    for _ in 0..3 {
+        loop {
+            match xbox.poll_output().unwrap() {
+                Output::Timeout(_) => break,
+                Output::Transmit(t) => {
+                    if let Ok(c) = (&*t.contents).try_into() {
+                        client
+                            .handle_input(Input::Receive(
+                                now,
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source: t.source,
+                                    destination: t.destination,
+                                    contents: c,
+                                },
+                            ))
+                            .unwrap();
+                    }
+                }
+                Output::Event(_) => {}
+            }
+        }
+        loop {
+            match client.poll_output().unwrap() {
+                Output::Timeout(t) => {
+                    next_client_timeout = t;
+                    break;
+                }
+                Output::Transmit(_) => {}
+                Output::Event(Event::RtpPacket(p)) => got_seqs.push(*p.seq_no),
+                Output::Event(_) => {}
+            }
+        }
+        now += Duration::from_millis(1);
+        xbox.handle_input(Input::Timeout(now)).unwrap();
+        client.handle_input(Input::Timeout(now)).unwrap();
+    }
+    assert_eq!(got_seqs, vec![10]);
+    assert!(
+        next_client_timeout.saturating_duration_since(now) > Duration::from_millis(10),
+        "clean stream must not arm 5 ms NACK polling (next_timeout={:?})",
+        next_client_timeout.saturating_duration_since(now)
+    );
+
+    // 2. Send seq=11 (DROP IT on the wire!) and seq=12 (deliver!)
+    let t_gap = now;
+    send_pkt(&mut xbox, 11, 90_000, now);
+    xbox.handle_input(Input::Timeout(now)).unwrap();
+    let mut dropped_11 = false;
+    loop {
+        match xbox.poll_output().unwrap() {
+            Output::Timeout(_) => break,
+            Output::Transmit(_) => {
+                // Simulate packet 11 lost in flight!
+                dropped_11 = true;
+            }
+            Output::Event(_) => {}
+        }
+    }
+    assert!(dropped_11, "expected seq 11 datagram to be emitted by xbox");
+
+    send_pkt(&mut xbox, 12, 90_000, now);
+    xbox.handle_input(Input::Timeout(now)).unwrap();
+    let mut repaired_at: Option<Instant> = None;
+
+    // Step in 1 ms ticks: client should emit NACK at +2 ms and receive RTX repair of seq=11 in <= 8 ms!
+    for _ms in 0..15 {
+        loop {
+            match xbox.poll_output().unwrap() {
+                Output::Timeout(_) => break,
+                Output::Transmit(t) => {
+                    if let Ok(c) = (&*t.contents).try_into() {
+                        client
+                            .handle_input(Input::Receive(
+                                now,
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source: t.source,
+                                    destination: t.destination,
+                                    contents: c,
+                                },
+                            ))
+                            .unwrap();
+                    }
+                }
+                Output::Event(_) => {}
+            }
+        }
+        loop {
+            match client.poll_output().unwrap() {
+                Output::Timeout(_) => break,
+                Output::Transmit(t) => {
+                    if let Ok(c) = (&*t.contents).try_into() {
+                        xbox.handle_input(Input::Receive(
+                            now,
+                            Receive {
+                                proto: Protocol::Udp,
+                                source: t.source,
+                                destination: t.destination,
+                                contents: c,
+                            },
+                        ))
+                        .unwrap();
+                    }
+                }
+                Output::Event(Event::RtpPacket(p)) => {
+                    got_seqs.push(*p.seq_no);
+                    if *p.seq_no == 11 {
+                        repaired_at = Some(now);
+                    }
+                }
+                Output::Event(_) => {}
+            }
+        }
+        if repaired_at.is_some() {
+            break;
+        }
+        now += Duration::from_millis(1);
+        client.handle_input(Input::Timeout(now)).unwrap();
+        xbox.handle_input(Input::Timeout(now)).unwrap();
+    }
+
+    let repaired_ms = repaired_at
+        .expect("missing seq=11 was NOT repaired via fast event-driven NACK/RTX within 15 ms!")
+        .saturating_duration_since(t_gap)
+        .as_millis();
+    assert!(
+        repaired_ms <= 8,
+        "expected sub-8ms NACK+RTX repair, took {repaired_ms} ms"
+    );
+    assert!(got_seqs.contains(&11) && got_seqs.contains(&12));
+}

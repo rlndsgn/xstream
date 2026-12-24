@@ -54,6 +54,7 @@ const IPPROTO_IP: c_int = 0;
 const IP_TOS: c_int = 1;
 const SOL_SOCKET: c_int = 1;
 const SO_PRIORITY: c_int = 12;
+const SO_TIMESTAMPNS: c_int = 35;
 
 pub fn promote_realtime_thread(role: ThreadRole) {
     unsafe {
@@ -88,6 +89,15 @@ pub fn tune_udp_socket(raw_fd: RawFd) {
             (&prio as *const c_int).cast::<c_void>(),
             std::mem::size_of::<c_int>() as libc::socklen_t,
         );
-        debug!("[PLATFORM] Android UDP socket WMM tuned (IP_TOS=EF rc={rc_tos}, SO_PRIORITY=6 rc={rc_prio})");
+        // Kernel NIC RX nanosecond timestamps (SCM_TIMESTAMPNS) for exact RTP arrival timing
+        let enable_ts: c_int = 1;
+        let rc_ts = libc::setsockopt(
+            raw_fd,
+            SOL_SOCKET,
+            SO_TIMESTAMPNS,
+            (&enable_ts as *const c_int).cast::<c_void>(),
+            std::mem::size_of::<c_int>() as libc::socklen_t,
+        );
+        debug!("[PLATFORM] Android UDP socket tuned (IP_TOS=EF rc={rc_tos}, SO_PRIORITY=6 rc={rc_prio}, SO_TIMESTAMPNS rc={rc_ts})");
     }
 }
