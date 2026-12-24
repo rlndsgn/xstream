@@ -246,145 +246,183 @@ fn str0m_event_driven_nack_repairs_drop_within_10ms() {
     let client_addr: SocketAddr = "192.168.50.10:54100".parse().unwrap();
     let xbox_addr: SocketAddr = "192.168.50.20:9102".parse().unwrap();
 
-    let mut client_cfg = RtcConfig::new()
-        .clear_codecs()
-        .set_rtp_mode(true);
+    let mut client_cfg = RtcConfig::new().clear_codecs().set_rtp_mode(true);
     client_cfg
         .codec_config()
         .add_h264(114.into(), Some(115.into()), true, 0x64001f);
     let mut client = client_cfg.build(now);
     client.add_local_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
 
-    let mut xbox_cfg = RtcConfig::new()
-        .clear_codecs()
-        .set_rtp_mode(true);
+    let mut xbox_cfg = RtcConfig::new().clear_codecs().set_rtp_mode(true);
     xbox_cfg
         .codec_config()
         .add_h264(114.into(), Some(115.into()), true, 0x64001f);
     let mut xbox = xbox_cfg.build(now);
     xbox.add_local_candidate(Candidate::host(xbox_addr, Protocol::Udp).unwrap());
 
-    let mut change = xbox.sdp_api();
-    let video_mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
-    let (offer, pending) = change.apply().expect("offer apply");
-    let answer = client.sdp_api().accept_offer(offer).expect("client accept");
-    xbox.sdp_api()
-        .accept_answer(pending, answer)
-        .expect("xbox accept");
+    // Deterministic DirectApi pairing (matching str0m's official NACK test harness)
+    let fp_client = client.direct_api().local_dtls_fingerprint().clone();
+    let fp_xbox = xbox.direct_api().local_dtls_fingerprint().clone();
+    xbox.direct_api().set_remote_fingerprint(fp_client);
+    client.direct_api().set_remote_fingerprint(fp_xbox);
+
+    let creds_client = client.direct_api().local_ice_credentials();
+    let creds_xbox = xbox.direct_api().local_ice_credentials();
+    xbox.direct_api().set_remote_ice_credentials(creds_client);
+    client.direct_api().set_remote_ice_credentials(creds_xbox);
+
+    xbox.direct_api().set_ice_controlling(true);
+    client.direct_api().set_ice_controlling(false);
+    xbox.direct_api().start_dtls(true).unwrap();
+    client.direct_api().start_dtls(false).unwrap();
 
     client.add_remote_candidate(Candidate::host(xbox_addr, Protocol::Udp).unwrap());
     xbox.add_remote_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
 
-    // Complete ICE + DTLS handshake
-    let mut connected = false;
+    let video_mid = str0m::media::Mid::from("vid");
+    let main_ssrc = str0m::rtp::Ssrc::from(0x1122_3344u32);
+    let rtx_ssrc = str0m::rtp::Ssrc::from(0x5566_7788u32);
+    xbox.direct_api().declare_media(video_mid, MediaKind::Video);
+    {
+        let mut api = xbox.direct_api();
+        let tx = api.declare_stream_tx(main_ssrc, Some(rtx_ssrc), video_mid, None);
+        tx.set_rtx_cache(1024, Duration::from_secs(3), None);
+    }
+    client.direct_api().declare_media(video_mid, MediaKind::Video);
+    client
+        .direct_api()
+        .expect_stream_rx(main_ssrc, Some(rtx_ssrc), video_mid, None);
+
+    // Complete ICE + DTLS handshake on both peers
     for _ in 0..200 {
-        now += Duration::from_millis(5);
-        loop {
-            match client.poll_output().unwrap() {
-                Output::Timeout(_) => break,
-                Output::Transmit(t) => {
-                    if let Ok(c) = (&*t.contents).try_into() {
-                        xbox.handle_input(Input::Receive(
-                            now,
-                            Receive {
-                                proto: Protocol::Udp,
-                                source: t.source,
-                                destination: t.destination,
-                                contents: c,
-                            },
-                        ))
-                        .unwrap();
-                    }
-                }
-                Output::Event(Event::Connected) => connected = true,
-                Output::Event(_) => {}
-            }
-        }
-        xbox.handle_input(Input::Timeout(now)).unwrap();
+        let mut to_client = Vec::new();
         loop {
             match xbox.poll_output().unwrap() {
                 Output::Timeout(_) => break,
-                Output::Transmit(t) => {
-                    if let Ok(c) = (&*t.contents).try_into() {
-                        client
-                            .handle_input(Input::Receive(
-                                now,
-                                Receive {
-                                    proto: Protocol::Udp,
-                                    source: t.source,
-                                    destination: t.destination,
-                                    contents: c,
-                                },
-                            ))
-                            .unwrap();
-                    }
-                }
+                Output::Transmit(t) => to_client.push(t),
                 Output::Event(_) => {}
             }
         }
-        client.handle_input(Input::Timeout(now)).unwrap();
-        if connected {
+        let mut to_xbox = Vec::new();
+        loop {
+            match client.poll_output().unwrap() {
+                Output::Timeout(_) => break,
+                Output::Transmit(t) => to_xbox.push(t),
+                Output::Event(_) => {}
+            }
+        }
+        for t in to_client {
+            if let Ok(c) = (&*t.contents).try_into() {
+                client
+                    .handle_input(Input::Receive(
+                        now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: t.source,
+                            destination: t.destination,
+                            contents: c,
+                        },
+                    ))
+                    .unwrap();
+            }
+        }
+        for t in to_xbox {
+            if let Ok(c) = (&*t.contents).try_into() {
+                xbox.handle_input(Input::Receive(
+                    now,
+                    Receive {
+                        proto: Protocol::Udp,
+                        source: t.source,
+                        destination: t.destination,
+                        contents: c,
+                    },
+                ))
+                .unwrap();
+            }
+        }
+        if xbox.is_connected() && client.is_connected() {
             break;
         }
+        now += Duration::from_millis(5);
+        xbox.handle_input(Input::Timeout(now)).unwrap();
+        client.handle_input(Input::Timeout(now)).unwrap();
     }
-    assert!(connected, "ICE/DTLS loopback did not connect");
-
-    // Declare Xbox video TX SSRC + RTX SSRC and send seq 10, 11 (DROPPED!), 12
-    let main_ssrc = str0m::rtp::Ssrc::from(0x1122_3344u32);
-    let rtx_ssrc = str0m::rtp::Ssrc::from(0x5566_7788u32);
-    xbox.direct_api()
-        .declare_stream_tx(main_ssrc, Some(rtx_ssrc), video_mid, None);
+    assert!(xbox.is_connected() && client.is_connected());
 
     let send_pkt = |xbox: &mut str0m::Rtc, seq: u64, ts: u32, t: Instant| {
         let mut api = xbox.direct_api();
         let tx = api.stream_tx(&main_ssrc).unwrap();
-        let exts = str0m::rtp::ExtensionValues {
-            mid: Some(video_mid),
-            ..Default::default()
-        };
         tx.write_rtp(
             str0m::rtp::RtpWrite::new(114.into(), seq.into(), ts, t, [0x65, 0xaa, 0xbb, 0xcc])
-                .ext_vals(exts)
                 .nackable(true),
         );
     };
 
     // 1. Send packet seq=10 cleanly -> verify client receives it and does NOT schedule 5ms NACK
     send_pkt(&mut xbox, 10, 90_000, now);
+    xbox.handle_input(Input::Timeout(now)).unwrap();
     let mut got_seqs = Vec::new();
     let mut next_client_timeout = now;
-    for _ in 0..3 {
+    for _ in 0..10 {
+        let mut to_client = Vec::new();
         loop {
             match xbox.poll_output().unwrap() {
                 Output::Timeout(_) => break,
-                Output::Transmit(t) => {
-                    if let Ok(c) = (&*t.contents).try_into() {
-                        client
-                            .handle_input(Input::Receive(
-                                now,
-                                Receive {
-                                    proto: Protocol::Udp,
-                                    source: t.source,
-                                    destination: t.destination,
-                                    contents: c,
-                                },
-                            ))
-                            .unwrap();
+                Output::Transmit(t) => to_client.push(t),
+                Output::Event(_) => {}
+            }
+        }
+        let mut to_xbox = Vec::new();
+        for t in to_client {
+            if let Ok(c) = (&*t.contents).try_into() {
+                client
+                    .handle_input(Input::Receive(
+                        now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: t.source,
+                            destination: t.destination,
+                            contents: c,
+                        },
+                    ))
+                    .unwrap();
+                loop {
+                    match client.poll_output().unwrap() {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(ct) => to_xbox.push(ct),
+                        Output::Event(Event::RtpPacket(p)) => got_seqs.push(*p.seq_no),
+                        Output::Event(_) => {}
                     }
                 }
-                Output::Event(_) => {}
             }
         }
         loop {
             match client.poll_output().unwrap() {
-                Output::Timeout(t) => {
-                    next_client_timeout = t;
+                Output::Timeout(t_next) => {
+                    next_client_timeout = t_next;
                     break;
                 }
-                Output::Transmit(_) => {}
+                Output::Transmit(ct) => to_xbox.push(ct),
                 Output::Event(Event::RtpPacket(p)) => got_seqs.push(*p.seq_no),
                 Output::Event(_) => {}
             }
+        }
+        for t in to_xbox {
+            if let Ok(c) = (&*t.contents).try_into() {
+                xbox.handle_input(Input::Receive(
+                    now,
+                    Receive {
+                        proto: Protocol::Udp,
+                        source: t.source,
+                        destination: t.destination,
+                        contents: c,
+                    },
+                ))
+                .unwrap();
+            }
+        }
+        if !got_seqs.is_empty() {
+            break;
         }
         now += Duration::from_millis(1);
         xbox.handle_input(Input::Timeout(now)).unwrap();
@@ -420,44 +458,47 @@ fn str0m_event_driven_nack_repairs_drop_within_10ms() {
 
     // Step in 1 ms ticks: client should emit NACK at +2 ms and receive RTX repair of seq=11 in <= 8 ms!
     for _ms in 0..15 {
+        let mut to_client = Vec::new();
         loop {
             match xbox.poll_output().unwrap() {
                 Output::Timeout(_) => break,
-                Output::Transmit(t) => {
-                    if let Ok(c) = (&*t.contents).try_into() {
-                        client
-                            .handle_input(Input::Receive(
-                                now,
-                                Receive {
-                                    proto: Protocol::Udp,
-                                    source: t.source,
-                                    destination: t.destination,
-                                    contents: c,
-                                },
-                            ))
-                            .unwrap();
+                Output::Transmit(t) => to_client.push(t),
+                Output::Event(_) => {}
+            }
+        }
+        let mut to_xbox = Vec::new();
+        for t in to_client {
+            if let Ok(c) = (&*t.contents).try_into() {
+                client
+                    .handle_input(Input::Receive(
+                        now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: t.source,
+                            destination: t.destination,
+                            contents: c,
+                        },
+                    ))
+                    .unwrap();
+                loop {
+                    match client.poll_output().unwrap() {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(ct) => to_xbox.push(ct),
+                        Output::Event(Event::RtpPacket(p)) => {
+                            got_seqs.push(*p.seq_no);
+                            if *p.seq_no == 11 {
+                                repaired_at = Some(now);
+                            }
+                        }
+                        Output::Event(_) => {}
                     }
                 }
-                Output::Event(_) => {}
             }
         }
         loop {
             match client.poll_output().unwrap() {
                 Output::Timeout(_) => break,
-                Output::Transmit(t) => {
-                    if let Ok(c) = (&*t.contents).try_into() {
-                        xbox.handle_input(Input::Receive(
-                            now,
-                            Receive {
-                                proto: Protocol::Udp,
-                                source: t.source,
-                                destination: t.destination,
-                                contents: c,
-                            },
-                        ))
-                        .unwrap();
-                    }
-                }
+                Output::Transmit(ct) => to_xbox.push(ct),
                 Output::Event(Event::RtpPacket(p)) => {
                     got_seqs.push(*p.seq_no);
                     if *p.seq_no == 11 {
@@ -465,6 +506,20 @@ fn str0m_event_driven_nack_repairs_drop_within_10ms() {
                     }
                 }
                 Output::Event(_) => {}
+            }
+        }
+        for t in to_xbox {
+            if let Ok(c) = (&*t.contents).try_into() {
+                xbox.handle_input(Input::Receive(
+                    now,
+                    Receive {
+                        proto: Protocol::Udp,
+                        source: t.source,
+                        destination: t.destination,
+                        contents: c,
+                    },
+                ))
+                .unwrap();
             }
         }
         if repaired_at.is_some() {
