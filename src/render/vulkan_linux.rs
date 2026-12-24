@@ -2189,8 +2189,9 @@ impl VulkanLinuxPresenter {
             return;
         }
         let now_gen = self.presented_frames;
+        let retired = std::mem::take(&mut self.retired_surfaces);
         let mut keep = Vec::new();
-        for (retire_after, cached) in self.retired_surfaces.drain(..) {
+        for (retire_after, cached) in retired {
             if force_all || now_gen >= retire_after {
                 self.destroy_cached_image(cached);
             } else {
