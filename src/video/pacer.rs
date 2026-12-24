@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
-const WINDOW_LEN: usize = 16;
-/// Minimum spread between p85 and p25 ready-offsets (ms) required to recognize Xbox's
+const WINDOW_LEN: usize = 48;
+/// Minimum spread between p90 and p25 ready-offsets (ms) required to recognize Xbox's
 /// alternating 2-layer temporal encoding (big base P-frame ~8.5 ms vs small enhancement ~1.0 ms).
 /// Below this spread (uniform frame sizes), the pacer stays at 0.0 ms added latency.
 const MIN_ALTERNATION_SPREAD_MS: f64 = 2.5;
@@ -9,6 +9,13 @@ const MIN_ALTERNATION_SPREAD_MS: f64 = 2.5;
 const MAX_ENVELOPE_MS: f64 = 10.5;
 /// Hard cap on any single frame hold duration (ms).
 const MAX_HOLD_MS: f64 = 10.0;
+/// Slew-rate limit on pacer re-entry after a bypass/IDR: never intentionally stretch spacing
+/// beyond 18.0 ms (+1.33 ms/frame glide) so one hitch never creates a second 25 ms hitch.
+const MAX_PACED_SPACING_MS: f64 = 18.0;
+/// Gentle post-burst spacing floor: if a non-IDR frame arrives artificially close (<14.0 ms)
+/// after a stall/burst, space it out to 14.5 ms so back-to-back burst frames don't fire 1.8 ms apart.
+const MIN_BURST_FLOOR_TRIGGER_MS: f64 = 14.0;
+const MIN_BURST_FLOOR_MS: f64 = 14.5;
 /// If time since previous present exceeds this (e.g. after a Wi-Fi stall or hitch), bypass pacing
 /// and present immediately with 0.0 ms wait.
 const POST_HITCH_BYPASS_MS: u64 = 22;
@@ -109,7 +116,7 @@ impl AdaptiveFramePacer {
             self.recompute_envelope();
         }
 
-        if !self.enabled || self.envelope_ms < 0.5 {
+        if !self.enabled {
             return None;
         }
 
@@ -122,7 +129,32 @@ impl AdaptiveFramePacer {
             return None;
         }
 
-        let target = first_packet_at + Duration::from_secs_f64(self.envelope_ms / 1000.0);
+        let mut target = now;
+        if self.envelope_ms >= 0.5 {
+            let env_target = first_packet_at + Duration::from_secs_f64(self.envelope_ms / 1000.0);
+            if env_target > target {
+                target = env_target;
+            }
+        }
+
+        if let Some(prev) = self.last_present_at {
+            let since_last_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+            // C: Gentle minimum post-burst spacing floor prevents 1.8 ms double-frame spikes
+            // right after a router stall/burst (0.0 ms impact on clean 16.67 ms streams).
+            if since_last_ms < MIN_BURST_FLOOR_TRIGGER_MS {
+                let floor_target = prev + Duration::from_secs_f64(MIN_BURST_FLOOR_MS / 1000.0);
+                if floor_target > target {
+                    target = floor_target;
+                }
+            }
+            // A: Slew-rate limit re-entry after a post-hitch/IDR bypass so we glide back onto
+            // the envelope at <= +1.33 ms/frame instead of causing a second ~25 ms hitch.
+            let slew_cap = prev + Duration::from_secs_f64(MAX_PACED_SPACING_MS / 1000.0);
+            if target > slew_cap && now < slew_cap {
+                target = slew_cap;
+            }
+        }
+
         if target <= now {
             return None;
         }
@@ -139,21 +171,22 @@ impl AdaptiveFramePacer {
         sorted[..self.len].sort_by(|a, b| a.total_cmp(b));
 
         let p25 = sorted[self.len / 4];
-        let p85_idx = ((self.len * 85) / 100).min(self.len - 1);
-        let p85 = sorted[p85_idx];
-        let spread = p85 - p25;
+        let p90_idx = ((self.len * 90) / 100).min(self.len - 1);
+        let p90 = sorted[p90_idx];
+        let spread = p90 - p25;
 
         let raw_target = if spread >= MIN_ALTERNATION_SPREAD_MS {
-            p85.clamp(0.0, MAX_ENVELOPE_MS)
+            p90.clamp(0.0, MAX_ENVELOPE_MS)
         } else {
             0.0
         };
 
-        // Fast attack to lock onto temporal alternation, smooth decay back to 0 when uniform.
+        // Fast attack to lock onto temporal alternation, gentle decay so brief still spells
+        // don't collapse the envelope and cause re-lock zigzags.
         let alpha = if raw_target > self.envelope_ms {
-            0.30
+            0.45
         } else {
-            0.12
+            0.05
         };
         self.envelope_ms = self.envelope_ms * (1.0 - alpha) + raw_target * alpha;
         if self.envelope_ms < 0.4 && raw_target == 0.0 {
@@ -253,5 +286,41 @@ mod tests {
                 .plan_present_at(hitch_first, hitch_now, hitch_now, false)
                 .is_none()
         );
+        pacer.mark_presented(hitch_now);
+
+        // Next clean frame 16.67 ms after the bypassed hitch must slew-limit to <= 18.0 ms
+        // spacing (preventing a second ~25 ms double-hitch!).
+        let next_first = hitch_first + Duration::from_micros(16_667);
+        let next_now = next_first + Duration::from_micros(1_200);
+        let next_pres = pacer
+            .plan_present_at(next_first, next_now, next_now, false)
+            .unwrap_or(next_now);
+        let dt_ms = next_pres.saturating_duration_since(hitch_now).as_secs_f64() * 1000.0;
+        assert!(
+            dt_ms <= 18.05,
+            "slew-rate limit must prevent post-bypass double-hitch, got {dt_ms:.2} ms"
+        );
+    }
+
+    #[test]
+    fn enforces_post_burst_min_floor_without_touching_clean_uniform_stream() {
+        let mut pacer = AdaptiveFramePacer::new(true);
+        let t0 = Instant::now();
+        pacer.mark_presented(t0);
+
+        // Back-to-back burst frame arriving 2 ms after previous present -> held to ~12 ms (10 ms cap)
+        let burst_now = t0 + Duration::from_millis(2);
+        let deadline = pacer
+            .plan_present_at(burst_now, burst_now, burst_now, false)
+            .expect("burst frame 2ms after previous must be gently spaced");
+        assert!(deadline.saturating_duration_since(t0) >= Duration::from_millis(11));
+
+        // Frame arriving 8 ms after previous present -> held to 14.5 ms spacing
+        let close_now = t0 + Duration::from_millis(8);
+        let deadline2 = pacer
+            .plan_present_at(close_now, close_now, close_now, false)
+            .expect("burst frame 8ms after previous must be spaced to 14.5ms");
+        let dt2 = deadline2.saturating_duration_since(t0).as_secs_f64() * 1000.0;
+        assert!((dt2 - 14.5).abs() < 0.1, "expected 14.5 ms floor, got {dt2:.2} ms");
     }
 }

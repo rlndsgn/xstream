@@ -1171,6 +1171,22 @@ struct LinuxUdpSnmp {
     sndbuf_errors: u64,
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn format_linux_thread_sched(stat: &str) -> Option<String> {
+    // Fields after the closing ')' of comm: state=#0, nice=#16 (field 19),
+    // rt_priority=#37 (field 40), policy=#38 (field 41: 0=OTHER, 1=FIFO, 2=RR).
+    let after = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let nice = *fields.get(16)?;
+    let rt_prio = fields.get(37).copied().unwrap_or("0");
+    let policy = fields.get(38).copied().unwrap_or("0");
+    match policy {
+        "1" => Some(format!("FIFO/{rt_prio}")),
+        "2" => Some(format!("RR/{rt_prio}")),
+        _ => Some(format!("nice={nice}")),
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_linux_udp_snmp(content: &str) -> Option<LinuxUdpSnmp> {
     let mut lines = content.lines();
@@ -1473,7 +1489,7 @@ fn write_linux_hardware_snapshot(w: &mut BufWriter<File>) {
             let _ = writeln!(w, "  env[gamescope]: {}", gs_vars.join(" "));
         }
 
-        // 5. Own thread nice/priority values (verifies RTKit nice=-10/-5 actually applied!)
+        // 5. Own thread scheduling policy & nice/RT priority (verifies RTKit SCHED_RR / nice=-5)
         if let Ok(tasks) = fs::read_dir("/proc/self/task") {
             let mut thread_info = Vec::new();
             for t in tasks.flatten() {
@@ -1481,16 +1497,12 @@ fn write_linux_hardware_snapshot(w: &mut BufWriter<File>) {
                 let comm = fs::read_to_string(p.join("comm"))
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default();
-                let nice = fs::read_to_string(p.join("stat"))
+                let sched = fs::read_to_string(p.join("stat"))
                     .ok()
-                    .and_then(|stat| {
-                        // Fields after the closing ')' of comm: state is #0, nice is #16
-                        let after = stat.rsplit_once(')')?.1;
-                        after.split_whitespace().nth(16).map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "?".into());
+                    .and_then(|stat| format_linux_thread_sched(&stat))
+                    .unwrap_or_else(|| "nice=?".into());
                 if !comm.is_empty() {
-                    thread_info.push(format!("{comm}(nice={nice})"));
+                    thread_info.push(format!("{comm}({sched})"));
                 }
             }
             thread_info.sort();
@@ -2025,5 +2037,25 @@ UdpLite: 0 0
         let pj = PacingStats::from_slice(&wifi_jitter);
         assert!(pj.zigzag_pct > 95.0);
         assert_eq!(pj.sawtooth_90hz_pairs, 0);
+    }
+
+    #[test]
+    fn formats_linux_thread_sched_for_cfs_and_rtkit_sched_rr() {
+        // Build synthetic /proc/<pid>/task/<tid>/stat tail (fields #0..#38 after ')')
+        let mut cfs = vec!["0"; 39];
+        cfs[0] = "S";
+        cfs[16] = "-5";
+        cfs[37] = "0";
+        cfs[38] = "0";
+        let cfs_stat = format!("1234 (xstream-video-d) {}", cfs.join(" "));
+        assert_eq!(format_linux_thread_sched(&cfs_stat).as_deref(), Some("nice=-5"));
+
+        let mut rr = vec!["0"; 39];
+        rr[0] = "S";
+        rr[16] = "0";
+        rr[37] = "10";
+        rr[38] = "2";
+        let rr_stat = format!("1235 (xstream-webrtc) {}", rr.join(" "));
+        assert_eq!(format_linux_thread_sched(&rr_stat).as_deref(), Some("RR/10"));
     }
 }
