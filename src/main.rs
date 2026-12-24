@@ -303,6 +303,18 @@ enum Commands {
         #[arg(long)]
         force_sdl: bool,
 
+        /// Disable adaptive first-packet micro-pacing (present every decoded frame raw at 0 ms)
+        #[arg(long)]
+        raw_pacing: bool,
+
+        /// Disable automatic home-LAN 1440p anti-downscale floor & recovery nudges
+        #[arg(long)]
+        no_lock_resolution: bool,
+
+        /// Experimental Direct-LAN mode: replace sender TWCC with client-controlled REMB lock
+        #[arg(long)]
+        remb_lock: bool,
+
         /// macOS only: disable automatic focus-aware AWDL (`awdl0`) Wi-Fi hitch suppression for this session
         #[arg(long)]
         no_awdl_suppress: bool,
@@ -415,6 +427,9 @@ fn main() -> Result<()> {
         drm_node: None,
         strict_hw_decode: false,
         force_sdl: false,
+        raw_pacing: false,
+        no_lock_resolution: false,
+        remb_lock: false,
         no_awdl_suppress: false,
         xbox: false,
         cloud: false,
@@ -778,6 +793,9 @@ fn main() -> Result<()> {
             drm_node,
             strict_hw_decode,
             force_sdl,
+            raw_pacing,
+            no_lock_resolution,
+            remb_lock,
             no_awdl_suppress,
             xbox,
             cloud,
@@ -841,6 +859,9 @@ fn main() -> Result<()> {
                         resolution: res_profile,
                         max_video_bitrate_kbps: eff_bitrate,
                         strict_lan: eff_strict_lan,
+                        lock_resolution: !no_lock_resolution,
+                        remb_lock,
+                        is_home_lan_hint: eff_strict_lan,
                         bind_ip: eff_bind_ip,
                         locale: eff_locale,
                         duration: None,
@@ -860,6 +881,7 @@ fn main() -> Result<()> {
                     allow_sw_decode: !strict_hw_decode,
                     force_sdl_presenter: force_sdl,
                     cpu_vasync: cli.cpu_vasync,
+                    raw_pacing,
                     suppress_awdl: eff_suppress_awdl,
                     enable_session_log: cli.log,
                     reconnect: ReconnectContext {
@@ -961,6 +983,9 @@ fn main() -> Result<()> {
                 resolution: res_profile,
                 max_video_bitrate_kbps: bitrate_kbps,
                 strict_lan,
+                lock_resolution: true,
+                remb_lock: false,
+                is_home_lan_hint: !chosen.out_of_home_warning,
                 bind_ip,
                 locale,
                 duration: duration.map(Duration::from_secs),

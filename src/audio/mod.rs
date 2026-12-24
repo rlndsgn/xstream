@@ -42,13 +42,17 @@ pub enum UiSound {
 const RING_CAPACITY_FLOATS: usize = 32_768;
 /// Lock-free SPSC ring capacity for zero-latency procedural UI sounds (~340 ms @ 48 kHz stereo).
 const UI_SFX_RING_FLOATS: usize = 32_768;
-/// Default Direct-LAN initial prime cushion (~38 ms — keeps a ~24 ms floor beneath Xbox's 20 ms
+/// Default Direct-LAN initial prime cushion (~36 ms — keeps a ~22 ms floor beneath Xbox's 20 ms
 /// Opus packet sawtooth so minor Wi-Fi/IDR bursts never trigger LAN underruns).
-const LAN_PRIME_MS: usize = 38;
-/// Default Direct-LAN ceiling above which the RT callback trims oldest frames (~85 ms).
-const LAN_MAX_QUEUED_MS: usize = 85;
-/// Default Direct-LAN target trim depth (~42 ms).
-const LAN_TARGET_TRIM_MS: usize = 42;
+const LAN_PRIME_MS: usize = 36;
+/// Default Direct-LAN ceiling above which the RT callback trims oldest frames (~72 ms).
+const LAN_MAX_QUEUED_MS: usize = 72;
+/// Default Direct-LAN target trim depth (~36 ms).
+const LAN_TARGET_TRIM_MS: usize = 36;
+/// Margin above `target_trim` that triggers a gentle sustained-excess trim after ~3 seconds
+/// (~560 callbacks @ 5.33 ms) so post-hitch audio queue never camps at 60–70 ms for an hour.
+const SUSTAINED_EXCESS_MARGIN_MS: usize = 14;
+const SUSTAINED_EXCESS_CALLBACKS: u32 = 560;
 /// Hardware callback quantum (256 frames @ 48 kHz = 5.33 ms — crisp low-latency PipeWire RT / SDL2).
 #[cfg(any(not(any(target_os = "macos", target_os = "android")), test))]
 const AUDIO_QUANTUM_FRAMES: u32 = 256;
@@ -145,6 +149,7 @@ struct RtAudioPuller {
     counters: Arc<AudioCounters>,
     primed: bool,
     callbacks_since_first_prime: u64,
+    sustained_excess_callbacks: u32,
 }
 
 impl RtAudioPuller {
@@ -168,12 +173,25 @@ impl RtAudioPuller {
         }
         self.callbacks_since_first_prime = self.callbacks_since_first_prime.saturating_add(1);
 
-        // Shed excess latency if audio drifted above max_queued (keep aligned to stereo pairs!).
+        // Shed excess latency if audio drifted above max_queued (immediately) OR camped above
+        // target_trim + 14 ms continuously for ~3 seconds after a transient Wi-Fi spike.
         // Capture the first 32 stereo frames (0.67 ms) of the discarded head into a stack buffer
         // so we can linearly crossfade into the post-trim audio with zero clicks and zero allocs.
+        let sustained_threshold = target_trim
+            .saturating_add(ms_to_stereo_floats(SUSTAINED_EXCESS_MARGIN_MS))
+            .min(max_queued);
+        if available > sustained_threshold {
+            self.sustained_excess_callbacks = self.sustained_excess_callbacks.saturating_add(1);
+        } else {
+            self.sustained_excess_callbacks = 0;
+        }
+        let should_trim =
+            available > max_queued || self.sustained_excess_callbacks >= SUSTAINED_EXCESS_CALLBACKS;
+
         let mut trim_fade_buf = [0.0f32; 64];
         let mut trim_fade_len = 0usize;
-        if available > max_queued {
+        if should_trim {
+            self.sustained_excess_callbacks = 0;
             let mut to_discard = available.saturating_sub(target_trim);
             to_discard &= !1usize; // preserve L/R channel alignment
             if to_discard > 0
@@ -245,6 +263,7 @@ impl RtAudioPuller {
             if written == 0 {
                 self.primed = false;
             }
+            self.sustained_excess_callbacks = 0;
         }
         self.mix_ui_sfx_into(out);
     }
@@ -640,6 +659,7 @@ impl AudioEngine {
             counters: Arc::clone(&counters),
             primed: false,
             callbacks_since_first_prime: 0,
+            sustained_excess_callbacks: 0,
         };
 
         let (output, backend_name) = open_fn(puller)?;
@@ -1108,6 +1128,7 @@ mod tests {
             counters: Arc::clone(&counters),
             primed: true,
             callbacks_since_first_prime: WARMUP_CALLBACKS + 1,
+            sustained_excess_callbacks: 0,
         };
 
         // First 60 ms at -0.5, next 60 ms at +0.5 -> triggers drift trim (> 85 ms)
@@ -1135,6 +1156,7 @@ mod tests {
             counters: Arc::clone(&counters),
             primed: false,
             callbacks_since_first_prime: WARMUP_CALLBACKS + 1,
+            sustained_excess_callbacks: 0,
         };
 
         // Push 120ms of non-zero stereo audio (> MAX_QUEUED_FLOATS = 95ms)
@@ -1159,6 +1181,7 @@ mod tests {
             counters,
             primed: false,
             callbacks_since_first_prime: 0,
+            sustained_excess_callbacks: 0,
         };
 
         for sound in [
@@ -1185,10 +1208,10 @@ mod tests {
 
     #[test]
     fn adaptive_audio_buffer_keeps_lan_tight_and_widens_for_wan_5g() {
-        // Direct LAN must stay strictly at tight 38/85/42ms
+        // Direct LAN must stay strictly at tight 36/72/36ms
         assert_eq!(
             compute_audio_buffer_ms(true, false, Some(2.5), 0.9),
-            (38, 85, 42)
+            (36, 72, 36)
         );
         // Fiber-to-fiber Direct P2P WAN (5.7ms RTT, 2.0ms jitter -> tight lip-sync, max <= 102ms)
         let (p_fiber, m_fiber, t_fiber) = compute_audio_buffer_ms(false, false, Some(5.7), 2.0);

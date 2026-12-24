@@ -28,7 +28,9 @@ use std::time::Instant;
 use tracing::{debug, info, warn};
 
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
-const MAX_CACHED_SURFACES: u32 = 32;
+/// Descriptor pool capacity sized to hold both old and new resolution surfaces simultaneously
+/// during stall-free deferred retirement on mid-stream resolution switches (zero vkDeviceWaitIdle!).
+const MAX_CACHED_SURFACES: u32 = 64;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// Per-frame microsecond breakdown of Vulkan presentation stages for flight-recorder diagnostics.
@@ -415,6 +417,9 @@ pub struct VulkanLinuxPresenter {
 
     /// Zero-copy DMA-BUF image cache keyed by `(VASurfaceID, width, height)`.
     surface_cache: HashMap<(u32, u32, u32), CachedVaapiImage>,
+    /// Surfaces retired on mid-stream resolution change (`(retire_after_present, image)`), destroyed
+    /// lazily after `MAX_FRAMES_IN_FLIGHT` subsequent fence completions (zero `vkDeviceWaitIdle` stall!).
+    retired_surfaces: Vec<(u64, CachedVaapiImage)>,
     /// Shared handle to the most recently presented VA-API frame (holds zero extra VASurfaceIDs
     /// since it shares the same `Arc` pinned in the active `FrameSync` slot), allowing instant
     /// HUD toggles/redraws even when incoming video frames pause during a Wi-Fi stall.
@@ -741,6 +746,7 @@ impl VulkanLinuxPresenter {
             frames,
             frame_idx: 0,
             surface_cache: HashMap::new(),
+            retired_surfaces: Vec::new(),
             last_frame: None,
             cached_dims: (0, 0),
             needs_swapchain_recreate: false,
@@ -822,6 +828,7 @@ impl VulkanLinuxPresenter {
             f.pinned_frame = None;
         }
         self.clear_surface_cache();
+        self.reap_retired_surfaces(true);
         self.cached_dims = (0, 0);
     }
 
@@ -850,6 +857,7 @@ impl VulkanLinuxPresenter {
             f.pinned_frame = None;
         }
         self.clear_surface_cache();
+        self.reap_retired_surfaces(true);
         self.cached_dims = (0, 0);
         self.needs_swapchain_recreate = true;
     }
@@ -1191,6 +1199,7 @@ impl VulkanLinuxPresenter {
         }
         let fence_us = t_fence.elapsed().as_micros() as u64;
         self.frames[slot].pinned_frame = None;
+        self.reap_retired_surfaces(false);
 
         let image_available = self.frames[slot].image_available;
         let t_acq = Instant::now();
@@ -1234,22 +1243,19 @@ impl VulkanLinuxPresenter {
             return Ok(false);
         }
 
-        // Resolution changed mid-stream (e.g. 1080p <-> 1440p) -> flush old cached VASurfaceIDs
+        // Resolution changed mid-stream (e.g. 1080p <-> 1440p) -> defer-retire old cached
+        // VASurfaceIDs without calling `vkDeviceWaitIdle()` so the render thread has 0.0 ms stall!
         if self.cached_dims != (0, 0) && self.cached_dims != (vid_w, vid_h) {
-            unsafe {
-                let _ = self.device.device_wait_idle();
-            }
             self.last_frame = None;
-            for f in &mut self.frames {
-                f.pinned_frame = None;
-            }
-            self.clear_surface_cache();
+            self.retire_surface_cache_deferred();
         }
         self.cached_dims = (vid_w, vid_h);
 
         let cache_key = (surface_id, vid_w, vid_h);
         if !self.surface_cache.contains_key(&cache_key) {
-            if self.surface_cache.len() >= MAX_CACHED_SURFACES as usize {
+            if self.surface_cache.len() + self.retired_surfaces.len()
+                >= MAX_CACHED_SURFACES as usize
+            {
                 unsafe {
                     let _ = self.device.device_wait_idle();
                 }
@@ -1258,6 +1264,7 @@ impl VulkanLinuxPresenter {
                     f.pinned_frame = None;
                 }
                 self.clear_surface_cache();
+                self.reap_retired_surfaces(true);
             }
             let prime = frame
                 .export_drm_prime()
@@ -2150,23 +2157,53 @@ impl VulkanLinuxPresenter {
         Ok(())
     }
 
-    fn clear_surface_cache(&mut self) {
-        for (_, cached) in self.surface_cache.drain() {
-            unsafe {
-                let _ = self
-                    .device
-                    .free_descriptor_sets(self.descriptor_pool, &[cached.descriptor_set]);
-                self.device.destroy_image_view(cached.view, None);
-                self.device.destroy_image(cached.image, None);
-                for mem in cached.memories {
-                    self.device.free_memory(mem, None);
-                }
-                for fd in cached.dmabuf_fds {
-                    if fd >= 0 {
-                        libc::close(fd);
-                    }
+    fn destroy_cached_image(&self, cached: CachedVaapiImage) {
+        unsafe {
+            let _ = self
+                .device
+                .free_descriptor_sets(self.descriptor_pool, &[cached.descriptor_set]);
+            self.device.destroy_image_view(cached.view, None);
+            self.device.destroy_image(cached.image, None);
+            for mem in cached.memories {
+                self.device.free_memory(mem, None);
+            }
+            for fd in cached.dmabuf_fds {
+                if fd >= 0 {
+                    libc::close(fd);
                 }
             }
+        }
+    }
+
+    fn retire_surface_cache_deferred(&mut self) {
+        let retire_after = self
+            .presented_frames
+            .saturating_add(MAX_FRAMES_IN_FLIGHT as u64);
+        for (_, cached) in self.surface_cache.drain() {
+            self.retired_surfaces.push((retire_after, cached));
+        }
+    }
+
+    fn reap_retired_surfaces(&mut self, force_all: bool) {
+        if self.retired_surfaces.is_empty() {
+            return;
+        }
+        let now_gen = self.presented_frames;
+        let mut keep = Vec::new();
+        for (retire_after, cached) in self.retired_surfaces.drain(..) {
+            if force_all || now_gen >= retire_after {
+                self.destroy_cached_image(cached);
+            } else {
+                keep.push((retire_after, cached));
+            }
+        }
+        self.retired_surfaces = keep;
+    }
+
+    fn clear_surface_cache(&mut self) {
+        let drained: Vec<_> = self.surface_cache.drain().map(|(_, c)| c).collect();
+        for cached in drained {
+            self.destroy_cached_image(cached);
         }
     }
 }
@@ -2185,6 +2222,7 @@ impl Drop for VulkanLinuxPresenter {
                 self.device.destroy_fence(f.in_flight, None);
             }
             self.clear_surface_cache();
+            self.reap_retired_surfaces(true);
             self.hud_overlay.destroy(&self.device);
             self.boot_overlay.destroy(&self.device);
             if let Some(ui) = self.ui_overlay.take() {

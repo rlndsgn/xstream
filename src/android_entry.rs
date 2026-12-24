@@ -407,6 +407,9 @@ fn run_android_app() -> anyhow::Result<()> {
             resolution,
             max_video_bitrate_kbps: cfg.bitrate_kbps,
             strict_lan: cfg.strict_lan,
+            lock_resolution: true,
+            remb_lock: false,
+            is_home_lan_hint: cfg.strict_lan,
             bind_ip: cfg.bind_ip,
             locale: cfg.locale.clone(),
             duration: None,
@@ -426,6 +429,7 @@ fn run_android_app() -> anyhow::Result<()> {
         allow_sw_decode: false,
         force_sdl_presenter: false,
         cpu_vasync: false,
+        raw_pacing: false,
         suppress_awdl: false,
         enable_session_log: false,
         reconnect: ReconnectContext {

@@ -52,6 +52,7 @@ use crate::video::decoder::DecodeBackend;
 use crate::video::decoder::{DecodedFrame, VideoDecoder};
 use crate::video::depacketizer::VideoAccessUnit;
 use crate::video::mailbox::FrameMailbox;
+use crate::video::pacer::AdaptiveFramePacer;
 use crate::webrtc::lan::discover_local_ipv4_interfaces;
 use crate::webrtc::{
     InputCommand, LiveSessionTelemetry, MediaSinks, SessionEndKind, SessionRunConfig,
@@ -67,10 +68,11 @@ use sdl2::controller::Button as SdlButton;
 use sdl2::event::Event;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 use sdl2::keyboard::Keycode;
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -148,6 +150,7 @@ pub struct PlayOptions {
     pub allow_sw_decode: bool,
     pub force_sdl_presenter: bool,
     pub cpu_vasync: bool,
+    pub raw_pacing: bool,
     pub suppress_awdl: bool,
     pub enable_session_log: bool,
     pub reconnect: ReconnectContext,
@@ -383,6 +386,7 @@ enum SessionLoopExit {
 enum QuickMenuChoice {
     Resume,
     ToggleHud,
+    TogglePacing,
     #[cfg(target_os = "android")]
     QuestCycleAi3d,
     #[cfg(target_os = "android")]
@@ -403,10 +407,11 @@ enum QuickMenuChoice {
 fn build_quick_menu_items(
     is_cloud_session: bool,
     hud_visible: bool,
+    smooth_pacing: bool,
     has_xbox: bool,
     has_xcloud: bool,
 ) -> Vec<(String, QuickMenuChoice)> {
-    let mut items: Vec<(String, QuickMenuChoice)> = Vec::with_capacity(10);
+    let mut items: Vec<(String, QuickMenuChoice)> = Vec::with_capacity(11);
     items.push(("RESUME GAME".into(), QuickMenuChoice::Resume));
     items.push((
         if hud_visible {
@@ -415,6 +420,14 @@ fn build_quick_menu_items(
             "PERFORMANCE HUD: OFF (TOGGLE ON)".into()
         },
         QuickMenuChoice::ToggleHud,
+    ));
+    items.push((
+        if smooth_pacing {
+            "FRAME PACING: SMOOTH (AUTO)".into()
+        } else {
+            "FRAME PACING: RAW (0MS)".into()
+        },
+        QuickMenuChoice::TogglePacing,
     ));
     #[cfg(target_os = "android")]
     {
@@ -948,6 +961,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
     diagnostics.display_mode = display_mode_info;
 
     let mut hud_visible = opts.show_hud;
+    let mut smooth_pacing_enabled = !opts.raw_pacing;
     let mut hud_canvas = HudCanvas::new();
     let mut last_xbox_ip: Option<Ipv4Addr> = opts.reconnect.wake_ip;
     let mut consecutive_auto_reconnects: u32 = 0;
@@ -1007,11 +1021,12 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
 
         let mailbox = Arc::new(FrameMailbox::<DecodedFrame>::new());
         let decode_telemetry = Arc::new(DecodeTelemetry::default());
+        let decoded_height = Arc::new(AtomicU32::new(0));
         let last_take_us = Arc::new(AtomicU64::new(0));
         let stop_decode = Arc::new(AtomicBool::new(false));
         // 16-slot pre-decode burst queue prevents giant 1440p IDRs (~18 ms VCN decode) or short Wi-Fi
         // delivery bursts from overflowing and triggering false PLI/IDR stutter cascades (0 ms added
-        // latency in steady state since FrameMailbox post-decode still drops any stale frame).
+        // latency in steady state since burst-drain coalescing + FrameMailbox always present latest).
         let (video_tx, video_rx) = std_mpsc::sync_channel::<VideoAccessUnit>(16);
         let (video_buf_tx, video_buf_rx) = std_mpsc::sync_channel::<Vec<u8>>(16);
         let (vibration_tx, vibration_rx) = std_mpsc::channel();
@@ -1023,6 +1038,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         // Spawn Thread 3: Video Decode Thread
         let dec_mailbox = Arc::clone(&mailbox);
         let dec_stats = Arc::clone(&decode_telemetry);
+        let dec_height = Arc::clone(&decoded_height);
         let dec_last_take_us = Arc::clone(&last_take_us);
         let dec_flight = flight_handle.clone();
         let dec_stop = Arc::clone(&stop_decode);
@@ -1033,106 +1049,170 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 let mut decoder = decoder;
                 let mut prev_au_assembled: Option<Instant> = None;
                 let mut prev_dec_done: Option<Instant> = None;
-                while let Ok(au) = video_rx.recv() {
+                let mut burst_queue: VecDeque<VideoAccessUnit> = VecDeque::with_capacity(16);
+                while let Ok(first_au) = video_rx.recv() {
                     if dec_stop.load(Ordering::Relaxed) {
+                        let _ = video_buf_tx.try_send(first_au.annex_b);
                         break;
                     }
-                    let au_bytes = au.payload_len;
-                    let au_gap_us = prev_au_assembled
-                        .map(|p| au.assembled_at.saturating_duration_since(p).as_micros() as u64);
-                    prev_au_assembled = Some(au.assembled_at);
-                    if let Some(gap) = au_gap_us {
-                        dec_stats.last_au_gap_us.store(gap, Ordering::Relaxed);
+                    burst_queue.push_back(first_au);
+                    // Drain any back-to-back burst frames already sitting in `video_rx` (~20 ns when empty).
+                    while let Ok(more) = video_rx.try_recv() {
+                        burst_queue.push_back(more);
                     }
 
-                    let reasm_us = au
-                        .assembled_at
-                        .saturating_duration_since(au.first_packet_at)
-                        .as_micros() as u64;
-                    let dec_res = decoder.decode_access_unit(
-                        &au.annex_b,
-                        au.payload_len,
-                        au.rtp_timestamp,
-                        au.is_keyframe,
-                        au.first_packet_at,
-                        au.assembled_at,
-                    );
-                    // Return buffer to depacketizer pool immediately (libavcodec already finished reading it)
-                    let _ = video_buf_tx.try_send(au.annex_b);
-                    match dec_res {
-                        Ok(Some(mut frame)) => {
-                            frame.au_gap_us = au_gap_us.unwrap_or(0);
-                            let dec_done = Instant::now();
-                            let dec_gap_ms = prev_dec_done
-                                .map(|p| {
-                                    dec_done.saturating_duration_since(p).as_secs_f64() * 1000.0
-                                })
-                                .unwrap_or(0.0);
-                            prev_dec_done = Some(dec_done);
-                            let dec_ms = frame.decode_us as f64 / 1000.0;
-                            let reasm_ms = reasm_us as f64 / 1000.0;
-                            let au_gap_ms = au_gap_us.unwrap_or(0) as f64 / 1000.0;
+                    let mut latest_ready: Option<(DecodedFrame, usize, u64, u64, bool)> = None;
+                    let mut coalesced_in_burst: usize = 0;
 
-                            dec_stats
-                                .last_decode_us
-                                .store(frame.decode_us, Ordering::Relaxed);
-                            dec_stats.last_reasm_us.store(reasm_us, Ordering::Relaxed);
-                            dec_stats.decoded_frames.fetch_add(1, Ordering::Relaxed);
-                            if frame.vcn_was_busy() {
-                                dec_stats.vcn_busy_handoffs.fetch_add(1, Ordering::Relaxed);
+                    while !burst_queue.is_empty() && coalesced_in_burst < 12 {
+                        // IDR Fast-Forward: if a newer IDR keyframe is already queued in this burst,
+                        // discard every obsolete P-frame before it without wasting VCN decode time!
+                        if burst_queue.len() > 1
+                            && let Some(last_idr_pos) =
+                                burst_queue.iter().rposition(|au| au.is_keyframe)
+                        {
+                            for _ in 0..last_idr_pos {
+                                if let Some(skipped) = burst_queue.pop_front() {
+                                    prev_au_assembled = Some(skipped.assembled_at);
+                                    let _ = video_buf_tx.try_send(skipped.annex_b);
+                                }
                             }
+                        }
 
-                            if let Some(gap) = au_gap_us {
-                                let gap_ms = gap as f64 / 1000.0;
-                                if gap_ms > 28.0 || gap_ms < 5.0 {
-                                    dec_flight.record_anomaly(FlightEvent::NetFrameTiming {
+                        let Some(au) = burst_queue.pop_front() else {
+                            break;
+                        };
+                        if dec_stop.load(Ordering::Relaxed) {
+                            let _ = video_buf_tx.try_send(au.annex_b);
+                            latest_ready = None;
+                            break;
+                        }
+                        coalesced_in_burst += 1;
+
+                        let au_bytes = au.payload_len;
+                        let au_gap_us = prev_au_assembled.map(|p| {
+                            au.assembled_at.saturating_duration_since(p).as_micros() as u64
+                        });
+                        prev_au_assembled = Some(au.assembled_at);
+                        if let Some(gap) = au_gap_us {
+                            dec_stats.last_au_gap_us.store(gap, Ordering::Relaxed);
+                        }
+
+                        let reasm_us = au
+                            .assembled_at
+                            .saturating_duration_since(au.first_packet_at)
+                            .as_micros() as u64;
+                        let dec_res = decoder.decode_access_unit(
+                            &au.annex_b,
+                            au.payload_len,
+                            au.rtp_timestamp,
+                            au.is_keyframe,
+                            au.first_packet_at,
+                            au.assembled_at,
+                        );
+                        // Return buffer to depacketizer pool immediately (libavcodec already finished reading it)
+                        let _ = video_buf_tx.try_send(au.annex_b);
+                        match dec_res {
+                            Ok(Some(mut frame)) => {
+                                frame.au_gap_us = au_gap_us.unwrap_or(0);
+                                let dec_ms = frame.decode_us as f64 / 1000.0;
+                                let reasm_ms = reasm_us as f64 / 1000.0;
+
+                                dec_height.store(frame.height, Ordering::Relaxed);
+                                dec_stats
+                                    .last_decode_us
+                                    .store(frame.decode_us, Ordering::Relaxed);
+                                dec_stats.last_reasm_us.store(reasm_us, Ordering::Relaxed);
+                                dec_stats.decoded_frames.fetch_add(1, Ordering::Relaxed);
+                                if frame.vcn_was_busy() {
+                                    dec_stats.vcn_busy_handoffs.fetch_add(1, Ordering::Relaxed);
+                                }
+
+                                if let Some(gap) = au_gap_us {
+                                    let gap_ms = gap as f64 / 1000.0;
+                                    if gap_ms > 28.0 || gap_ms < 5.0 {
+                                        dec_flight.record_anomaly(FlightEvent::NetFrameTiming {
+                                            t_ms: dec_flight.elapsed_ms(),
+                                            au_gap_ms: gap_ms,
+                                            reasm_ms,
+                                            dec_ms,
+                                            au_bytes,
+                                            is_idr: au.is_keyframe,
+                                        });
+                                    }
+                                }
+                                if dec_ms > 9.0 {
+                                    dec_flight.record_anomaly(FlightEvent::DecodeSlow {
                                         t_ms: dec_flight.elapsed_ms(),
-                                        au_gap_ms: gap_ms,
-                                        reasm_ms,
                                         dec_ms,
+                                        reasm_ms,
                                         au_bytes,
                                         is_idr: au.is_keyframe,
                                     });
                                 }
-                            }
-                            if dec_ms > 9.0 {
-                                dec_flight.record_anomaly(FlightEvent::DecodeSlow {
-                                    t_ms: dec_flight.elapsed_ms(),
-                                    dec_ms,
-                                    reasm_ms,
-                                    au_bytes,
-                                    is_idr: au.is_keyframe,
-                                });
-                            }
 
-                            let replaced = dec_mailbox.publish(frame);
-                            if replaced {
-                                let now_ms = dec_flight.elapsed_ms();
-                                let last_take = dec_last_take_us.load(Ordering::Relaxed);
-                                let last_take_age_ms = if last_take > 0 {
-                                    (now_ms * 1000).saturating_sub(last_take) as f64 / 1000.0
-                                } else {
-                                    0.0
-                                };
-                                dec_flight.record_anomaly(FlightEvent::StaleDrop {
-                                    t_ms: now_ms,
-                                    drop_total: dec_mailbox.stats().dropped_stale,
-                                    dec_gap_ms,
-                                    au_gap_ms,
-                                    reasm_ms,
-                                    dec_ms,
-                                    last_take_age_ms,
+                                // Keep only the newest decoded frame in the burst; any earlier
+                                // intermediate P-frame drops here without waking Vulkan or
+                                // pinning a swapchain slot!
+                                latest_ready = Some((
+                                    frame,
                                     au_bytes,
-                                    is_idr: au.is_keyframe,
-                                });
+                                    reasm_us,
+                                    au_gap_us.unwrap_or(0),
+                                    au.is_keyframe,
+                                ));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                dec_stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                                debug!("H.264 decode error (keyframe={}): {e}", au.is_keyframe);
                             }
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            dec_stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                            debug!("H.264 decode error (keyframe={}): {e}", au.is_keyframe);
+
+                        // Catch any frame that arrived during this ~0.5 ms VCN decode before waking Vulkan.
+                        while let Ok(more) = video_rx.try_recv() {
+                            burst_queue.push_back(more);
                         }
                     }
+
+                    if let Some((frame, au_bytes, reasm_us, au_gap_us, is_keyframe)) = latest_ready
+                    {
+                        let dec_done = Instant::now();
+                        let dec_gap_ms = prev_dec_done
+                            .map(|p| {
+                                dec_done.saturating_duration_since(p).as_secs_f64() * 1000.0
+                            })
+                            .unwrap_or(0.0);
+                        prev_dec_done = Some(dec_done);
+                        let dec_ms = frame.decode_us as f64 / 1000.0;
+                        let reasm_ms = reasm_us as f64 / 1000.0;
+                        let au_gap_ms = au_gap_us as f64 / 1000.0;
+
+                        let replaced = dec_mailbox.publish(frame);
+                        if replaced {
+                            let now_ms = dec_flight.elapsed_ms();
+                            let last_take = dec_last_take_us.load(Ordering::Relaxed);
+                            let last_take_age_ms = if last_take > 0 {
+                                (now_ms * 1000).saturating_sub(last_take) as f64 / 1000.0
+                            } else {
+                                0.0
+                            };
+                            dec_flight.record_anomaly(FlightEvent::StaleDrop {
+                                t_ms: now_ms,
+                                drop_total: dec_mailbox.stats().dropped_stale,
+                                dec_gap_ms,
+                                au_gap_ms,
+                                reasm_ms,
+                                dec_ms,
+                                last_take_age_ms,
+                                au_bytes,
+                                is_idr: is_keyframe,
+                            });
+                        }
+                    }
+                }
+                while let Some(rem) = burst_queue.pop_front() {
+                    let _ = video_buf_tx.try_send(rem.annex_b);
                 }
                 info!("Video decode thread exiting cleanly.");
             })?;
@@ -1158,6 +1238,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let sinks = MediaSinks {
             video_tx: Some(video_tx),
             video_buf_rx: Some(video_buf_rx),
+            decoded_height: Some(Arc::clone(&decoded_height)),
             audio_tx: audio_engine.as_ref().and_then(AudioEngine::packet_sender),
             vibration_tx: Some(vibration_tx),
             telemetry_tx: Some(telemetry_tx),
@@ -1245,6 +1326,8 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
         let mut prev_presented_rtp_ts: Option<u32> = None;
         let mut last_vid_dims: (u32, u32) = (0, 0);
         let mut mailbox_wake_gen: u64 = 0;
+        let mut frame_pacer = AdaptiveFramePacer::new(smooth_pacing_enabled);
+        let mut pending_paced_frame: Option<(DecodedFrame, Instant)> = None;
 
         // Running counters for 1 Hz flight-recorder deltas
         let mut prev_log_drops: u64 = 0;
@@ -1269,14 +1352,20 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             // (~0.02 ms wake!) or our gamepad/window poll cadence elapses. On Android, both
             // decoded frames and controller/lifecycle events wake the Condvar directly, so a
             // 50 ms cap lets Snapdragon XR2 Gen 2 cores enter low-power sleep states cleanly.
-            let wait_cap = if cfg!(target_os = "android") {
+            let mut wait_cap = if cfg!(target_os = "android") {
                 Duration::from_millis(50)
             } else if first_frame_presented {
                 Duration::from_millis(4)
             } else {
                 Duration::from_millis(16)
             };
-            mailbox.wait_for_frame_or_wake(wait_cap, &mut mailbox_wake_gen);
+            if let Some((_, deadline)) = pending_paced_frame {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                wait_cap = wait_cap.min(rem);
+            }
+            if !wait_cap.is_zero() {
+                mailbox.wait_for_frame_or_wake(wait_cap, &mut mailbox_wake_gen);
+            }
 
             let iter_start = Instant::now();
             #[cfg(not(any(target_os = "macos", target_os = "android")))]
@@ -1422,10 +1511,19 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         &mut quick_menu_sel,
                         &mut quick_menu_dirty,
                         &mut hud_visible,
+                        &mut smooth_pacing_enabled,
                         &mut hud_needs_redraw,
                         &mut hud_needs_present,
                         &mut exit_reason,
                     );
+                    if frame_pacer.is_enabled() != smooth_pacing_enabled {
+                        frame_pacer.set_enabled(smooth_pacing_enabled);
+                        if !smooth_pacing_enabled
+                            && let Some((_, ref mut dl)) = pending_paced_frame
+                        {
+                            *dl = Instant::now();
+                        }
+                    }
                 }
                 if !cursor_hidden && last_mouse_activity.elapsed() >= Duration::from_millis(2500) {
                     sdl.mouse().show_cursor(false);
@@ -1520,10 +1618,19 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                         &mut quick_menu_sel,
                         &mut quick_menu_dirty,
                         &mut hud_visible,
+                        &mut smooth_pacing_enabled,
                         &mut hud_needs_redraw,
                         &mut hud_needs_present,
                         &mut exit_reason,
                     );
+                    if frame_pacer.is_enabled() != smooth_pacing_enabled {
+                        frame_pacer.set_enabled(smooth_pacing_enabled);
+                        if !smooth_pacing_enabled
+                            && let Some((_, ref mut dl)) = pending_paced_frame
+                        {
+                            *dl = Instant::now();
+                        }
+                    }
                 } else {
                     let (gp_action, gp_frame, gp_b_edge) = input_mgr.poll_gamepad();
                     if !first_frame_presented && gp_b_edge {
@@ -1828,6 +1935,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
                 let items = build_quick_menu_items(
                     is_cloud_session,
                     hud_visible,
+                    smooth_pacing_enabled,
                     boot_ctx.has_xbox(),
                     boot_ctx.has_xcloud(),
                 );
@@ -1924,10 +2032,30 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             }
         }
 
-        // Present the newest decoded frame from the 1-slot Latest-Frame Mailbox (zero drift!)
+        // Present the newest decoded frame from the 1-slot Latest-Frame Mailbox (zero drift!).
+        // Adaptive first-packet micro-pacing aligns early small enhancement-layer frames to Xbox's
+        // big-frame pacing envelope (0.0 ms hold on big frames, uniform streams, IDRs & post-hitch).
         let mut had_frame = false;
         let mut pres_iter_ms = 0.0;
-        if let Some(frame) = mailbox.take_latest() {
+        if let Some(fresh) = mailbox.take_latest() {
+            let now = Instant::now();
+            let deadline = frame_pacer
+                .plan_present_at(
+                    fresh.first_packet_at,
+                    fresh.assembled_at,
+                    now,
+                    fresh.is_keyframe,
+                )
+                .unwrap_or(now);
+            pending_paced_frame = Some((fresh, deadline));
+        }
+        let ready_frame = match pending_paced_frame.as_ref() {
+            Some((_, deadline)) if Instant::now() >= *deadline => {
+                pending_paced_frame.take().map(|(f, _)| f)
+            }
+            _ => None,
+        };
+        if let Some(frame) = ready_frame {
             let taken_at = Instant::now();
             let frame_wake_us = taken_at
                 .saturating_duration_since(frame.decoded_at)
@@ -2078,6 +2206,7 @@ pub fn run_playable_client(rt: tokio::runtime::Runtime, opts: PlayOptions) -> Re
             match present_res {
                 Ok(true) => {
                     let present_done_at = Instant::now();
+                    frame_pacer.mark_presented(present_done_at);
                     let present_dt_us = last_present_done_at
                         .map(|prev| present_done_at.saturating_duration_since(prev).as_micros() as u64)
                         .unwrap_or(0);
@@ -3065,6 +3194,7 @@ fn handle_quick_menu_nav(
     quick_menu_sel: &mut usize,
     quick_menu_dirty: &mut bool,
     hud_visible: &mut bool,
+    smooth_pacing_enabled: &mut bool,
     hud_needs_redraw: &mut bool,
     hud_needs_present: &mut bool,
     exit_reason: &mut Option<SessionLoopExit>,
@@ -3072,7 +3202,13 @@ fn handle_quick_menu_nav(
     if !nav.any() {
         return;
     }
-    let items = build_quick_menu_items(is_cloud_session, *hud_visible, has_xbox, has_xcloud);
+    let items = build_quick_menu_items(
+        is_cloud_session,
+        *hud_visible,
+        *smooth_pacing_enabled,
+        has_xbox,
+        has_xcloud,
+    );
     if items.is_empty() {
         *quick_menu_open = false;
         return;
@@ -3106,6 +3242,12 @@ fn handle_quick_menu_nav(
             QuickMenuChoice::ToggleHud => {
                 *hud_visible = !*hud_visible;
                 *quick_menu_open = false;
+                *hud_needs_redraw = *hud_visible;
+                *hud_needs_present = true;
+            }
+            QuickMenuChoice::TogglePacing => {
+                *smooth_pacing_enabled = !*smooth_pacing_enabled;
+                *quick_menu_dirty = true;
                 *hud_needs_redraw = *hud_visible;
                 *hud_needs_present = true;
             }
@@ -4759,12 +4901,19 @@ fn prepare_home_console_with_bios(
                         sdl_tex_cache,
                     );
                 }
+                let is_home_lan_hint = boot_ctx
+                    .consoles
+                    .iter()
+                    .find(|c| c.server_id.eq_ignore_ascii_case(&server_id))
+                    .map(|c| !c.out_of_home_warning)
+                    .unwrap_or(opts.session.strict_lan);
                 let mut session_cfg = opts.session.clone();
                 session_cfg.server_id = server_id;
                 session_cfg.cloud_title_id = None;
                 session_cfg.fallback_regions.clear();
                 session_cfg.msa_refresh_token = None;
                 session_cfg.console_name = console_name;
+                session_cfg.is_home_lan_hint = is_home_lan_hint;
                 session_cfg.quiet_live_stdout = true;
                 return BootFlowOutcome::StartSession {
                     rt,

@@ -14,8 +14,8 @@ use crate::webrtc::lan::{
     discover_local_global_ipv6_interfaces, discover_local_ipv4_interfaces,
 };
 use crate::webrtc::sdp::{
-    extract_ice_ufrag, normalize_ice_candidate, optimize_local_offer_sdp,
-    sanitize_remote_answer_sdp,
+    VideoSdpOptions, extract_ice_ufrag, normalize_ice_candidate,
+    optimize_local_offer_sdp_with_options, sanitize_remote_answer_sdp,
 };
 use crate::xhome::{OutboundIceCandidate, ResolutionProfile, XHomeClient};
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,11 +23,12 @@ use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{
     Receiver as StdReceiver, Sender as StdSender, SyncSender as StdSyncSender, TrySendError,
 };
 use std::time::{Duration, Instant};
+use str0m::bwe::Bitrate;
 use str0m::channel::{ChannelConfig, ChannelId};
 use str0m::change::SdpAnswer;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
@@ -54,6 +55,15 @@ pub struct SessionRunConfig {
     pub resolution: ResolutionProfile,
     pub max_video_bitrate_kbps: u32,
     pub strict_lan: bool,
+    /// Keeps Xbox locked to requested resolution (1440p) on home LAN via SDP bitrate floor,
+    /// preserved `preferredWidth/Height`, and clean-LAN `VideoPreference` recovery nudges.
+    pub lock_resolution: bool,
+    /// Experimental Direct-LAN mode: disables sender-side `transport-cc` in favor of client-driven
+    /// `goog-remb` with a loss-based safety valve so brief Wi-Fi scans never downscale 1440p.
+    pub remb_lock: bool,
+    /// Pre-ICE hint from Xbox console list (`!out_of_home_warning`) indicating home LAN so SDP
+    /// home-LAN tuning activates without penalizing remote cellular/WAN sessions.
+    pub is_home_lan_hint: bool,
     pub bind_ip: Option<Ipv4Addr>,
     pub locale: String,
     pub duration: Option<Duration>,
@@ -120,6 +130,8 @@ pub struct MediaSinks {
     pub video_tx: Option<StdSyncSender<VideoAccessUnit>>,
     /// Recycled `VideoAccessUnit::annex_b` allocations returned by the decode thread (zero steady-state allocs).
     pub video_buf_rx: Option<StdReceiver<Vec<u8>>>,
+    /// Latest decoded video height reported by the decode thread (used by Direct-LAN 1440p recovery).
+    pub decoded_height: Option<Arc<AtomicU32>>,
     pub audio_tx: Option<StdSyncSender<OpusAudioPacket>>,
     pub vibration_tx: Option<StdSender<input::VibrationReport>>,
     pub telemetry_tx: Option<StdSender<LiveSessionTelemetry>>,
@@ -875,15 +887,40 @@ async fn run_session_inner(
         .ok_or_else(|| anyhow!("str0m sdp_api().apply() returned None"))?;
 
     let raw_offer_sdp = offer.to_sdp_string();
-    let offer_sdp = optimize_local_offer_sdp(&raw_offer_sdp, cfg.max_video_bitrate_kbps).replace(
+    let use_home_lan_sdp = cfg.lock_resolution && !is_cloud && cfg.is_home_lan_hint;
+    let min_video_bitrate_kbps = if use_home_lan_sdp && cfg.max_video_bitrate_kbps > 0 {
+        Some(
+            ((cfg.max_video_bitrate_kbps as u64 * 60) / 100)
+                .clamp(12_000, 20_000)
+                .min(u64::from(cfg.max_video_bitrate_kbps)) as u32,
+        )
+    } else {
+        None
+    };
+    let disable_transport_cc = cfg.remb_lock && !is_cloud && cfg.is_home_lan_hint;
+    let offer_sdp = optimize_local_offer_sdp_with_options(
+        &raw_offer_sdp,
+        VideoSdpOptions {
+            max_bitrate_kbps: cfg.max_video_bitrate_kbps,
+            min_bitrate_kbps: min_video_bitrate_kbps,
+            disable_transport_cc,
+        },
+    )
+    .replace(
         " raddr 0.0.0.0 rport 0",
         &format!(" raddr {} rport {}", primary_local_addr.ip(), local_port),
     );
     let local_ufrag = extract_ice_ufrag(&offer_sdp);
 
     // 5. Exchange SDP Offer -> Answer with Xbox
+    let lock_tag = match (min_video_bitrate_kbps, disable_transport_cc) {
+        (Some(min_k), true) => format!(", LAN floor {min_k} kbps, REMB-lock ON"),
+        (Some(min_k), false) => format!(", LAN floor {min_k} kbps"),
+        (None, true) => ", REMB-lock ON".into(),
+        (None, false) => String::new(),
+    };
     println!(
-        "[SIGNALING] Posting SDP Offer (H.264 High Profile + {} kbps cap)...",
+        "[SIGNALING] Posting SDP Offer (H.264 High Profile + {} kbps cap{lock_tag})...",
         cfg.max_video_bitrate_kbps
     );
     let sdp_res = xhome.exchange_sdp(session_path, &offer_sdp).await?;
@@ -1163,6 +1200,12 @@ async fn run_session_inner(
     let mut pending_pli_request = false;
     let mut total_pli_sent: u64 = 0;
     let mut last_pli_sent = Instant::now() - Duration::from_secs(10);
+    let mut clean_lan_secs: u32 = 0;
+    let mut last_res_nudge = Instant::now() - Duration::from_secs(30);
+    let remb_ceiling_kbps: u32 = cfg.max_video_bitrate_kbps.saturating_add(2_000).max(15_000);
+    let mut remb_target_kbps: u32 = remb_ceiling_kbps;
+    let mut remb_high_loss_secs: u32 = 0;
+    let mut last_remb_sent = Instant::now() - Duration::from_secs(10);
     let mut video_analyzer = H264RtpAnalyzer::new(Instant::now());
     // 7 ms bounded LAN reorder window at home; when away from home (`!has_same_subnet_lan`),
     // seed WAN NACK window immediately and continuously scale with measured RTT in PeerStats.
@@ -1359,14 +1402,19 @@ async fn run_session_inner(
                                         if (width, height) != negotiated_dims {
                                             negotiated_dims = (width, height);
                                             if message_handshake_done {
+                                                // Never downgrade our advertised preferred dimensions
+                                                // below the user's requested target when lock_resolution is on.
+                                                let (adv_w, adv_h) = if cfg.lock_resolution && !is_cloud {
+                                                    (pref_w, pref_h)
+                                                } else {
+                                                    (width, height)
+                                                };
                                                 enqueue_dc(
                                                     &mut outbound_dc_queue,
                                                     message_id,
                                                     false,
-                                                    message::dimensions_changed_json(
-                                                        width, height,
-                                                    )
-                                                    .into_bytes(),
+                                                    message::dimensions_changed_json(adv_w, adv_h)
+                                                        .into_bytes(),
                                                 );
                                             }
                                         }
@@ -1530,6 +1578,67 @@ async fn run_session_inner(
                             if !cfg.interactive && !cfg.quiet_live_stdout {
                                 println!("{last_live_line}");
                             }
+
+                            // Direct-LAN 1440p recovery nudge: if Xbox ever downscaled below requested
+                            // resolution after a brief Wi-Fi blip, re-assert VideoPreference once LAN
+                            // has been clean for 3 consecutive seconds (rate-limited to once/10s).
+                            if cfg.lock_resolution && active_ice_is_lan && !is_cloud && pref_h >= 1440
+                            {
+                                if vstats.gaps == 0 && last_rtt_ms.is_some_and(|r| r < 12.0) {
+                                    clean_lan_secs = clean_lan_secs.saturating_add(1);
+                                } else {
+                                    clean_lan_secs = 0;
+                                }
+                                let observed_h = sinks
+                                    .decoded_height
+                                    .as_ref()
+                                    .map(|a| a.load(Ordering::Relaxed))
+                                    .filter(|&h| h > 0)
+                                    .unwrap_or(negotiated_dims.1);
+                                if observed_h > 0
+                                    && observed_h < pref_h
+                                    && clean_lan_secs >= 3
+                                    && last_res_nudge.elapsed() >= Duration::from_secs(10)
+                                    && control_started
+                                    && message_handshake_done
+                                {
+                                    last_res_nudge = Instant::now();
+                                    debug!(
+                                        "[LOCK-1440P] Observed {}p < {}p on clean LAN -> re-asserting VideoPreference {}x{}@60",
+                                        observed_h, pref_h, pref_w, pref_h
+                                    );
+                                    enqueue_dc(
+                                        &mut outbound_dc_queue,
+                                        control_id,
+                                        false,
+                                        control::video_preference_json(pref_w, pref_h, 60)
+                                            .into_bytes(),
+                                    );
+                                    enqueue_dc(
+                                        &mut outbound_dc_queue,
+                                        message_id,
+                                        false,
+                                        message::dimensions_changed_json(pref_w, pref_h)
+                                            .into_bytes(),
+                                    );
+                                }
+                            }
+
+                            // Update client-driven Direct-LAN REMB safety valve (ignores brief scan
+                            // blips, steps down only if sustained real packet loss > 2% for >= 2s).
+                            if disable_transport_cc {
+                                let loss_frac = (vstats.gaps as f64)
+                                    / (vstats.packets_per_sec + vstats.gaps as f64).max(1.0);
+                                let (next_kbps, next_loss_secs) = update_remb_target_kbps(
+                                    remb_target_kbps,
+                                    remb_ceiling_kbps,
+                                    loss_frac,
+                                    remb_high_loss_secs,
+                                );
+                                remb_target_kbps = next_kbps;
+                                remb_high_loss_secs = next_loss_secs;
+                            }
+
                             if let Some(ref tel_tx) = sinks.telemetry_tx {
                                 let _ = tel_tx.send(LiveSessionTelemetry {
                                     ice_route: active_ice_banner.clone(),
@@ -1695,6 +1804,19 @@ async fn run_session_inner(
                 debug!("Sent controlV1 keyframe fallback request (video SSRC unavailable)");
                 continue;
             }
+        }
+
+        // Priority 2b: In Direct-LAN REMB-lock mode, periodically send client-estimated REMB
+        // (every 500 ms) so Xbox stays locked at target bitrate across brief Wi-Fi scan blips.
+        if disable_transport_cc
+            && last_remb_sent.elapsed() >= Duration::from_millis(500)
+            && let Some(ssrc) = video_ssrc
+            && let Some(rx) = rtc.direct_api().stream_rx(&ssrc)
+        {
+            last_remb_sent = Instant::now();
+            rx.request_remb(Bitrate::kbps(u64::from(remb_target_kbps)));
+            debug!("Sent Direct-LAN REMB={remb_target_kbps} kbps for video SSRC {ssrc:?}");
+            continue;
         }
 
         // Check optional session duration limit
@@ -2252,6 +2374,32 @@ async fn wait_for_cancel_cmd(cmd_rx: &mut mpsc::UnboundedReceiver<InputCommand>)
     }
 }
 
+/// Smart Direct-LAN REMB safety valve: holds target bitrate steady across brief `<100 ms`
+/// Wi-Fi scan / IDR blips, backs off smoothly only if sustained real packet loss exceeds 2%
+/// for `>= 2` consecutive seconds, and ramps back up cleanly once loss drops below 0.5%.
+pub(crate) fn update_remb_target_kbps(
+    cur_kbps: u32,
+    ceiling_kbps: u32,
+    loss_frac: f64,
+    high_loss_secs: u32,
+) -> (u32, u32) {
+    let floor_kbps = 12_000u32.min(ceiling_kbps);
+    if loss_frac > 0.02 {
+        let secs = high_loss_secs.saturating_add(1);
+        if secs >= 2 {
+            let lowered = ((u64::from(cur_kbps) * 80) / 100) as u32;
+            (lowered.max(floor_kbps), secs)
+        } else {
+            (cur_kbps, secs)
+        }
+    } else if loss_frac < 0.005 {
+        let raised = ((u64::from(cur_kbps) * 110) / 100).max(u64::from(cur_kbps) + 1_000) as u32;
+        (raised.min(ceiling_kbps), 0)
+    } else {
+        (cur_kbps, 0)
+    }
+}
+
 /// Computes the adaptive minimum cooldown between consecutive recovery PLI requests.
 ///
 /// Sized above Xbox's ~70 ms IDR turnaround plus 3x RTT (`130..=250 ms`) so an in-flight
@@ -2295,5 +2443,18 @@ mod tests {
         assert_eq!(compute_pli_cooldown(Some(40.0)), Duration::from_millis(230));
         assert_eq!(compute_pli_cooldown(Some(100.0)), Duration::from_millis(250));
         assert_eq!(compute_pli_cooldown(None), Duration::from_millis(170));
+    }
+
+    #[test]
+    fn remb_safety_valve_ignores_single_blip_and_backs_off_on_sustained_loss() {
+        // Single-second loss blip must NOT drop target bitrate
+        assert_eq!(update_remb_target_kbps(32_000, 32_000, 0.04, 0), (32_000, 1));
+        // Second consecutive second of >2% loss steps down cleanly by 20%
+        assert_eq!(update_remb_target_kbps(32_000, 32_000, 0.04, 1), (25_600, 2));
+        // Clean recovery ramps smoothly back up toward ceiling
+        let (ramped, secs) = update_remb_target_kbps(25_600, 32_000, 0.0, 2);
+        assert!(ramped > 25_600 && ramped <= 32_000 && secs == 0);
+        // Never drops below 12 Mbps floor
+        assert_eq!(update_remb_target_kbps(12_000, 32_000, 0.10, 3), (12_000, 4));
     }
 }

@@ -1,7 +1,31 @@
+/// Options controlling local SDP Offer tuning for video codecs and congestion control.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoSdpOptions {
+    /// Video bitrate ceiling injected as `b=AS:<kbps>` (0 disables injection).
+    pub max_bitrate_kbps: u32,
+    /// Optional libwebrtc bitrate floor (`x-google-min-bitrate`) injected into H.264 `a=fmtp`
+    /// on Direct-LAN so transient Wi-Fi scan blips cannot push Xbox below its 1440p floor.
+    pub min_bitrate_kbps: Option<u32>,
+    /// When `true` (Direct-LAN REMB lock mode), strips `transport-cc` feedback/extmap from
+    /// the video m-section while preserving `goog-remb` so Xbox obeys client-driven REMB.
+    pub disable_transport_cc: bool,
+}
+
 /// Rewrites the local SDP Offer to:
 /// 1. Prioritize H.264 High/Main Profile and raise the negotiated video bitrate ceiling (`b=AS`).
 /// 2. Ensure Opus negotiates true stereo (`stereo=1;sprop-stereo=1`) alongside `minptime=10;useinbandfec=1`.
 pub fn optimize_local_offer_sdp(sdp: &str, max_video_bitrate_kbps: u32) -> String {
+    optimize_local_offer_sdp_with_options(
+        sdp,
+        VideoSdpOptions {
+            max_bitrate_kbps: max_video_bitrate_kbps,
+            ..Default::default()
+        },
+    )
+}
+
+/// Rewrites the local SDP Offer with optional Direct-LAN 1440p bitrate floor & REMB lock tuning.
+pub fn optimize_local_offer_sdp_with_options(sdp: &str, opts: VideoSdpOptions) -> String {
     let crlf = sdp.contains("\r\n");
     let sep = if crlf { "\r\n" } else { "\n" };
 
@@ -34,14 +58,34 @@ pub fn optimize_local_offer_sdp(sdp: &str, max_video_bitrate_kbps: u32) -> Strin
         reorder_video_h264_payload_types(section);
 
         // 2. Inject a single RFC-compliant `b=AS:<kbps>` right after `c=` (replacing existing b= lines).
-        if max_video_bitrate_kbps > 0 {
+        if opts.max_bitrate_kbps > 0 {
             section.retain(|l| !l.starts_with("b="));
             let insert_idx = section
                 .iter()
                 .position(|l| l.starts_with("c="))
                 .map(|i| i + 1)
                 .unwrap_or(1);
-            section.insert(insert_idx, format!("b=AS:{max_video_bitrate_kbps}"));
+            section.insert(insert_idx, format!("b=AS:{}", opts.max_bitrate_kbps));
+        }
+
+        // 3. Optional Direct-LAN libwebrtc bitrate floor (`x-google-min-bitrate`) on H.264 fmtp.
+        if let Some(min_kbps) = opts.min_bitrate_kbps.filter(|&v| v > 0) {
+            let start_kbps = opts.max_bitrate_kbps.max(min_kbps);
+            let max_kbps = start_kbps.saturating_add(5_000);
+            inject_h264_google_bitrate_fmtp(section, min_kbps, start_kbps, max_kbps);
+        }
+
+        // 4. Optional Direct-LAN REMB lock: remove sender-side TWCC (`transport-cc`) from video
+        //    so Xbox's libwebrtc uses receiver-side `goog-remb` driven by our LAN estimator.
+        if opts.disable_transport_cc {
+            section.retain(|l| {
+                let lower = l.to_ascii_lowercase();
+                let is_twcc_fb =
+                    lower.starts_with("a=rtcp-fb:") && lower.contains("transport-cc");
+                let is_twcc_ext = lower.starts_with("a=extmap:")
+                    && lower.contains("transport-wide-cc-extensions-01");
+                !(is_twcc_fb || is_twcc_ext)
+            });
         }
     }
 
@@ -54,6 +98,64 @@ pub fn optimize_local_offer_sdp(sdp: &str, max_video_bitrate_kbps: u32) -> Strin
         out.push_str(sep);
     }
     out
+}
+
+/// Injects libwebrtc `x-google-min-bitrate` / `x-google-start-bitrate` / `x-google-max-bitrate`
+/// parameters onto every H.264 `a=fmtp:<pt>` line in a video m-section (never touching RTX).
+fn inject_h264_google_bitrate_fmtp(
+    section: &mut [String],
+    min_kbps: u32,
+    start_kbps: u32,
+    max_kbps: u32,
+) {
+    let mut h264_pts: Vec<String> = Vec::new();
+    for line in section.iter() {
+        if let Some(rest) = line.strip_prefix("a=rtpmap:")
+            && let Some((pt, codec)) = rest.split_once(' ')
+            && codec.to_ascii_lowercase().starts_with("h264/")
+        {
+            h264_pts.push(pt.to_string());
+        }
+    }
+    if h264_pts.is_empty() {
+        return;
+    }
+
+    let min_s = min_kbps.to_string();
+    let start_s = start_kbps.to_string();
+    let max_s = max_kbps.to_string();
+
+    for line in section.iter_mut() {
+        let Some(rest) = line.strip_prefix("a=fmtp:") else {
+            continue;
+        };
+        let Some((pt, params)) = rest.split_once(' ') else {
+            continue;
+        };
+        if !h264_pts.iter().any(|p| p == pt) {
+            continue;
+        }
+        let mut parts: Vec<String> = params
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        for (k, v) in [
+            ("x-google-min-bitrate", min_s.as_str()),
+            ("x-google-start-bitrate", start_s.as_str()),
+            ("x-google-max-bitrate", max_s.as_str()),
+        ] {
+            let has_key = parts.iter().any(|p| {
+                p.split_once('=')
+                    .is_some_and(|(pk, _)| pk.trim().eq_ignore_ascii_case(k))
+            });
+            if !has_key {
+                parts.push(format!("{k}={v}"));
+            }
+        }
+        *line = format!("a=fmtp:{pt} {}", parts.join(";"));
+    }
 }
 
 /// Ensures every Opus `a=fmtp:<pt>` line advertises `stereo=1;sprop-stereo=1` (RFC 7587)
@@ -299,5 +401,38 @@ mod tests {
         // Running twice must stay idempotent without duplicate params
         let out2 = optimize_local_offer_sdp(&out, 30_000);
         assert_eq!(out, out2);
+    }
+
+    #[test]
+    fn injects_lan_bitrate_floor_and_optional_remb_lock_into_video_sdp() {
+        let offer = concat!(
+            "v=0\r\n",
+            "o=- 1 2 IN IP4 127.0.0.1\r\n",
+            "s=-\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 114 115\r\n",
+            "c=IN IP4 0.0.0.0\r\n",
+            "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n",
+            "a=rtpmap:114 H264/90000\r\n",
+            "a=rtcp-fb:114 goog-remb\r\n",
+            "a=rtcp-fb:114 transport-cc\r\n",
+            "a=rtcp-fb:114 nack pli\r\n",
+            "a=fmtp:114 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f\r\n",
+            "a=rtpmap:115 rtx/90000\r\n",
+            "a=fmtp:115 apt=114\r\n",
+        );
+
+        let opts = VideoSdpOptions {
+            max_bitrate_kbps: 30_000,
+            min_bitrate_kbps: Some(18_000),
+            disable_transport_cc: true,
+        };
+        let out = optimize_local_offer_sdp_with_options(offer, opts);
+        assert!(out.contains("b=AS:30000\r\n"));
+        assert!(out.contains("x-google-min-bitrate=18000;x-google-start-bitrate=30000;x-google-max-bitrate=35000"));
+        assert!(out.contains("a=fmtp:115 apt=114\r\n"), "RTX fmtp must remain untouched");
+        assert!(out.contains("a=rtcp-fb:114 goog-remb\r\n"));
+        assert!(out.contains("a=rtcp-fb:114 nack pli\r\n"));
+        assert!(!out.contains("transport-cc"));
+        assert!(!out.contains("transport-wide-cc-extensions-01"));
     }
 }
