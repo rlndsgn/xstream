@@ -9,9 +9,10 @@ const MIN_ALTERNATION_SPREAD_MS: f64 = 2.5;
 const MAX_ENVELOPE_MS: f64 = 10.5;
 /// Hard cap on any single frame hold duration (ms).
 const MAX_HOLD_MS: f64 = 10.0;
-/// Slew-rate limit on pacer re-entry after a bypass/IDR: never intentionally stretch spacing
-/// beyond 18.0 ms (+1.33 ms/frame glide) so one hitch never creates a second 25 ms hitch.
-const MAX_PACED_SPACING_MS: f64 = 18.0;
+/// Slew-rate limit on pacer re-entry after a bypass/IDR: never intentionally stretch pre-present
+/// spacing beyond 17.6 ms (~18.3 ms post-present, well inside the 3 ms zigzag band) and never
+/// pile pacing hold onto a frame that already arrived >= 17.6 ms after the previous present.
+const MAX_PACED_SPACING_MS: f64 = 17.6;
 /// Gentle post-burst spacing floor: if a non-IDR frame arrives artificially close (<14.0 ms)
 /// after a stall/burst, space it out to 14.5 ms so back-to-back burst frames don't fire 1.8 ms apart.
 const MIN_BURST_FLOOR_TRIGGER_MS: f64 = 14.0;
@@ -147,11 +148,13 @@ impl AdaptiveFramePacer {
                     target = floor_target;
                 }
             }
-            // A: Slew-rate limit re-entry after a post-hitch/IDR bypass so we glide back onto
-            // the envelope at <= +1.33 ms/frame instead of causing a second ~25 ms hitch.
+            // A: Slew-rate limit re-entry so we NEVER intentionally push spacing beyond
+            // MAX_PACED_SPACING_MS (17.6 ms). If `now` already reached/passed slew_cap (e.g. a
+            // frame arrived 20 ms late), clamp to `now` so we add 0.0 ms hold instead of piling
+            // pace delay on top of a late frame!
             let slew_cap = prev + Duration::from_secs_f64(MAX_PACED_SPACING_MS / 1000.0);
-            if target > slew_cap && now < slew_cap {
-                target = slew_cap;
+            if target > slew_cap {
+                target = slew_cap.max(now);
             }
         }
 
@@ -288,7 +291,7 @@ mod tests {
         );
         pacer.mark_presented(hitch_now);
 
-        // Next clean frame 16.67 ms after the bypassed hitch must slew-limit to <= 18.0 ms
+        // Next clean frame 16.67 ms after the bypassed hitch must slew-limit to <= 17.6 ms
         // spacing (preventing a second ~25 ms double-hitch!).
         let next_first = hitch_first + Duration::from_micros(16_667);
         let next_now = next_first + Duration::from_micros(1_200);
@@ -297,8 +300,20 @@ mod tests {
             .unwrap_or(next_now);
         let dt_ms = next_pres.saturating_duration_since(hitch_now).as_secs_f64() * 1000.0;
         assert!(
-            dt_ms <= 18.05,
+            dt_ms <= 17.65,
             "slew-rate limit must prevent post-bypass double-hitch, got {dt_ms:.2} ms"
+        );
+        pacer.mark_presented(next_pres);
+
+        // Late frame arriving 20 ms after previous present (between 17.6 ms slew cap and 22 ms
+        // bypass) must get 0.0 ms hold — never pile pace delay onto an already-late frame!
+        let late_first = next_pres + Duration::from_millis(19);
+        let late_now = next_pres + Duration::from_millis(20);
+        assert!(
+            pacer
+                .plan_present_at(late_first, late_now, late_now, false)
+                .is_none(),
+            "already-late frame (>= 17.6 ms) must present immediately with 0.0 ms hold"
         );
     }
 
